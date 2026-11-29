@@ -64,7 +64,7 @@
     <header class="table-card-head">
       <div>
         <h2>Active loans</h2>
-        <p>Items currently out and their return dates.</p>
+        <p>{{ stats.active_loans }} items out · {{ stats.overdue }} overdue · {{ stats.active_loans - stats.overdue }} on time</p>
       </div>
       <a class="link-light" href="{{ url_for('circulation') }}">
         View all {{ icon("arrow-right") }}

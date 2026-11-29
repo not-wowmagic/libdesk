@@ -681,8 +681,11 @@ def librarian_dashboard():
     db = get_db()
     stats = dashboard_stats(db)
 
-    active_loans = loan_rows(db, limit=7)
+    # Show the most overdue loans next to the soonest returns, so the table
+    # reflects the whole active shelf instead of only the red rows.
     overdue_loans = loan_rows(db, status="overdue", limit=4)
+    on_time_loans = loan_rows(db, status="current", limit=4)
+    active_loans = overdue_loans + on_time_loans
 
     category_load = []
     for row in db.execute(
