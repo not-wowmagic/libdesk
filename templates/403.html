@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Not allowed{% endblock %}
+{% block content %}
+<div class="card empty-state tall">
+  {{ icon("alert") }}
+  <h3>You do not have access to that area</h3>
+  <p>Sign in with the correct account or return to your dashboard.</p>
+  <a class="btn primary" href="{{ url_for('dashboard') }}">Back to dashboard</a>
+</div>
+{% endblock %}

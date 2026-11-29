@@ -1,0 +1,379 @@
+"""Rebuild the LibDesk SQLite database from scratch.
+
+Usage:
+    python seed.py
+
+The random seed is fixed so the generated catalog, members, and loan
+patterns are reproducible. Loan dates are relative to the day the seed is
+run, which keeps the overdue set meaningful on demo day.
+"""
+
+from __future__ import annotations
+
+import random
+import sqlite3
+from datetime import date, timedelta
+from pathlib import Path
+
+from support import ensure_support_schema
+
+DB_PATH = Path(__file__).resolve().with_name("libdesk.db")
+RANDOM_SEED = 20261124
+
+SCHEMA_SQL = """
+CREATE TABLE books (
+    id       INTEGER PRIMARY KEY,
+    title    TEXT NOT NULL,
+    author   TEXT NOT NULL,
+    isbn     TEXT NOT NULL UNIQUE,
+    category TEXT NOT NULL
+);
+
+CREATE TABLE copies (
+    id           INTEGER PRIMARY KEY,
+    book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    accession_no TEXT NOT NULL UNIQUE,
+    status       TEXT NOT NULL CHECK (status IN ('available', 'on_loan'))
+);
+
+CREATE TABLE members (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    course     TEXT NOT NULL,
+    year_level INTEGER NOT NULL CHECK (year_level BETWEEN 1 AND 4)
+);
+
+CREATE TABLE loans (
+    id          INTEGER PRIMARY KEY,
+    copy_id     INTEGER NOT NULL REFERENCES copies(id),
+    member_id   INTEGER NOT NULL REFERENCES members(id),
+    borrowed_on TEXT NOT NULL,
+    due_on      TEXT NOT NULL,
+    returned_on TEXT,
+    CHECK (due_on >= borrowed_on),
+    CHECK (returned_on IS NULL OR returned_on >= borrowed_on)
+);
+
+CREATE INDEX idx_copies_book_id ON copies(book_id);
+CREATE INDEX idx_loans_member_id ON loans(member_id);
+CREATE INDEX idx_loans_returned_on ON loans(returned_on);
+
+-- A physical copy can have at most one active loan.
+CREATE UNIQUE INDEX idx_loans_one_active_per_copy
+    ON loans(copy_id) WHERE returned_on IS NULL;
+"""
+
+BOOKS = [
+    ("Discrete Mathematics and Its Applications", "Kenneth H. Rosen", "Discrete Mathematics"),
+    ("Discrete Mathematics with Applications", "Susanna S. Epp", "Discrete Mathematics"),
+    ("Mathematics for Computer Science", "Eric Lehman", "Discrete Mathematics"),
+    ("Concrete Mathematics", "Ronald L. Graham", "Discrete Mathematics"),
+    ("Introduction to Logic", "Irving M. Copi", "Logic"),
+    ("Logic and Structure", "Dirk van Dalen", "Logic"),
+    ("Set Theory and Logic", "Robert R. Stoll", "Set Theory"),
+    ("Naive Set Theory", "Paul R. Halmos", "Set Theory"),
+    ("Proofs and Fundamentals", "Ethan D. Bloch", "Proofs"),
+    ("How to Prove It", "Daniel J. Velleman", "Proofs"),
+    ("Database System Concepts", "Abraham Silberschatz", "Databases"),
+    ("SQL in Ten Minutes", "Ben Forta", "Databases"),
+    ("Learning SQL", "Alan Beaulieu", "Databases"),
+    ("Database Design for Mere Mortals", "Michael J. Hernandez", "Databases"),
+    ("Management Information Systems", "Kenneth C. Laudon", "Information Systems"),
+    ("Information Management for the Digital Age", "David Bawden", "Information Systems"),
+    ("Modern Information Systems", "Kenneth C. Laudon", "Information Systems"),
+    ("Data Structures and Algorithms", "Alfred V. Aho", "Algorithms"),
+    ("Introduction to Algorithms", "Thomas H. Cormen", "Algorithms"),
+    ("Algorithms Unlocked", "Thomas H. Cormen", "Algorithms"),
+    ("Computer Science Distilled", "Wladston Ferreira Filho", "Algorithms"),
+    ("The Pragmatic Programmer", "Andrew Hunt", "Software Engineering"),
+    ("Clean Code", "Robert C. Martin", "Software Engineering"),
+    ("Software Engineering", "Ian Sommerville", "Software Engineering"),
+    ("Design Patterns", "Erich Gamma", "Software Engineering"),
+    ("Computer Networks", "Andrew S. Tanenbaum", "Networks"),
+    ("Networking All-in-One", "Doug Lowe", "Networks"),
+    ("Operating Systems", "Abraham Silberschatz", "Operating Systems"),
+    ("NoSQL Distilled", "Pramod J. Sadalage", "Databases"),
+    ("Data Science for Business", "Foster Provost", "Data Science"),
+    ("Python Crash Course", "Eric Matthes", "Python"),
+    ("Automate the Boring Stuff with Python", "Al Sweigart", "Python"),
+    ("Flask Web Development", "Miguel Grinberg", "Python"),
+    ("The Art of Statistics", "David Spiegelhalter", "Statistics"),
+    ("How to Lie with Statistics", "Darrell Huff", "Statistics"),
+    ("Book of Proof", "Richard Hammack", "Proofs"),
+    ("Mathematical Writing", "Donald E. Knuth", "Proofs"),
+    ("A Mind for Numbers", "Barbara Oakley", "Study Skills"),
+    ("The Elements of Style", "William Strunk Jr.", "Writing"),
+    ("Information Rules", "Carl Shapiro", "Information Systems"),
+]
+
+MEMBER_NAMES = [
+    "Alicia Ramos",
+    "Benjie Cruz",
+    "Carla Domingo",
+    "Daniel Reyes",
+    "Elena Santos",
+    "Farah Aquino",
+    "Gabriel Lim",
+    "Hannah Bautista",
+    "Ian Navarro",
+    "Jasmine Dela Cruz",
+    "Kevin Torres",
+    "Liza Fernandez",
+    "Marco Villanueva",
+    "Nadine Castillo",
+    "Oscar Garcia",
+    "Patricia Ong",
+    "Queenie Salazar",
+    "Rafael Dizon",
+    "Sofia Mercado",
+    "Paolo Mendoza",
+    "Trisha Velasco",
+    "Ulysses Padilla",
+    "Vanessa Lucero",
+    "Wilfredo Perez",
+    "Xenia Robles",
+]
+
+COURSES = [
+    "BS Computer Science",
+    "BS Information Technology",
+    "BS Information Systems",
+    "BS Data Science",
+]
+
+# 28 active loans. 12 of these are overdue (negative due offset).
+# copy_id, member_id, due_offset_in_days, loan_length_in_days
+ACTIVE_LOANS = [
+    # Book 1: three copies all out. M1 and M2 share B01 (co-borrowing chain).
+    (1, 1, -30, 21),
+    (2, 2, 14, 14),
+    (3, 4, -8, 14),
+    # Book 2: all three copies out.
+    (4, 5, -40, 21),
+    (5, 6, 21, 21),
+    (6, 7, -20, 14),
+    # Book 3: two of three out.
+    (7, 8, -12, 21),
+    (8, 9, 7, 7),
+    # Book 11: both copies out. M2 and M3 share B11.
+    (31, 2, 15, 21),
+    (32, 3, -6, 14),
+    # Books 12-13: all copies out.
+    (33, 10, -33, 21),
+    (34, 11, -15, 14),
+    (35, 12, 12, 14),
+    (36, 13, 18, 21),
+    # Single active loans with one copy still available.
+    (37, 14, 20, 21),
+    (39, 15, 9, 14),
+    (41, 16, 16, 21),
+    (43, 17, 11, 14),
+    (45, 18, 19, 21),
+    (47, 19, 8, 14),
+    (49, 20, 17, 21),
+    (51, 21, 13, 14),
+    (53, 22, 20, 21),
+    (55, 23, 10, 14),
+    (57, 24, -5, 7),
+    (59, 25, -18, 21),
+    (61, 16, -25, 14),
+    (63, 17, -3, 21),
+]
+
+# 12 returned loans. Some reuse copies that are now on loan again, with
+# the historical loan ending before the active loan started.
+# copy_id, member_id, borrowed_offset_in_days, loan_length_in_days, returned_offset_in_days
+RETURNED_LOANS = [
+    (1, 18, -130, 21, -108),
+    (3, 19, -120, 14, -104),
+    (4, 20, -140, 21, -118),
+    (9, 21, -110, 21, -90),
+    (7, 22, -100, 14, -84),
+    (31, 23, -95, 14, -80),
+    (32, 24, -90, 21, -68),
+    (33, 25, -85, 14, -70),
+    (35, 1, -80, 14, -65),
+    (38, 2, -75, 14, -60),
+    (40, 3, -70, 14, -55),
+    (42, 4, -65, 21, -43),
+]
+
+
+def _iso(value: date) -> str:
+    return value.isoformat()
+
+
+def _delete_if_exists(path: Path) -> None:
+    for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def seed_database(path: str | Path = DB_PATH, today: date | None = None,
+                  verbose: bool = True) -> Path:
+    """Delete and rebuild the database at *path*.
+
+    ``today`` exists for deterministic checks; the app and CLI use the
+    actual current date.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _delete_if_exists(target)
+
+    day = today or date.today()
+    rng = random.Random(RANDOM_SEED)
+
+    conn = sqlite3.connect(target)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(SCHEMA_SQL)
+
+        for book_id, (title, author, category) in enumerate(BOOKS, start=1):
+            isbn = f"97800000{book_id:05d}"
+            conn.execute(
+                "INSERT INTO books (id, title, author, isbn, category) VALUES (?, ?, ?, ?, ?)",
+                (book_id, title, author, isbn, category),
+            )
+
+        copy_id = 0
+        for book_id in range(1, len(BOOKS) + 1):
+            copy_count = 3 if book_id <= 10 else 2
+            for _ in range(copy_count):
+                copy_id += 1
+                conn.execute(
+                    "INSERT INTO copies (id, book_id, accession_no, status) "
+                    "VALUES (?, ?, ?, 'available')",
+                    (copy_id, book_id, f"A{copy_id:04d}"),
+                )
+
+        for member_id, name in enumerate(MEMBER_NAMES, start=1):
+            course = rng.choice(COURSES)
+            year_level = rng.randint(1, 4)
+            conn.execute(
+                "INSERT INTO members (id, name, course, year_level) VALUES (?, ?, ?, ?)",
+                (member_id, name, course, year_level),
+            )
+
+        # Portal accounts and editable library settings. These are extra
+        # support tables; the four required tables above are unchanged.
+        ensure_support_schema(conn)
+
+        for cid, mid, due_offset, length in ACTIVE_LOANS:
+            due = day + timedelta(days=due_offset)
+            borrowed = due - timedelta(days=length)
+            conn.execute(
+                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+                "VALUES (?, ?, ?, ?, NULL)",
+                (cid, mid, _iso(borrowed), _iso(due)),
+            )
+            conn.execute("UPDATE copies SET status = 'on_loan' WHERE id = ?", (cid,))
+
+        for cid, mid, borrowed_offset, length, returned_offset in RETURNED_LOANS:
+            borrowed = day + timedelta(days=borrowed_offset)
+            due = borrowed + timedelta(days=length)
+            returned = day + timedelta(days=returned_offset)
+            conn.execute(
+                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (cid, mid, _iso(borrowed), _iso(due), _iso(returned)),
+            )
+
+        # State checks: the seed must satisfy the brief and the transaction
+        # rules the application relies on.
+        counts = {
+            "books": conn.execute("SELECT COUNT(*) FROM books").fetchone()[0],
+            "copies": conn.execute("SELECT COUNT(*) FROM copies").fetchone()[0],
+            "members": conn.execute("SELECT COUNT(*) FROM members").fetchone()[0],
+            "loans": conn.execute("SELECT COUNT(*) FROM loans").fetchone()[0],
+            "active": conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+            ).fetchone()[0],
+            "overdue": conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL AND due_on < ?",
+                (_iso(day),),
+            ).fetchone()[0],
+        }
+        assert counts == {
+            "books": 40,
+            "copies": 90,
+            "members": 25,
+            "loans": 40,
+            "active": 28,
+            "overdue": 12,
+        }, counts
+
+        # Every on-loan copy has exactly one active loan, and every active
+        # loan points at an on-loan copy.
+        mismatches = conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT c.id
+                FROM copies c
+                LEFT JOIN loans l ON l.copy_id = c.id AND l.returned_on IS NULL
+                WHERE (c.status = 'on_loan' AND l.id IS NULL)
+                   OR (c.status = 'available' AND l.id IS NOT NULL)
+            )
+            """
+        ).fetchone()[0]
+        assert mismatches == 0
+
+        # Every member has at least one active loan (used by the reflexive
+        # co-borrowing property), and nobody has two copies of one title.
+        members_without_active = conn.execute(
+            """
+            SELECT COUNT(*) FROM members m
+            WHERE NOT EXISTS (
+                SELECT 1 FROM loans l
+                WHERE l.member_id = m.id AND l.returned_on IS NULL
+            )
+            """
+        ).fetchone()[0]
+        assert members_without_active == 0
+
+        duplicate_member_title = conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT l.member_id, c.book_id
+                FROM loans l
+                JOIN copies c ON c.id = l.copy_id
+                WHERE l.returned_on IS NULL
+                GROUP BY l.member_id, c.book_id
+                HAVING COUNT(*) > 1
+            )
+            """
+        ).fetchone()[0]
+        assert duplicate_member_title == 0
+
+        # A returned loan on a copy that is active again must have ended
+        # before the active loan started.
+        overlapping_history = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM loans active
+            JOIN loans past
+              ON past.copy_id = active.copy_id
+             AND past.returned_on IS NOT NULL
+             AND past.id <> active.id
+            WHERE active.returned_on IS NULL
+              AND past.returned_on >= active.borrowed_on
+            """
+        ).fetchone()[0]
+        assert overlapping_history == 0
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    if verbose:
+        print(f"Rebuilt {target.name} with fixed random seed {RANDOM_SEED}")
+        print(
+            "books {books} | copies {copies} | members {members} | "
+            "loans {loans} | active {active} | overdue {overdue}".format(**counts)
+        )
+    return target
+
+
+if __name__ == "__main__":
+    seed_database()

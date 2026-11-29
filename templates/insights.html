@@ -1,0 +1,259 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, avatar %}
+{% block title %}Insights{% endblock %}
+{% block breadcrumb %}Insights{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Live analytics</p>
+    <h1>Insights</h1>
+    <p class="page-sub">
+      The same transactions that run the desk, read back as collection signals.
+    </p>
+  </div>
+  <div class="page-actions">
+    <a class="btn secondary" href="{{ url_for('reports') }}">{{ icon("report") }} Open reports</a>
+  </div>
+</div>
+
+<div class="mini-stat-grid">
+  <article class="mini-stat">
+    <span class="stat-icon navy">{{ icon("chart") }}</span>
+    <div><strong>{{ relation.ones }}</strong><span>Active member–title pairs</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon red">{{ icon("alert") }}</span>
+    <div><strong>{{ shortage.total_cases }}</strong><span>Titles with more demand than free copies</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon green">{{ icon("spark") }}</span>
+    <div><strong>{{ co_relation.off_diagonal_ones }}</strong><span>Reader connections through shared titles</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon amber">{{ icon("circulation") }}</span>
+    <div><strong>{{ product.count }}</strong><span>Copy + loan-length combinations</span></div>
+  </article>
+</div>
+
+<div class="insight-grid">
+  <section class="card matrix-card">
+    <div class="card-head">
+      <div>
+        <h2>Borrowing relation</h2>
+        <p>One dot per member and title. A filled dot is an active loan.</p>
+      </div>
+      <span class="badge navy">{{ relation.ones }} of {{ (relation.members|length) * (relation.books|length) }}</span>
+    </div>
+
+    <div class="matrix-legend">
+      <span class="matrix-key"><i class="dot navy"></i> Active loan</span>
+      <span>Rows: {{ relation.members|length }} members</span>
+      <span>Columns: {{ relation.books|length }} titles</span>
+    </div>
+
+    <div class="matrix-wrap">
+      <div class="matrix" style="--cols: {{ relation.books|length }}">
+        {% for row in relation.matrix %}
+          {% set row_index = loop.index0 %}
+          <span class="matrix-row-label" title="{{ relation.members[row_index].name }}">
+            {{ relation.members[row_index].id|mid }}
+          </span>
+          {% for value in row %}
+            <span class="matrix-cell {{ 'on' if value }}"
+                  title="{{ relation.members[row_index].name }} · {{ relation.books[loop.index0].title }}"></span>
+          {% endfor %}
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="matrix-foot">
+      <span>{{ relation.domain|length }} members currently borrowing</span>
+      <span>{{ relation.range|length }} titles currently out</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Reader connections</h2>
+        <p>Two readers are linked when they hold a copy of the same title.</p>
+      </div>
+    </div>
+
+    <div class="property-list">
+      <div class="property">
+        <span class="prop-icon {{ 'pass' if properties.reflexive else 'fail' }}">
+          {{ icon("check" if properties.reflexive else "x") }}
+        </span>
+        <div>
+          <strong>Reflexive</strong>
+          <span>Every reader shares at least one title with themselves.</span>
+        </div>
+        <span class="badge {{ 'green' if properties.reflexive else 'red' }}">{{ "Pass" if properties.reflexive else "Fail" }}</span>
+      </div>
+
+      <div class="property">
+        <span class="prop-icon {{ 'pass' if properties.symmetric else 'fail' }}">
+          {{ icon("check" if properties.symmetric else "x") }}
+        </span>
+        <div>
+          <strong>Symmetric</strong>
+          <span>If A shares a title with B, B shares one with A.</span>
+        </div>
+        <span class="badge {{ 'green' if properties.symmetric else 'red' }}">{{ "Pass" if properties.symmetric else "Fail" }}</span>
+      </div>
+
+      <div class="property">
+        <span class="prop-icon {{ 'pass' if properties.transitive else 'fail' }}">
+          {{ icon("check" if properties.transitive else "x") }}
+        </span>
+        <div>
+          <strong>Transitive</strong>
+          <span>Shared titles do not always chain to a third reader.</span>
+          {% if witness %}
+            <small class="property-witness">
+              {{ witness.a.name }} → {{ witness.b.name }} → {{ witness.c.name }},
+              but {{ witness.a.name }} and {{ witness.c.name }} share no active title.
+            </small>
+          {% endif %}
+        </div>
+        <span class="badge {{ 'green' if properties.transitive else 'red' }}">{{ "Pass" if properties.transitive else "Fail" }}</span>
+      </div>
+    </div>
+
+    <p class="form-note">
+      {{ co_relation.ones }} ordered pairs in the reader relation,
+      {{ co_relation.off_diagonal_ones }} between different readers.
+    </p>
+
+    <div class="divider"></div>
+    <h3 class="minor-title">Most connected readers</h3>
+    <div class="reader-list">
+      {% for reader in top_readers[:5] %}
+        <a class="reader-row" href="{{ url_for('member_detail', member_id=reader.id) }}">
+          {{ avatar(reader.name) }}
+          <span class="reader-text">
+            <strong>{{ reader.name }}</strong>
+            <small>{{ reader.connections }} shared reader{{ "" if reader.connections == 1 else "s" }}</small>
+          </span>
+          <span class="badge navy">{{ reader.connections }}</span>
+        </a>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Demand vs free copies</h2>
+        <p>Titles with more past borrowers than available copies today.</p>
+      </div>
+      <span class="badge red">{{ shortage.total_shortfall }} short</span>
+    </div>
+
+    {% if shortage.cases %}
+      <div class="table-wrap">
+        <table class="data-table compact">
+          <thead><tr><th>Title</th><th>Demand</th><th>Free</th><th>Gap</th></tr></thead>
+          <tbody>
+            {% for case in shortage.cases[:7] %}
+              <tr>
+                <td><div class="cell-title"><a href="{{ url_for('book_detail', book_id=case.book_id) }}">{{ case.title }}</a><span>{{ case.expression }}</span></div></td>
+                <td>{{ case.demand }}</td>
+                <td>{{ case.available }}</td>
+                <td><span class="badge red">−{{ case.shortfall }}</span></td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="mini-empty">{{ icon("check") }}<p>No title is short of copies.</p></div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Loan state space</h2>
+        <p>Each loan combines one copy with one allowed loan length.</p>
+      </div>
+    </div>
+    <div class="formula-card">
+      <span>{{ product.copy_count }}</span>
+      <em>×</em>
+      <span>{{ product.length_count }}</span>
+      <em>=</em>
+      <strong>{{ product.count }}</strong>
+    </div>
+    <p class="formula-caption">
+      {{ product.copy_count }} copies × {{ product.length_count }} loan lengths
+      ({{ product.loan_lengths|join(", ") }} days).
+    </p>
+    <div class="divider"></div>
+    <h3 class="minor-title">Most borrowed</h3>
+    <ol class="rank-list compact-rank">
+      {% for book in popular %}
+        <li>
+          <span class="rank">{{ loop.index }}</span>
+          <a class="rank-title" href="{{ url_for('book_detail', book_id=book.id) }}">
+            <strong>{{ book.title }}</strong>
+            <small>{{ book.author }}</small>
+          </a>
+          <span class="rank-meta"><strong>{{ book.loans }}</strong><small>loans</small></span>
+        </li>
+      {% endfor %}
+    </ol>
+  </section>
+
+  <section class="card insight-wide">
+    <div class="card-head">
+      <div>
+        <h2>Data model checks</h2>
+        <p>Two mappings the catalog and circulation rely on, recomputed live.</p>
+      </div>
+      <span class="badge navy">Live</span>
+    </div>
+    <div class="model-grid">
+      <div class="model-card">
+        <span>Copies → titles</span>
+        <strong>{{ copy_function.domain_size }} → {{ copy_function.range_size }}</strong>
+        <small>{{ copy_function.classification|capitalize }}. Every copy has exactly one title; several copies can share the same title.</small>
+      </div>
+      <div class="model-card">
+        <span>Members → active loans</span>
+        <strong>{{ member_function.domain_size }} → {{ member_function.range_size }}</strong>
+        <small>{{ member_function.classification|capitalize }}. Each member maps to a set of active loan ids on this data.</small>
+      </div>
+    </div>
+  </section>
+
+  <section class="card insight-wide">
+    <div class="card-head">
+      <div>
+        <h2>Author network</h2>
+        <p>Authors connected through the reading history of individual members.</p>
+      </div>
+      <span class="badge navy">{{ closure.new_pair_count }} new links</span>
+    </div>
+    <div class="author-grid">
+      <div>
+        <p class="author-stat"><strong>{{ closure.author_count }}</strong> authors in the catalog</p>
+        <p class="author-stat"><strong>{{ closure.original_ones }}</strong> direct co-borrow links</p>
+        <p class="author-stat"><strong>{{ closure.closure_ones }}</strong> links after transitive closure</p>
+        <p class="form-note">
+          Transitive closure adds pairs connected by a chain, which is how the
+          catalog surfaces related authors it would otherwise miss.
+        </p>
+      </div>
+      <div class="author-links">
+        {% for pair in closure.new_pairs[:8] %}
+          <span class="chip navy">{{ pair.a }} ↔ {{ pair.b }}</span>
+        {% else %}
+          <span class="muted small">No new author links.</span>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}

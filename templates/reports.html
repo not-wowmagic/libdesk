@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Reports{% endblock %}
+{% block breadcrumb %}Reports{% endblock %}
+{% block content %}
+<div class="page-head print-hide">
+  <div>
+    <p class="eyebrow">Records</p>
+    <h1>Reports</h1>
+    <p class="page-sub">Five live views of circulation, demand, and overdue work.</p>
+  </div>
+  <div class="page-actions">
+    <button class="btn secondary" type="button" onclick="window.print()">
+      {{ icon("print") }} Print
+    </button>
+  </div>
+</div>
+
+<div class="report-stack">
+  {% for report in reports %}
+    <section class="table-card report-card">
+      <header class="table-card-head">
+        <div>
+          <div class="report-title-row">
+            <span class="report-number">{{ report.number }}</span>
+            <h2>{{ report.title }}</h2>
+            <span class="badge navy">{{ report.row_count }} row{{ "" if report.row_count == 1 else "s" }}</span>
+          </div>
+          <p>{{ report.note }}</p>
+        </div>
+        <div class="report-actions print-hide">
+          <a class="btn small secondary"
+             href="{{ url_for('export_report', number=report.number) }}">
+            {{ icon("download") }} CSV
+          </a>
+        </div>
+      </header>
+
+      {% if report.summary_rows %}
+        <div class="summary-strip">
+          {% for row in report.summary_rows %}
+            {% for key, value in row.items() %}
+              <span class="summary-pill">
+                <small>{{ report.summary_labels[key] if report.summary_labels and key in report.summary_labels else key }}</small>
+                <strong>{{ value if value is not none else 0 }}</strong>
+              </span>
+            {% endfor %}
+          {% endfor %}
+          {% if report.number == "03" %}
+            <span class="summary-pill">
+              <small>Estimated fines</small>
+              <strong>{{ (report.summary_rows[0].total_days_late * library.fine_per_day|float)|money }}</strong>
+            </span>
+          {% endif %}
+        </div>
+      {% endif %}
+
+      {% if report.rows %}
+        <div class="table-wrap">
+          <table class="data-table report-table">
+            <thead>
+              <tr>
+                {% for column in report.columns %}
+                  <th>{{ column.replace("_", " ")|title }}</th>
+                {% endfor %}
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in report.rows %}
+                <tr>
+                  {% for column in report.columns %}
+                    <td class="{% if column in ('book_id', 'loan_id', 'member_id') %}mono{% endif %}">
+                      {{ row[column] if row[column] is not none else "—" }}
+                    </td>
+                  {% endfor %}
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <div class="empty-state">
+          {{ icon("check") }}
+          <h3>No rows for this report</h3>
+          <p>The current data does not trigger this view.</p>
+        </div>
+      {% endif %}
+
+      <details class="sql-box print-hide">
+        <summary>{{ icon("report") }} View SQL query</summary>
+        <pre><code>{{ report.sql }}</code></pre>
+      </details>
+    </section>
+  {% endfor %}
+</div>
+{% endblock %}

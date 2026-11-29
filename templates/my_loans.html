@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, loan_badge %}
+{% block title %}My loans{% endblock %}
+{% block breadcrumb %}My loans{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Reading record</p>
+    <h1>My loans</h1>
+    <p class="page-sub">{{ member.name }} · {{ member.id|mid }} · {{ member.course }}</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn primary" href="{{ url_for('catalog') }}">{{ icon("search") }} Find a book</a>
+  </div>
+</div>
+
+<div class="stat-grid three">
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon navy">{{ icon("bookmark") }}</span>
+      <span class="stat-badge">OPEN</span>
+    </div>
+    <p class="stat-label">Currently borrowed</p>
+    <p class="stat-value">{{ active_loans|length }}</p>
+    <p class="stat-foot">Items still with you</p>
+  </article>
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon green">{{ icon("check") }}</span>
+      <span class="stat-badge">HISTORY</span>
+    </div>
+    <p class="stat-label">Completed loans</p>
+    <p class="stat-value">{{ history|length }}</p>
+    <p class="stat-foot">Books returned to the desk</p>
+  </article>
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon amber">{{ icon("clock") }}</span>
+      <span class="stat-badge">POLICY</span>
+    </div>
+    <p class="stat-label">Loan period</p>
+    <p class="stat-value">{{ library.default_loan_days }}d</p>
+    <p class="stat-foot">{{ library.fine_per_day|money }} per day after the due date</p>
+  </article>
+</div>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Open loans</h2>
+      <p>Return items at the circulation desk.</p>
+    </div>
+    <span class="count-pill">{{ active_loans|length }}</span>
+  </header>
+  {% if active_loans %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>Book</th><th>Copy</th><th>Borrowed</th><th>Due</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          {% for loan in active_loans %}
+            <tr>
+              <td>
+                <div class="cell-title">
+                  <a href="{{ url_for('book_detail', book_id=loan.book_id) }}">{{ loan.title }}</a>
+                  <span>{{ loan.author }} · {{ loan.category }}</span>
+                </div>
+              </td>
+              <td class="mono">{{ loan.accession_no }}</td>
+              <td class="nowrap">{{ loan.borrowed_on|datefmt }}</td>
+              <td class="nowrap">{{ loan.due_on|datefmt }}</td>
+              <td>{{ loan_badge(loan.days_late) }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("check") }}
+      <h3>No open loans</h3>
+      <p>Everything has been returned.</p>
+    </div>
+  {% endif %}
+</section>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Return history</h2>
+      <p>Every completed loan on your account.</p>
+    </div>
+    <span class="count-pill">{{ history|length }}</span>
+  </header>
+  {% if history %}
+    <div class="table-wrap">
+      <table class="data-table compact">
+        <thead><tr><th>Book</th><th>Copy</th><th>Borrowed</th><th>Due</th><th>Returned</th></tr></thead>
+        <tbody>
+          {% for row in history %}
+            <tr>
+              <td><div class="cell-title"><strong>{{ row.title }}</strong><span>{{ row.author }}</span></div></td>
+              <td class="mono">{{ row.accession_no }}</td>
+              <td class="nowrap">{{ row.borrowed_on|datefmt }}</td>
+              <td class="nowrap">{{ row.due_on|datefmt }}</td>
+              <td class="nowrap">{{ row.returned_on|datefmt }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("clock") }}
+      <h3>No history yet</h3>
+      <p>Your returned books will appear here.</p>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

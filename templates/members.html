@@ -1,0 +1,236 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, avatar %}
+{% block title %}Members{% endblock %}
+{% block breadcrumb %}Members{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">People</p>
+    <h1>Members</h1>
+    <p class="page-sub">Students and staff who can borrow from the library.</p>
+  </div>
+  <div class="page-actions">
+    <button class="btn primary" type="button" data-open-dialog="add-member-dialog">
+      {{ icon("plus") }} Add member
+    </button>
+  </div>
+</div>
+
+<div class="stat-grid three">
+  <article class="mini-stat">
+    <span class="stat-icon navy">{{ icon("users") }}</span>
+    <div><strong>{{ total_members }}</strong><span>Total members</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon green">{{ icon("bookmark") }}</span>
+    <div>
+      <strong>{{ members|selectattr("active_loans", "gt", 0)|list|length }}</strong>
+      <span>With open loans in this view</span>
+    </div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon red">{{ icon("alert") }}</span>
+    <div>
+      <strong>{{ members|selectattr("overdue", "gt", 0)|list|length }}</strong>
+      <span>With overdue items in this view</span>
+    </div>
+  </article>
+</div>
+
+<form class="toolbar" method="get" action="{{ url_for('members') }}" role="search">
+  <div class="search-field">
+    {{ icon("search") }}
+    <input type="search" name="q" value="{{ query }}"
+           placeholder="Search name or course…" autocomplete="off">
+  </div>
+  <select name="course" aria-label="Filter by course">
+    <option value="">All courses</option>
+    {% for item in courses %}
+      <option value="{{ item }}" {% if course == item %}selected{% endif %}>{{ item }}</option>
+    {% endfor %}
+  </select>
+  <select name="year" aria-label="Filter by year level">
+    <option value="">All years</option>
+    {% for level in [1, 2, 3, 4] %}
+      <option value="{{ level }}" {% if year_level == level %}selected{% endif %}>Year {{ level }}</option>
+    {% endfor %}
+  </select>
+  <select name="status" aria-label="Filter by loan status">
+    <option value="all" {% if status == "all" %}selected{% endif %}>Any status</option>
+    <option value="active" {% if status == "active" %}selected{% endif %}>Has open loans</option>
+    <option value="overdue" {% if status == "overdue" %}selected{% endif %}>Overdue</option>
+    <option value="none" {% if status == "none" %}selected{% endif %}>No open loans</option>
+  </select>
+  <button class="btn secondary" type="submit">{{ icon("filter") }} Apply</button>
+  {% if query or course or year_level or status != "all" %}
+    <a class="btn ghost" href="{{ url_for('members') }}">Clear</a>
+  {% endif %}
+</form>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Member directory</h2>
+      <p>Open a member to see their loans and reading profile.</p>
+    </div>
+    <span class="count-pill">{{ members|length }}</span>
+  </header>
+
+  {% if members %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Member</th>
+            <th>Course</th>
+            <th>Year</th>
+            <th>Open loans</th>
+            <th>Status</th>
+            <th class="actions-col"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for member in members %}
+            <tr>
+              <td>
+                <a class="cell-person" href="{{ url_for('member_detail', member_id=member.id) }}">
+                  {{ avatar(member.name) }}
+                  <span>
+                    <strong>{{ member.name }}</strong>
+                    <small>{{ member.id|mid }} · {{ member.total_loans }} lifetime loan{{ "" if member.total_loans == 1 else "s" }}</small>
+                  </span>
+                </a>
+              </td>
+              <td>{{ member.course }}</td>
+              <td>Year {{ member.year_level }}</td>
+              <td>
+                <span class="badge {{ 'amber' if member.active_loans else 'grey' }}">
+                  {{ member.active_loans }} open
+                </span>
+                {% if member.overdue %}
+                  <span class="badge red">{{ member.overdue }} overdue</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if member.overdue %}
+                  <span class="badge red">Needs attention</span>
+                {% elif member.active_loans %}
+                  <span class="badge green">Borrowing</span>
+                {% else %}
+                  <span class="badge grey">Clear</span>
+                {% endif %}
+              </td>
+              <td>
+                <div class="row-actions">
+                  <a class="icon-btn" href="{{ url_for('member_detail', member_id=member.id) }}"
+                     title="View {{ member.name }}">{{ icon("eye") }}</a>
+                  <button class="icon-btn" type="button" title="Edit {{ member.name }}"
+                          data-edit-member
+                          data-action="{{ url_for('edit_member', member_id=member.id) }}"
+                          data-id="{{ member.id }}"
+                          data-name="{{ member.name }}"
+                          data-course="{{ member.course }}"
+                          data-year="{{ member.year_level }}">
+                    {{ icon("edit") }}
+                  </button>
+                  <form method="post" action="{{ url_for('delete_member', member_id=member.id) }}"
+                        data-confirm="Remove {{ member.name }} and their loan history?">
+                    <button class="icon-btn danger" type="submit" title="Remove {{ member.name }}">
+                      {{ icon("trash") }}
+                    </button>
+                  </form>
+                </div>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("users") }}
+      <h3>No members match those filters</h3>
+      <p>Try another search or clear the filters.</p>
+      <a class="btn secondary" href="{{ url_for('members') }}">Clear filters</a>
+    </div>
+  {% endif %}
+</section>
+
+<dialog class="dialog" id="add-member-dialog" aria-labelledby="add-member-title">
+  <form method="post" action="{{ url_for('add_member') }}">
+    <header class="dialog-head">
+      <div>
+        <p class="eyebrow">Members</p>
+        <h2 id="add-member-title">Add a member</h2>
+      </div>
+      <button class="icon-btn" type="button" data-close-dialog aria-label="Close">{{ icon("x") }}</button>
+    </header>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="add-name">Full name</label>
+        <input id="add-name" name="name" type="text" required placeholder="e.g. Maria Santos">
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="add-course">Course</label>
+          <input id="add-course" name="course" type="text" list="course-options"
+                 required placeholder="e.g. BS Computer Science">
+          <datalist id="course-options">
+            {% for item in courses %}<option value="{{ item }}">{% endfor %}
+          </datalist>
+        </div>
+        <div class="field">
+          <label for="add-year">Year level</label>
+          <select id="add-year" name="year_level" required>
+            <option value="1">Year 1</option>
+            <option value="2">Year 2</option>
+            <option value="3">Year 3</option>
+            <option value="4">Year 4</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <footer class="dialog-foot">
+      <button class="btn secondary" type="button" data-close-dialog>Cancel</button>
+      <button class="btn primary" type="submit">{{ icon("plus") }} Add member</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog class="dialog" id="edit-member-dialog" aria-labelledby="edit-member-title">
+  <form method="post" id="edit-member-form" action="#">
+    <header class="dialog-head">
+      <div>
+        <p class="eyebrow">Members</p>
+        <h2 id="edit-member-title">Edit member</h2>
+      </div>
+      <button class="icon-btn" type="button" data-close-dialog aria-label="Close">{{ icon("x") }}</button>
+    </header>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="edit-name">Full name</label>
+        <input id="edit-name" name="name" type="text" required>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="edit-course">Course</label>
+          <input id="edit-course" name="course" type="text" list="course-options" required>
+        </div>
+        <div class="field">
+          <label for="edit-year">Year level</label>
+          <select id="edit-year" name="year_level" required>
+            <option value="1">Year 1</option>
+            <option value="2">Year 2</option>
+            <option value="3">Year 3</option>
+            <option value="4">Year 4</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    <footer class="dialog-foot">
+      <button class="btn secondary" type="button" data-close-dialog>Cancel</button>
+      <button class="btn primary" type="submit">{{ icon("check") }} Save changes</button>
+    </footer>
+  </form>
+</dialog>
+{% endblock %}

@@ -1,0 +1,235 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Catalog{% endblock %}
+{% block breadcrumb %}Catalog{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Collection</p>
+    <h1>Catalog</h1>
+    <p class="page-sub">Search every title, check availability, and manage copies.</p>
+  </div>
+  {% if is_librarian %}
+    <div class="page-actions">
+      <button class="btn primary" type="button" id="add-book"
+              data-open-dialog="add-book-dialog">
+        {{ icon("plus") }} Add book
+      </button>
+    </div>
+  {% endif %}
+</div>
+
+<form class="toolbar" method="get" action="{{ url_for('catalog') }}" role="search">
+  <div class="search-field">
+    {{ icon("search") }}
+    <input type="search" name="q" value="{{ query }}"
+           placeholder="Search title, author, or ISBN…" autocomplete="off">
+  </div>
+  <select name="category" aria-label="Filter by category">
+    <option value="">All categories</option>
+    {% for item in categories %}
+      <option value="{{ item }}" {% if category == item %}selected{% endif %}>{{ item }}</option>
+    {% endfor %}
+  </select>
+  <select name="availability" aria-label="Filter by availability">
+    <option value="">Any availability</option>
+    <option value="available" {% if availability == "available" %}selected{% endif %}>Available now</option>
+    <option value="low" {% if availability == "low" %}selected{% endif %}>Low stock</option>
+    <option value="unavailable" {% if availability == "unavailable" %}selected{% endif %}>All copies out</option>
+  </select>
+  <select name="sort" aria-label="Sort results">
+    <option value="title" {% if sort == "title" %}selected{% endif %}>Title A–Z</option>
+    <option value="author" {% if sort == "author" %}selected{% endif %}>Author A–Z</option>
+    <option value="newest" {% if sort == "newest" %}selected{% endif %}>Newest first</option>
+    <option value="available" {% if sort == "available" %}selected{% endif %}>Most available</option>
+  </select>
+  <button class="btn secondary" type="submit">{{ icon("filter") }} Apply</button>
+  {% if query or category or availability or sort != "title" %}
+    <a class="btn ghost" href="{{ url_for('catalog') }}">Clear</a>
+  {% endif %}
+</form>
+
+<div class="result-line">
+  <span>{{ books|length }} of {{ total_titles }} titles</span>
+  {% if query %}<span class="muted">matching “{{ query }}”</span>{% endif %}
+</div>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Collection</h2>
+      <p>Availability is calculated from the physical copies on record.</p>
+    </div>
+    <span class="count-pill">{{ books|length }}</span>
+  </header>
+
+  {% if books %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Title</th>
+            <th>Category</th>
+            <th>ISBN</th>
+            <th>Copies</th>
+            <th>Status</th>
+            <th class="actions-col"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for book in books %}
+            <tr>
+              <td>
+                <div class="cell-title">
+                  <a href="{{ url_for('book_detail', book_id=book.id) }}">{{ book.title }}</a>
+                  <span>{{ book.author }}</span>
+                </div>
+              </td>
+              <td><span class="tag">{{ book.category }}</span></td>
+              <td class="mono small">{{ book.isbn }}</td>
+              <td>
+                <div class="copies-cell">
+                  <span><strong>{{ book.available }}</strong> of {{ book.owned }} available</span>
+                  <div class="progress tiny">
+                    <span style="width: {{ (book.available / book.owned * 100)|round if book.owned else 0 }}%"></span>
+                  </div>
+                </div>
+              </td>
+              <td>
+                {% if book.available == 0 %}
+                  <span class="badge red">All out</span>
+                {% elif book.available == 1 %}
+                  <span class="badge amber">Low stock</span>
+                {% else %}
+                  <span class="badge green">Available</span>
+                {% endif %}
+              </td>
+              <td>
+                <div class="row-actions">
+                  <a class="icon-btn" href="{{ url_for('book_detail', book_id=book.id) }}"
+                     title="View {{ book.title }}">{{ icon("eye") }}</a>
+                  {% if is_librarian %}
+                    <button class="icon-btn" type="button" title="Edit {{ book.title }}"
+                            data-edit-book
+                            data-action="{{ url_for('edit_book', book_id=book.id) }}"
+                            data-id="{{ book.id }}"
+                            data-title="{{ book.title }}"
+                            data-author="{{ book.author }}"
+                            data-isbn="{{ book.isbn }}"
+                            data-category="{{ book.category }}">
+                      {{ icon("edit") }}
+                    </button>
+                    <form method="post" action="{{ url_for('delete_book', book_id=book.id) }}"
+                          data-confirm="Remove '{{ book.title }}' and its loan history from the catalog?">
+                      <button class="icon-btn danger" type="submit" title="Remove {{ book.title }}">
+                        {{ icon("trash") }}
+                      </button>
+                    </form>
+                  {% endif %}
+                </div>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("search") }}
+      <h3>No titles match those filters</h3>
+      <p>Try a different search term or clear the filters.</p>
+      <a class="btn secondary" href="{{ url_for('catalog') }}">Clear filters</a>
+    </div>
+  {% endif %}
+</section>
+
+{% if is_librarian %}
+<dialog class="dialog" id="add-book-dialog" aria-labelledby="add-book-title">
+  <form method="post" action="{{ url_for('add_book') }}">
+    <header class="dialog-head">
+      <div>
+        <p class="eyebrow">Catalog</p>
+        <h2 id="add-book-title">Add a new title</h2>
+      </div>
+      <button class="icon-btn" type="button" data-close-dialog aria-label="Close">
+        {{ icon("x") }}
+      </button>
+    </header>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="add-title">Title</label>
+        <input id="add-title" name="title" type="text" required placeholder="Book title">
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="add-author">Author</label>
+          <input id="add-author" name="author" type="text" required placeholder="Author name">
+        </div>
+        <div class="field">
+          <label for="add-isbn">ISBN</label>
+          <input id="add-isbn" name="isbn" type="text" required placeholder="9780000000000">
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="add-category">Category</label>
+          <input id="add-category" name="category" type="text" list="category-options"
+                 required placeholder="e.g. Databases">
+          <datalist id="category-options">
+            {% for item in categories %}<option value="{{ item }}">{% endfor %}
+          </datalist>
+        </div>
+        <div class="field">
+          <label for="add-copies">Copies</label>
+          <input id="add-copies" name="copies" type="number" min="1" max="20" value="2" required>
+        </div>
+      </div>
+      <p class="form-note">Accession numbers are generated automatically for each new copy.</p>
+    </div>
+    <footer class="dialog-foot">
+      <button class="btn secondary" type="button" data-close-dialog>Cancel</button>
+      <button class="btn primary" type="submit">{{ icon("plus") }} Add book</button>
+    </footer>
+  </form>
+</dialog>
+
+<dialog class="dialog" id="edit-book-dialog" aria-labelledby="edit-book-title">
+  <form method="post" id="edit-book-form" action="#">
+    <header class="dialog-head">
+      <div>
+        <p class="eyebrow">Catalog</p>
+        <h2 id="edit-book-title">Edit title</h2>
+      </div>
+      <button class="icon-btn" type="button" data-close-dialog aria-label="Close">
+        {{ icon("x") }}
+      </button>
+    </header>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="edit-title">Title</label>
+        <input id="edit-title" name="title" type="text" required>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="edit-author">Author</label>
+          <input id="edit-author" name="author" type="text" required>
+        </div>
+        <div class="field">
+          <label for="edit-isbn">ISBN</label>
+          <input id="edit-isbn" name="isbn" type="text" required>
+        </div>
+      </div>
+      <div class="field">
+        <label for="edit-category">Category</label>
+        <input id="edit-category" name="category" type="text" list="category-options"
+               required>
+      </div>
+    </div>
+    <footer class="dialog-foot">
+      <button class="btn secondary" type="button" data-close-dialog>Cancel</button>
+      <button class="btn primary" type="submit">{{ icon("check") }} Save changes</button>
+    </footer>
+  </form>
+</dialog>
+{% endif %}
+{% endblock %}

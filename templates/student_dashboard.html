@@ -1,0 +1,228 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, loan_badge, avatar %}
+{% block title %}Dashboard{% endblock %}
+{% block breadcrumb %}Dashboard{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Student portal</p>
+    <h1>Good day, {{ member.name.split()[0] }}</h1>
+    <p class="page-sub">{{ member.course }} · Year {{ member.year_level }} · {{ member.id|mid }}</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn primary" href="{{ url_for('catalog') }}">{{ icon("search") }} Browse the catalog</a>
+  </div>
+</div>
+
+<section class="student-hero">
+  <div class="student-hero-copy">
+    <p class="eyebrow light">Your reading desk</p>
+    <h2>{{ stats.active }} book{{ "" if stats.active == 1 else "s" }} in your hands</h2>
+    <p>
+      {% if stats.overdue %}
+        You have {{ stats.overdue }} overdue item{{ "" if stats.overdue == 1 else "s" }}. Please return it at the circulation desk.
+      {% elif stats.due_soon %}
+        {{ stats.due_soon }} item{{ "" if stats.due_soon == 1 else "s" }} due soon. Plan your next visit.
+      {% else %}
+        Everything is on track. Your next due date is below.
+      {% endif %}
+    </p>
+    <div class="student-hero-actions">
+      <a class="btn light" href="{{ url_for('my_loans') }}">View my loans</a>
+      <a class="btn ghost-light" href="{{ url_for('catalog') }}">Find a book</a>
+    </div>
+  </div>
+  <div class="student-hero-stats">
+    <div>
+      <strong>{{ stats.active }}</strong>
+      <span>On loan</span>
+    </div>
+    <div>
+      <strong>{{ stats.books_read }}</strong>
+      <span>Books read</span>
+    </div>
+    <div>
+      <strong>{{ stats.overdue }}</strong>
+      <span>Overdue</span>
+    </div>
+  </div>
+</section>
+
+<div class="stat-grid three">
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon navy">{{ icon("clock") }}</span>
+      <span class="stat-badge">THIS WEEK</span>
+    </div>
+    <p class="stat-label">Due soon</p>
+    <p class="stat-value">{{ stats.due_soon }}</p>
+    <p class="stat-foot">Return within the next three days</p>
+  </article>
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon red">{{ icon("alert") }}</span>
+      <span class="stat-badge {{ 'danger' if stats.overdue }}">CHECK</span>
+    </div>
+    <p class="stat-label">Overdue</p>
+    <p class="stat-value">{{ stats.overdue }}</p>
+    <p class="stat-foot">Items already past their due date</p>
+  </article>
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon green">{{ icon("book") }}</span>
+      <span class="stat-badge">LIFETIME</span>
+    </div>
+    <p class="stat-label">Books borrowed</p>
+    <p class="stat-value">{{ stats.total_loans }}</p>
+    <p class="stat-foot">{{ stats.books_read }} different titles read</p>
+  </article>
+</div>
+
+<div class="dashboard-grid">
+  <section class="table-card">
+    <header class="table-card-head">
+      <div>
+        <h2>Currently borrowed</h2>
+        <p>Your open loans and return dates.</p>
+      </div>
+      <a class="link-light" href="{{ url_for('my_loans') }}">All my loans {{ icon("arrow-right") }}</a>
+    </header>
+
+    {% if active_loans %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Book</th>
+              <th>Copy</th>
+              <th>Borrowed</th>
+              <th>Due</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for loan in active_loans %}
+              <tr>
+                <td>
+                  <div class="cell-title">
+                    <a href="{{ url_for('book_detail', book_id=loan.book_id) }}">{{ loan.title }}</a>
+                    <span>{{ loan.author }} · {{ loan.category }}</span>
+                  </div>
+                </td>
+                <td class="mono">{{ loan.accession_no }}</td>
+                <td class="nowrap">{{ loan.borrowed_on|datefmt }}</td>
+                <td class="nowrap">{{ loan.due_on|datefmt }}</td>
+                <td>{{ loan_badge(loan.days_late) }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        {{ icon("book") }}
+        <h3>No books out right now</h3>
+        <p>Browse the catalog and visit the desk to borrow your next read.</p>
+        <a class="btn primary" href="{{ url_for('catalog') }}">Browse the catalog</a>
+      </div>
+    {% endif %}
+  </section>
+
+  <aside class="stack">
+    <section class="card announcement-card">
+      <div class="card-head">
+        <div>
+          <h2>Library notice</h2>
+          <p>{{ library.academic_year }} · {{ library.semester }}</p>
+        </div>
+        {{ icon("info") }}
+      </div>
+      <p class="announcement-text">{{ library.announcement }}</p>
+      <div class="notice-meta">
+        <span>{{ icon("clock") }} Loan period: {{ library.default_loan_days }} days</span>
+        <span>{{ icon("book") }} Fine: {{ library.fine_per_day|money }} per day</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Your reader profile</h2>
+          <p>Account details on file.</p>
+        </div>
+      </div>
+      <dl class="detail-list">
+        <div><dt>Member ID</dt><dd>{{ member.id|mid }}</dd></div>
+        <div><dt>Course</dt><dd>{{ member.course }}</dd></div>
+        <div><dt>Year level</dt><dd>Year {{ member.year_level }}</dd></div>
+        <div><dt>Username</dt><dd>{{ current_user.username }}</dd></div>
+      </dl>
+      <a class="btn secondary block" href="{{ url_for('settings') }}">Open my profile</a>
+    </section>
+  </aside>
+</div>
+
+<section class="section-block">
+  <div class="section-head">
+    <div>
+      <h2>Recommended for you</h2>
+      <p>Based on the titles you currently share with other readers.</p>
+    </div>
+    <span class="badge navy">{{ icon("spark") }} Live suggestion</span>
+  </div>
+
+  {% if recommendations %}
+    <div class="book-grid">
+      {% for book in recommendations %}
+        <article class="book-card">
+          <div class="book-card-top">
+            <span class="tag">{{ book.category }}</span>
+            <span class="badge {{ 'green' if book.available else 'red' }}">
+              {{ book.available }} available
+            </span>
+          </div>
+          <h3><a href="{{ url_for('book_detail', book_id=book.id) }}">{{ book.title }}</a></h3>
+          <p class="book-author">{{ book.author }}</p>
+          <p class="book-reason">{{ icon("spark") }} {{ book.reason }}</p>
+          <a class="btn small secondary" href="{{ url_for('book_detail', book_id=book.id) }}">View book</a>
+        </article>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="card empty-state">
+      {{ icon("book") }}
+      <h3>No suggestions yet</h3>
+      <p>Borrow a title and recommendations will appear here.</p>
+    </div>
+  {% endif %}
+</section>
+
+{% if history %}
+<section class="card">
+  <div class="card-head">
+    <div>
+      <h2>Recently returned</h2>
+      <p>Your latest reading history.</p>
+    </div>
+    <a class="link-muted" href="{{ url_for('my_loans') }}">See all</a>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table compact">
+      <thead>
+        <tr><th>Book</th><th>Copy</th><th>Borrowed</th><th>Returned</th></tr>
+      </thead>
+      <tbody>
+        {% for row in history %}
+          <tr>
+            <td><div class="cell-title"><strong>{{ row.title }}</strong><span>{{ row.author }}</span></div></td>
+            <td class="mono">{{ row.accession_no }}</td>
+            <td class="nowrap">{{ row.borrowed_on|datefmt }}</td>
+            <td class="nowrap">{{ row.returned_on|datefmt }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

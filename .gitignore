@@ -1,4 +1,15 @@
-.vercel
-anti-slop/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# Local demo database, rebuilt by seed.py
+*.db
+
+# Tooling and local artifacts
 .playwright-mcp/
-*.log
+docs/
+screenshots/
+*.pdf
+*.docx

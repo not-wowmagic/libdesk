@@ -1,0 +1,91 @@
+{% from "icons.html" import icon %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · LibDesk</title>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="auth-body">
+<main class="auth-shell">
+  <section class="auth-visual">
+    <div class="auth-visual-inner">
+      <div class="auth-brand">
+        <span class="auth-logo">{{ icon("library") }}</span>
+        <span class="auth-brand-text">
+          <strong>LibDesk</strong>
+          <small>Library management system</small>
+        </span>
+      </div>
+
+      <div class="auth-copy">
+        <p class="auth-kicker">Everything in one desk</p>
+        <h1>Run the library<br>without the paperwork.</h1>
+        <p class="auth-tagline">
+          Catalog, members, circulation, and reports — connected to the same
+          live records, ready when the doors open.
+        </p>
+      </div>
+
+      <ul class="auth-points">
+        <li>{{ icon("book") }}<span>Search the catalog and see available copies instantly</span></li>
+        <li>{{ icon("circulation") }}<span>Issue and return books without leaving the desk</span></li>
+        <li>{{ icon("chart") }}<span>Spot overdue loans and reader demand as they happen</span></li>
+      </ul>
+    </div>
+    <div class="auth-orb auth-orb-one"></div>
+    <div class="auth-orb auth-orb-two"></div>
+  </section>
+
+  <section class="auth-panel">
+    <div class="auth-form-wrap">
+      <p class="auth-eyebrow">Welcome!</p>
+      <h2>Login to your workspace</h2>
+      <p class="auth-sub">Use your library account to continue.</p>
+
+      {% if error %}
+        <div class="form-error" role="alert">
+          {{ icon("alert") }}<span>{{ error }}</span>
+        </div>
+      {% endif %}
+
+      <form class="auth-form" method="post" action="{{ url_for('login') }}">
+        <input type="hidden" name="next" value="{{ next_url }}">
+        <div class="field">
+          <label for="username">Username</label>
+          <input id="username" name="username" type="text" value="{{ username }}"
+                 placeholder="e.g. librarian" autocomplete="username" autofocus required>
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <div class="password-wrap">
+            <input id="password" name="password" type="password"
+                   placeholder="Enter your password" autocomplete="current-password" required>
+            <button class="password-toggle" type="button" data-toggle-password
+                    aria-label="Show password">{{ icon("eye") }}</button>
+          </div>
+        </div>
+        <button class="btn primary block" type="submit">Sign in</button>
+      </form>
+
+      <div class="demo-box">
+        <p class="demo-title">Demo accounts</p>
+        <button class="demo-account" type="button"
+                data-fill-username="librarian" data-fill-password="library123">
+          <span class="demo-role">{{ icon("user") }} Librarian</span>
+          <code>librarian / library123</code>
+        </button>
+        <button class="demo-account" type="button"
+                data-fill-username="student" data-fill-password="student123">
+          <span class="demo-role">{{ icon("book") }} Student</span>
+          <code>student / student123</code>
+        </button>
+      </div>
+    </div>
+  </section>
+</main>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

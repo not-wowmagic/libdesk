@@ -1,0 +1,222 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, loan_badge %}
+{% block title %}{{ book.title }}{% endblock %}
+{% block breadcrumb %}Catalog / {{ book.title }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <a class="back-link" href="{{ url_for('catalog') }}">{{ icon("arrow-left") }} Back to catalog</a>
+    <h1>{{ book.title }}</h1>
+    <p class="page-sub">{{ book.author }} · {{ book.category }} · ISBN {{ book.isbn }}</p>
+  </div>
+  {% if is_librarian %}
+    <div class="page-actions">
+      {% if available_copy_id %}
+        <a class="btn primary" href="{{ url_for('circulation', copy=available_copy_id) }}">
+          {{ icon("circulation") }} Issue a copy
+        </a>
+      {% endif %}
+      <a class="btn secondary" href="{{ url_for('catalog', edit=book.id) }}">{{ icon("edit") }} Edit in catalog</a>
+    </div>
+  {% endif %}
+</div>
+
+<div class="detail-grid">
+  <section class="card book-summary-card">
+    <div class="book-cover" aria-hidden="true">
+      <span>{{ book.title[:1] }}</span>
+      {{ icon("book") }}
+    </div>
+    <div class="book-summary-copy">
+      <div class="book-summary-head">
+        <span class="tag">{{ book.category }}</span>
+        {% if book.available == 0 %}
+          <span class="badge red">All copies out</span>
+        {% elif book.available == 1 %}
+          <span class="badge amber">Low stock</span>
+        {% else %}
+          <span class="badge green">Available</span>
+        {% endif %}
+      </div>
+      <h2>{{ book.title }}</h2>
+      <p class="book-author">{{ book.author }}</p>
+      <dl class="detail-list">
+        <div><dt>ISBN</dt><dd class="mono">{{ book.isbn }}</dd></div>
+        <div><dt>Catalog ID</dt><dd class="mono">{{ book.id|bid }}</dd></div>
+        <div><dt>Total copies</dt><dd>{{ book.owned }}</dd></div>
+        <div><dt>Available now</dt><dd>{{ book.available }}</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <aside class="stack">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Availability</h2>
+          <p>Live copy status, not a stored counter.</p>
+        </div>
+        <span class="badge navy">{{ book.available }}/{{ book.owned }}</span>
+      </div>
+
+      <div class="set-line" aria-label="Availability calculation">
+        <span>{{ owned_labels|length }} owned</span>
+        <span class="set-op">−</span>
+        <span>{{ on_loan_labels|length }} on loan</span>
+        <span class="set-op">=</span>
+        <strong>{{ available_labels|length }} available</strong>
+      </div>
+
+      <div class="copy-groups">
+        <div>
+          <h3 class="minor-title">On the shelf</h3>
+          <div class="chip-row">
+            {% for label in available_labels %}<span class="chip green mono">{{ label }}</span>{% else %}
+              <span class="muted small">No copies free</span>
+            {% endfor %}
+          </div>
+        </div>
+        <div>
+          <h3 class="minor-title">On loan</h3>
+          <div class="chip-row">
+            {% for label in on_loan_labels %}<span class="chip amber mono">{{ label }}</span>{% else %}
+              <span class="muted small">All copies are on the shelf</span>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+    </section>
+
+    {% if is_librarian %}
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Add copies</h2>
+            <p>Grow this title's stock.</p>
+          </div>
+        </div>
+        <form class="inline-form" method="post"
+              action="{{ url_for('add_copies', book_id=book.id) }}">
+          <div class="field grow">
+            <label for="add-copies-count">Number of copies</label>
+            <input id="add-copies-count" name="copies" type="number" min="1" max="20" value="1" required>
+          </div>
+          <button class="btn secondary" type="submit">{{ icon("plus") }} Add</button>
+        </form>
+      </section>
+    {% endif %}
+  </aside>
+</div>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Copies</h2>
+      <p>Every physical copy and its current borrower.</p>
+    </div>
+    <span class="count-pill">{{ copies|length }}</span>
+  </header>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Accession</th>
+          <th>Status</th>
+          <th>Borrower</th>
+          <th>Due</th>
+          <th class="actions-col"></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for copy in copies %}
+          <tr>
+            <td class="mono">{{ copy.accession_no }}</td>
+            <td>
+              {% if copy.status == "available" %}
+                <span class="badge green">Available</span>
+              {% else %}
+                <span class="badge amber">On loan</span>
+              {% endif %}
+            </td>
+            <td>{{ copy.borrower or "—" }}</td>
+            <td class="nowrap">
+              {% if copy.due_on %}
+                {{ copy.due_on|datefmt }} {{ loan_badge(copy.days_late or 0) }}
+              {% else %}
+                —
+              {% endif %}
+            </td>
+            <td>
+              {% if is_librarian and copy.status == "available" %}
+                <a class="btn small secondary"
+                   href="{{ url_for('circulation', copy=copy.id) }}">Issue</a>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<div class="dashboard-grid two">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Readers also borrowed</h2>
+        <p>Titles connected through shared borrowers.</p>
+      </div>
+      {{ icon("spark") }}
+    </div>
+    {% if related %}
+      <div class="related-list">
+        {% for item in related %}
+          <a class="related-row" href="{{ url_for('book_detail', book_id=item.id) }}">
+            <span class="related-mark">{{ item.title[:1] }}</span>
+            <span class="related-text">
+              <strong>{{ item.title }}</strong>
+              <small>{{ item.author }} · {{ item.category }}</small>
+            </span>
+            <span class="badge {{ 'green' if item.available else 'red' }}">
+              {{ item.available }} free
+            </span>
+          </a>
+        {% endfor %}
+      </div>
+    {% else %}
+      <div class="mini-empty">
+        {{ icon("book") }}
+        <p>No connected titles yet.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="table-card">
+    <header class="table-card-head">
+      <div>
+        <h2>Loan history</h2>
+        <p>The latest ten records for this title.</p>
+      </div>
+    </header>
+    {% if history %}
+      <div class="table-wrap">
+        <table class="data-table compact">
+          <thead><tr><th>Member</th><th>Copy</th><th>Borrowed</th><th>Returned</th></tr></thead>
+          <tbody>
+            {% for row in history %}
+              <tr>
+                <td>{{ row.member_name }}</td>
+                <td class="mono">{{ row.accession_no }}</td>
+                <td class="nowrap">{{ row.borrowed_on|datefmt }}</td>
+                <td class="nowrap">{{ row.returned_on|datefmt }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="mini-empty">{{ icon("clock") }}<p>No loan records yet.</p></div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

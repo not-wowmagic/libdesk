@@ -1,0 +1,247 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, loan_badge, avatar %}
+{% block title %}Dashboard{% endblock %}
+{% block breadcrumb %}Dashboard{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Library overview</p>
+    <h1>Good day, {{ current_user.display_name.split()[0] }}</h1>
+    <p class="page-sub">Here is what is happening at {{ library.library_name }} today.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn secondary" href="{{ url_for('circulation') }}">{{ icon("circulation") }} Issue a loan</a>
+    <a class="btn primary" href="{{ url_for('catalog') }}#add-book">{{ icon("plus") }} Add book</a>
+  </div>
+</div>
+
+<div class="stat-grid">
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon navy">{{ icon("book") }}</span>
+      <span class="stat-badge">COLLECTION</span>
+    </div>
+    <p class="stat-label">Titles catalogued</p>
+    <p class="stat-value">{{ stats.titles|comma }}</p>
+    <p class="stat-foot">{{ stats.copies }} physical copies in the library</p>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon green">{{ icon("check") }}</span>
+      <span class="stat-badge">{{ stats.availability_pct }}% READY</span>
+    </div>
+    <p class="stat-label">Copies available</p>
+    <p class="stat-value">{{ stats.available|comma }}</p>
+    <p class="stat-foot">{{ stats.on_loan }} currently on loan</p>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon blue">{{ icon("users") }}</span>
+      <span class="stat-badge">{{ stats.active_members }} ACTIVE</span>
+    </div>
+    <p class="stat-label">Registered members</p>
+    <p class="stat-value">{{ stats.members|comma }}</p>
+    <p class="stat-foot">{{ stats.active_loans }} loans open right now</p>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-top">
+      <span class="stat-icon red">{{ icon("alert") }}</span>
+      <span class="stat-badge {{ 'danger' if stats.overdue }}">NEEDS ATTENTION</span>
+    </div>
+    <p class="stat-label">Overdue loans</p>
+    <p class="stat-value">{{ stats.overdue|comma }}</p>
+    <p class="stat-foot">
+      {% if stats.due_today %}{{ stats.due_today }} more due today{% else %}No items due today{% endif %}
+    </p>
+  </article>
+</div>
+
+<div class="dashboard-grid">
+  <section class="table-card">
+    <header class="table-card-head">
+      <div>
+        <h2>Active loans</h2>
+        <p>Items currently out and their return dates.</p>
+      </div>
+      <a class="link-light" href="{{ url_for('circulation') }}">
+        View all {{ icon("arrow-right") }}
+      </a>
+    </header>
+
+    {% if active_loans %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Member</th>
+              <th>Book</th>
+              <th>Due</th>
+              <th>Status</th>
+              <th class="actions-col"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for loan in active_loans %}
+              <tr>
+                <td>
+                  <a class="cell-person" href="{{ url_for('member_detail', member_id=loan.member_id) }}">
+                    {{ avatar(loan.member_name) }}
+                    <span>
+                      <strong>{{ loan.member_name }}</strong>
+                      <small>{{ loan.member_id|mid }} · {{ loan.course }}</small>
+                    </span>
+                  </a>
+                </td>
+                <td>
+                  <div class="cell-title">
+                    <a href="{{ url_for('book_detail', book_id=loan.book_id) }}">{{ loan.title }}</a>
+                    <span>{{ loan.accession_no }} · {{ loan.author }}</span>
+                  </div>
+                </td>
+                <td class="nowrap">{{ loan.due_on|datefmt }}</td>
+                <td>{{ loan_badge(loan.days_late) }}</td>
+                <td>
+                  <form method="post" action="{{ url_for('return_loan') }}">
+                    <input type="hidden" name="loan_id" value="{{ loan.id }}">
+                    <input type="hidden" name="next" value="{{ url_for('dashboard') }}">
+                    <button class="icon-btn" type="submit" title="Return {{ loan.title }}">
+                      {{ icon("arrow-left") }}
+                    </button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        {{ icon("check") }}
+        <h3>No active loans</h3>
+        <p>Every copy is on the shelf. Issue a loan when a member is ready.</p>
+      </div>
+    {% endif %}
+  </section>
+
+  <aside class="stack">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Collection health</h2>
+          <p>How much of the collection is on the shelf.</p>
+        </div>
+        <span class="badge navy">{{ stats.availability_pct }}%</span>
+      </div>
+
+      <div class="progress big" role="img"
+           aria-label="{{ stats.available }} of {{ stats.copies }} copies available">
+        <span style="width: {{ stats.availability_pct }}%"></span>
+      </div>
+      <div class="legend-row">
+        <span><i class="dot green"></i>{{ stats.available }} available</span>
+        <span><i class="dot amber"></i>{{ stats.on_loan }} on loan</span>
+      </div>
+
+      <div class="divider"></div>
+      <h3 class="minor-title">Copies by category</h3>
+      {% for row in category_load %}
+        <div class="bar-row">
+          <div class="bar-label">
+            <span>{{ row.category }}</span>
+            <span>{{ row.copies }}</span>
+          </div>
+          <div class="progress"><span style="width: {{ row.pct }}%"></span></div>
+        </div>
+      {% endfor %}
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Needs attention</h2>
+          <p>Loans past their return date.</p>
+        </div>
+        <span class="badge {{ 'red' if overdue_loans else 'green' }}">
+          {{ overdue_loans|length }}
+        </span>
+      </div>
+
+      {% for loan in overdue_loans %}
+        <a class="attention-row" href="{{ url_for('member_detail', member_id=loan.member_id) }}">
+          {{ avatar(loan.member_name, "red") }}
+          <span class="attention-text">
+            <strong>{{ loan.member_name }}</strong>
+            <small>{{ loan.title }}</small>
+          </span>
+          <span class="badge red">{{ loan.days_late }}d late</span>
+        </a>
+      {% else %}
+        <div class="mini-empty">
+          {{ icon("check") }}
+          <p>Nothing overdue. The desk is clear.</p>
+        </div>
+      {% endfor %}
+
+      {% if overdue_loans %}
+        <a class="btn secondary block" href="{{ url_for('circulation', status='overdue') }}">
+          Review overdue loans
+        </a>
+      {% endif %}
+    </section>
+  </aside>
+</div>
+
+<div class="dashboard-grid two">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Popular titles</h2>
+        <p>Most borrowed titles across all loan history.</p>
+      </div>
+      <a class="link-muted" href="{{ url_for('reports') }}">Reports</a>
+    </div>
+    <ol class="rank-list">
+      {% for book in popular %}
+        <li>
+          <span class="rank">{{ loop.index }}</span>
+          <a class="rank-title" href="{{ url_for('book_detail', book_id=book.id) }}">
+            <strong>{{ book.title }}</strong>
+            <small>{{ book.author }} · {{ book.category }}</small>
+          </a>
+          <span class="rank-meta">
+            <strong>{{ book.loans }}</strong>
+            <small>loans</small>
+          </span>
+        </li>
+      {% endfor %}
+    </ol>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Recent activity</h2>
+        <p>The latest borrow and return records.</p>
+      </div>
+    </div>
+    <ul class="timeline">
+      {% for row in recent %}
+        <li>
+          <span class="timeline-dot {{ 'green' if row.returned_on else 'navy' }}"></span>
+          <div>
+            <p>
+              <strong>{{ row.member_name }}</strong>
+              {{ "returned" if row.returned_on else "borrowed" }}
+              <em>{{ row.title }}</em>
+            </p>
+            <small>{{ (row.returned_on or row.borrowed_on)|datefmt }} · {{ row.accession_no }}</small>
+          </div>
+        </li>
+      {% endfor %}
+    </ul>
+  </section>
+</div>
+{% endblock %}

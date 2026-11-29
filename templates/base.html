@@ -1,0 +1,159 @@
+{% from "icons.html" import icon, avatar %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Dashboard{% endblock %} · {{ library.library_name }}</title>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="{% block body_class %}{% endblock %}">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="{{ url_for('dashboard') }}">
+      <span class="brand-mark">{{ icon("library") }}</span>
+      <span class="brand-text">
+        <strong>LibDesk</strong>
+        <small>Library management</small>
+      </span>
+    </a>
+
+    <nav class="sidebar-nav" aria-label="Main navigation">
+      <p class="nav-section">Main</p>
+      <a class="nav-link {{ 'active' if request.endpoint in ('dashboard', 'student_dashboard') }}"
+         href="{{ url_for('dashboard') }}"
+         {% if request.endpoint in ('dashboard', 'student_dashboard') %}aria-current="page"{% endif %}>
+        {{ icon("dashboard") }}<span>Dashboard</span>
+      </a>
+      <a class="nav-link {{ 'active' if request.endpoint in ('catalog', 'book_detail') }}"
+         href="{{ url_for('catalog') }}"
+         {% if request.endpoint in ('catalog', 'book_detail') %}aria-current="page"{% endif %}>
+        {{ icon("book") }}<span>Catalog</span>
+      </a>
+
+      {% if current_user.role == "librarian" %}
+        <a class="nav-link {{ 'active' if request.endpoint in ('members', 'member_detail') }}"
+           href="{{ url_for('members') }}"
+           {% if request.endpoint in ('members', 'member_detail') %}aria-current="page"{% endif %}>
+          {{ icon("users") }}<span>Members</span>
+        </a>
+        <a class="nav-link {{ 'active' if request.endpoint == 'circulation' }}"
+           href="{{ url_for('circulation') }}"
+           {% if request.endpoint == 'circulation' %}aria-current="page"{% endif %}>
+          {{ icon("circulation") }}<span>Circulation</span>
+        </a>
+
+        <p class="nav-section">Analytics</p>
+        <a class="nav-link {{ 'active' if request.endpoint == 'insights' }}"
+           href="{{ url_for('insights') }}"
+           {% if request.endpoint == 'insights' %}aria-current="page"{% endif %}>
+          {{ icon("chart") }}<span>Insights</span>
+        </a>
+        <a class="nav-link {{ 'active' if request.endpoint == 'reports' }}"
+           href="{{ url_for('reports') }}"
+           {% if request.endpoint == 'reports' %}aria-current="page"{% endif %}>
+          {{ icon("report") }}<span>Reports</span>
+        </a>
+
+        <p class="nav-section">System</p>
+        <a class="nav-link {{ 'active' if request.endpoint == 'settings' }}"
+           href="{{ url_for('settings') }}"
+           {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>
+          {{ icon("settings") }}<span>Settings</span>
+        </a>
+      {% else %}
+        <a class="nav-link {{ 'active' if request.endpoint == 'my_loans' }}"
+           href="{{ url_for('my_loans') }}"
+           {% if request.endpoint == 'my_loans' %}aria-current="page"{% endif %}>
+          {{ icon("bookmark") }}<span>My loans</span>
+        </a>
+
+        <p class="nav-section">Account</p>
+        <a class="nav-link {{ 'active' if request.endpoint == 'settings' }}"
+           href="{{ url_for('settings') }}"
+           {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>
+          {{ icon("user") }}<span>My profile</span>
+        </a>
+      {% endif %}
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="sidebar-user">
+        {{ avatar(current_user.display_name) }}
+        <div class="sidebar-user-text">
+          <strong>{{ current_user.display_name }}</strong>
+          <span>{{ "Librarian" if current_user.role == "librarian" else "Student" }}</span>
+        </div>
+        <a class="icon-btn on-dark" href="{{ url_for('logout') }}" title="Sign out">
+          {{ icon("logout") }}
+        </a>
+      </div>
+    </div>
+  </aside>
+
+  <div class="sidebar-backdrop" data-sidebar-close></div>
+
+  <div class="app-main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" type="button" data-sidebar-toggle
+              aria-label="Open navigation">
+        {{ icon("menu") }}
+      </button>
+
+      <div class="topbar-crumb">
+        <span>{{ library.library_name }}</span>
+        <span class="crumb-sep">/</span>
+        <strong>{% block breadcrumb %}Dashboard{% endblock %}</strong>
+      </div>
+
+      <form class="topbar-search" method="get" action="{{ url_for('catalog') }}" role="search">
+        {{ icon("search") }}
+        <input type="search" name="q" placeholder="Search the catalog…"
+               value="{{ request.args.get('q', '') }}"
+               aria-label="Search the catalog" autocomplete="off">
+      </form>
+
+      <div class="topbar-actions">
+        {% if current_user.role == "librarian" and overdue_badge %}
+          <a class="alert-chip" href="{{ url_for('circulation', status='overdue') }}"
+             title="Overdue loans">
+            {{ icon("alert") }}<span>{{ overdue_badge }} overdue</span>
+          </a>
+        {% endif %}
+        <span class="date-chip">{{ icon("calendar") }}{{ today.strftime("%b %d, %Y") }}</span>
+        <a class="icon-btn" href="{{ url_for('settings') }}" title="Account settings">
+          {{ icon("user") }}
+        </a>
+      </div>
+    </header>
+
+    <main class="content">
+      <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% for category, message in messages %}
+            <div class="toast {{ category }}">
+              <span class="toast-icon">
+                {{ icon("check" if category == "success" else "alert") }}
+              </span>
+              <span>{{ message }}</span>
+              <button class="toast-close" type="button" data-dismiss-toast
+                      aria-label="Dismiss message">{{ icon("x") }}</button>
+            </div>
+          {% endfor %}
+        {% endwith %}
+      </div>
+
+      {% block content %}{% endblock %}
+
+      <footer class="app-footer">
+        <span>{{ library.library_name }} · {{ library.academic_year }} · {{ library.semester }}</span>
+      </footer>
+    </main>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

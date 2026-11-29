@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, avatar %}
+{% block title %}{{ "Settings" if is_librarian else "My profile" }}{% endblock %}
+{% block breadcrumb %}{{ "Settings" if is_librarian else "My profile" }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">{{ "System" if is_librarian else "Account" }}</p>
+    <h1>{{ "Library settings" if is_librarian else "My profile" }}</h1>
+    <p class="page-sub">
+      {% if is_librarian %}
+        Defaults for the desk, the current term, and your account.
+      {% else %}
+        Your library account and password.
+      {% endif %}
+    </p>
+  </div>
+</div>
+
+<div class="settings-grid">
+  <div class="stack">
+    {% if is_librarian %}
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Library defaults</h2>
+            <p>Used by the circulation desk and shown across the app.</p>
+          </div>
+          <span class="badge navy">{{ values.academic_year }}</span>
+        </div>
+
+        <form class="stack-form" method="post" action="{{ url_for('settings') }}">
+          <div class="field">
+            <label for="library_name">Library name</label>
+            <input id="library_name" name="library_name" type="text"
+                   value="{{ values.library_name }}" required>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="default_loan_days">Default loan length</label>
+              <select id="default_loan_days" name="default_loan_days">
+                {% for length in loan_lengths %}
+                  <option value="{{ length }}"
+                    {% if values.default_loan_days == length|string %}selected{% endif %}>
+                    {{ length }} days
+                  </option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="field">
+              <label for="fine_per_day">Fine per day</label>
+              <input id="fine_per_day" name="fine_per_day" type="number"
+                     min="0" step="0.01" value="{{ values.fine_per_day }}">
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="academic_year">Academic year</label>
+              <input id="academic_year" name="academic_year" type="text"
+                     value="{{ values.academic_year }}" placeholder="2025-2026">
+            </div>
+            <div class="field">
+              <label for="semester">Semester</label>
+              <input id="semester" name="semester" type="text"
+                     value="{{ values.semester }}" placeholder="Second Semester">
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="announcement">Notice for students</label>
+            <textarea id="announcement" name="announcement" rows="3">{{ values.announcement }}</textarea>
+          </div>
+
+          <div class="form-actions">
+            <button class="btn primary" type="submit">{{ icon("check") }} Save settings</button>
+          </div>
+        </form>
+      </section>
+    {% else %}
+      <section class="card profile-card">
+        <div class="profile-head">
+          {{ avatar(current_user.display_name, "large") }}
+          <div>
+            <h2>{{ current_user.display_name }}</h2>
+            <p>{{ current_user.username }} · Student account</p>
+            <div class="profile-badges">
+              {% if member %}
+                <span class="badge navy">{{ member.id|mid }}</span>
+                <span class="badge grey">{{ member.course }}</span>
+                <span class="badge grey">Year {{ member.year_level }}</span>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+
+        {% if member %}
+          <dl class="detail-list">
+            <div><dt>Member ID</dt><dd>{{ member.id|mid }}</dd></div>
+            <div><dt>Course</dt><dd>{{ member.course }}</dd></div>
+            <div><dt>Year level</dt><dd>Year {{ member.year_level }}</dd></div>
+            <div><dt>Open loans</dt><dd>{{ member_stats.active_loans if member_stats else 0 }}</dd></div>
+            <div><dt>Lifetime loans</dt><dd>{{ member_stats.total_loans if member_stats else 0 }}</dd></div>
+          </dl>
+          <a class="btn secondary block" href="{{ url_for('my_loans') }}">View my loans</a>
+        {% else %}
+          <p class="form-note">This account is not linked to a member record.</p>
+        {% endif %}
+      </section>
+    {% endif %}
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Change password</h2>
+          <p>Use at least eight characters.</p>
+        </div>
+      </div>
+      <form class="stack-form" method="post" action="{{ url_for('change_password') }}">
+        <div class="field">
+          <label for="current_password">Current password</label>
+          <input id="current_password" name="current_password" type="password" required
+                 autocomplete="current-password">
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="new_password">New password</label>
+            <input id="new_password" name="new_password" type="password" minlength="8" required
+                   autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label for="confirm_password">Confirm new password</label>
+            <input id="confirm_password" name="confirm_password" type="password" minlength="8" required
+                   autocomplete="new-password">
+          </div>
+        </div>
+        <div class="form-actions">
+          <button class="btn secondary" type="submit">{{ icon("settings") }} Update password</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <aside class="stack">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Account</h2>
+          <p>The signed-in portal account.</p>
+        </div>
+      </div>
+      <dl class="detail-list">
+        <div><dt>Username</dt><dd class="mono">{{ current_user.username }}</dd></div>
+        <div><dt>Display name</dt><dd>{{ current_user.display_name }}</dd></div>
+        <div><dt>Role</dt><dd>{{ "Librarian" if is_librarian else "Student" }}</dd></div>
+        {% if current_user.member_name %}
+          <div><dt>Member record</dt><dd>{{ current_user.member_name }}</dd></div>
+        {% endif %}
+      </dl>
+      <a class="btn secondary block" href="{{ url_for('logout') }}">{{ icon("logout") }} Sign out</a>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Library status</h2>
+          <p>{{ values.academic_year }} · {{ values.semester }}</p>
+        </div>
+      </div>
+      <dl class="detail-list">
+        <div><dt>Titles</dt><dd>{{ system_counts.books }}</dd></div>
+        <div><dt>Physical copies</dt><dd>{{ system_counts.copies }}</dd></div>
+        <div><dt>Members</dt><dd>{{ system_counts.members }}</dd></div>
+        <div><dt>Loan records</dt><dd>{{ system_counts.loans }}</dd></div>
+        <div><dt>Database</dt><dd class="mono">{{ db_name }}</dd></div>
+      </dl>
+      <p class="form-note">
+        {{ values.library_name }} · {{ values.default_loan_days }}-day default loan ·
+        {{ values.fine_per_day|money }} per day fine.
+      </p>
+    </section>
+  </aside>
+</div>
+{% endblock %}

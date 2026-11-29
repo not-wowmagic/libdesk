@@ -1,0 +1,187 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon, loan_badge, avatar %}
+{% block title %}Circulation{% endblock %}
+{% block breadcrumb %}Circulation{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Front desk</p>
+    <h1>Circulation</h1>
+    <p class="page-sub">Issue a copy, take a return, and keep an eye on due dates.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn secondary" href="{{ url_for('members') }}">{{ icon("users") }} Members</a>
+  </div>
+</div>
+
+<div class="mini-stat-grid">
+  <article class="mini-stat">
+    <span class="stat-icon navy">{{ icon("bookmark") }}</span>
+    <div><strong>{{ stats.active }}</strong><span>Open loans</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon red">{{ icon("alert") }}</span>
+    <div><strong>{{ stats.overdue }}</strong><span>Overdue</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon amber">{{ icon("clock") }}</span>
+    <div><strong>{{ stats.due_today }}</strong><span>Due today</span></div>
+  </article>
+  <article class="mini-stat">
+    <span class="stat-icon green">{{ icon("check") }}</span>
+    <div><strong>{{ stats.available }}</strong><span>Copies on the shelf</span></div>
+  </article>
+</div>
+
+<div class="circulation-grid">
+  <section class="card issue-card">
+    <div class="card-head">
+      <div>
+        <h2>Issue a loan</h2>
+        <p>Pick a member and an available copy.</p>
+      </div>
+      <span class="badge navy">{{ available_by_title|length }} titles free</span>
+    </div>
+
+    <form class="stack-form" method="post" action="{{ url_for('borrow') }}">
+      <div class="field">
+        <label for="member_id">Member</label>
+        <select id="member_id" name="member_id" required>
+          <option value="">Choose a member…</option>
+          {% for member in members %}
+            <option value="{{ member.id }}"
+              {% if selected_member == member.id %}selected{% endif %}>
+              {{ member.id|mid }} · {{ member.name }} · {{ member.course }}
+            </option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="copy_id">Available copy</label>
+        <select id="copy_id" name="copy_id">
+          <option value="">Choose a copy…</option>
+          {% for title, copies in available_by_title.items() %}
+            <optgroup label="{{ title }}">
+              {% for copy in copies %}
+                <option value="{{ copy.id }}"
+                  {% if selected_copy == copy.id %}selected{% endif %}>
+                  {{ copy.accession_no }} · {{ copy.category }}
+                </option>
+              {% endfor %}
+            </optgroup>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="days">Loan length</label>
+          <select id="days" name="days">
+            {% for length in loan_lengths %}
+              <option value="{{ length }}"
+                {% if length == library.default_loan_days|int %}selected{% endif %}>
+                {{ length }} days
+              </option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field grow">
+          <label for="accession_no">Or scan accession</label>
+          <input id="accession_no" name="accession_no" type="text"
+                 placeholder="A0001" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+
+      <button class="btn primary block" type="submit">
+        {{ icon("circulation") }} Issue loan
+      </button>
+      <p class="form-note">
+        A member cannot hold two copies of the same title. The desk checks
+        availability and the duplicate-title rule before writing the loan.
+      </p>
+    </form>
+  </section>
+
+  <section class="table-card circulation-table">
+    <header class="table-card-head">
+      <div>
+        <h2>Open loans</h2>
+        <p>Everything currently checked out.</p>
+      </div>
+      <span class="count-pill">{{ loans|length }}</span>
+    </header>
+
+    <form class="table-toolbar" method="get" action="{{ url_for('circulation') }}" role="search">
+      <div class="search-field">
+        {{ icon("search") }}
+        <input type="search" name="q" value="{{ query }}"
+               placeholder="Member, book, or accession…" autocomplete="off">
+      </div>
+      <select name="status" aria-label="Filter loan status">
+        <option value="all" {% if status == "all" %}selected{% endif %}>All open loans</option>
+        <option value="overdue" {% if status == "overdue" %}selected{% endif %}>Overdue</option>
+        <option value="due_soon" {% if status == "due_soon" %}selected{% endif %}>Due within 3 days</option>
+        <option value="current" {% if status == "current" %}selected{% endif %}>Not overdue</option>
+      </select>
+      <button class="btn small secondary" type="submit">Filter</button>
+    </form>
+
+    {% if loans %}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Member</th>
+              <th>Book</th>
+              <th>Due</th>
+              <th class="actions-col"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for loan in loans %}
+              <tr>
+                <td>
+                  <a class="cell-person" href="{{ url_for('member_detail', member_id=loan.member_id) }}">
+                    {{ avatar(loan.member_name) }}
+                    <span>
+                      <strong>{{ loan.member_name }}</strong>
+                      <small>{{ loan.member_id|mid }}</small>
+                    </span>
+                  </a>
+                </td>
+                <td>
+                  <div class="cell-title">
+                    <a href="{{ url_for('book_detail', book_id=loan.book_id) }}">{{ loan.title }}</a>
+                    <span>{{ loan.accession_no }} · {{ loan.author }}</span>
+                  </div>
+                </td>
+                <td>
+                  <div class="due-cell">
+                    <strong>{{ loan.due_on|datefmt }}</strong>
+                    <span>Borrowed {{ loan.borrowed_on|datefmt }}</span>
+                    {{ loan_badge(loan.days_late) }}
+                  </div>
+                </td>
+                <td>
+                  <form method="post" action="{{ url_for('return_loan') }}">
+                    <input type="hidden" name="loan_id" value="{{ loan.id }}">
+                    <button class="btn small secondary" type="submit">Return</button>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        {{ icon("check") }}
+        <h3>No loans match this view</h3>
+        <p>Try clearing the search or status filter.</p>
+        <a class="btn secondary" href="{{ url_for('circulation') }}">Show all loans</a>
+      </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}
