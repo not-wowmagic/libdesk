@@ -2358,7 +2358,7 @@ button {
   font-weight: 650;
 }
 
-.property span {
+.property > div span {
   display: block;
   color: var(--muted);
   font-size: 10.5px;
