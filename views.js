@@ -178,8 +178,11 @@
   /* --------------------------------------------------------- dashboard */
   views.dashboard = function () {
     const stats = query.dashboardStats();
-    const activeLoans = query.loanRows({ limit: 7 });
     const overdueLoans = query.loanRows({ status: "overdue", limit: 4 });
+    // Keep the dashboard table representative: the most overdue loans plus
+    // the soonest returns, instead of seven red rows.
+    const onTimeLoans = query.loanRows({ status: "current", limit: 4 });
+    const activeLoans = [...overdueLoans, ...onTimeLoans];
     const categoryLoad = [];
     const groups = new Map();
     for (const copy of data.state.copies) {
@@ -244,7 +247,7 @@
 <div class="dashboard-grid">
   <section class="table-card">
     <header class="table-card-head">
-      <div><h2>Active loans</h2><p>Items currently out and their return dates.</p></div>
+      <div><h2>Active loans</h2><p>${stats.active_loans} items out · ${stats.overdue} overdue · ${stats.active_loans - stats.overdue} on time</p></div>
       <a class="link-light" href="${link("/circulation")}">View all ${icon("arrow-right")}</a>
     </header>
     ${activeLoans.length ? `<div class="table-wrap"><table class="data-table">
