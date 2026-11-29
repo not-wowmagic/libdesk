@@ -8,8 +8,17 @@ venv/
 *.db
 
 # Tooling and local artifacts
+.vercel/
 .playwright-mcp/
 docs/
 screenshots/
 *.pdf
 *.docx
+
+# Local working notes
+AUDIT.md
+audit-prompt.md
+demo-script.md
+
+.vercel
+.env*

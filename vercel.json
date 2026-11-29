@@ -1,0 +1,12 @@
+{
+  "routes": [
+    { "handle": "filesystem" },
+    { "src": "/(.*)", "dest": "/api/index" }
+  ],
+  "functions": {
+    "api/index.py": {
+      "includeFiles": "{templates,static}/**",
+      "maxDuration": 30
+    }
+  }
+}
