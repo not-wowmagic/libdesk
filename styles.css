@@ -213,7 +213,6 @@ button {
 .nav-link.active {
   background: var(--navy-light);
   color: #fff;
-  box-shadow: inset 3px 0 0 #60a5fa;
 }
 
 .sidebar-foot {
@@ -1077,7 +1076,7 @@ button {
   color: var(--navy);
 }
 
-.cell-person > span {
+.cell-person > span:not(.avatar) {
   display: flex;
   flex-direction: column;
   min-width: 0;
