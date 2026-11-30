@@ -47,7 +47,7 @@ ORDER BY days_late DESC, l.id;
 
 OVERDUE_SUMMARY_SQL = """
 SELECT COUNT(*) AS overdue_loans,
-       SUM(CAST(julianday(date('now', 'localtime')) - julianday(due_on) AS INTEGER)) AS total_days_late
+       COALESCE(SUM(CAST(julianday(date('now', 'localtime')) - julianday(due_on) AS INTEGER)), 0) AS total_days_late
 FROM loans
 WHERE returned_on IS NULL
   AND due_on < date('now', 'localtime');

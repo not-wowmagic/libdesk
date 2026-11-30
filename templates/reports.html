@@ -49,7 +49,7 @@
           {% if report.number == "03" %}
             <span class="summary-pill">
               <small>Estimated fines</small>
-              <strong>{{ (report.summary_rows[0].total_days_late * library.fine_per_day|float)|money }}</strong>
+              <strong>{{ ((report.summary_rows[0].total_days_late or 0) * (library.fine_per_day|float))|money }}</strong>
             </span>
           {% endif %}
         </div>
