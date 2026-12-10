@@ -99,6 +99,11 @@
         editBookForm.removeAttribute("data-preserved-id");
       } else {
         editBookForm.removeAttribute("data-preserved-id");
+        editBookForm.querySelectorAll("[aria-invalid]").forEach((field) => {
+          field.removeAttribute("aria-invalid");
+          field.removeAttribute("aria-describedby");
+        });
+        document.getElementById("edit-book-error")?.remove();
         editBookForm.querySelector('[name="title"]').value = button.dataset.title || "";
         editBookForm.querySelector('[name="author"]').value = button.dataset.author || "";
         editBookForm.querySelector('[name="isbn"]').value = button.dataset.isbn || "";
@@ -118,6 +123,11 @@
         editMemberForm.removeAttribute("data-preserved-id");
       } else {
         editMemberForm.removeAttribute("data-preserved-id");
+        editMemberForm.querySelectorAll("[aria-invalid]").forEach((field) => {
+          field.removeAttribute("aria-invalid");
+          field.removeAttribute("aria-describedby");
+        });
+        document.getElementById("edit-member-error")?.remove();
         editMemberForm.querySelector('[name="name"]').value = button.dataset.name || "";
         editMemberForm.querySelector('[name="course"]').value = button.dataset.course || "";
         editMemberForm.querySelector('[name="year_level"]').value = button.dataset.year || "1";
