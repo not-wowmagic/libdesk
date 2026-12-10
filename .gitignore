@@ -20,5 +20,10 @@ AUDIT.md
 audit-prompt.md
 demo-script.md
 
-.vercel
+# SQLite sidecars next to the demo database
+*.db-wal
+*.db-shm
+
+# Env files hold secrets; only the names-only template is committed
 .env*
+!.env.example
