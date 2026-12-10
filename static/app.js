@@ -5,12 +5,20 @@
   const body = document.body;
 
   /* Sidebar --------------------------------------------------------------- */
-  const openSidebar = () => body.classList.add("sidebar-open");
-  const closeSidebar = () => body.classList.remove("sidebar-open");
+  const sidebarToggles = document.querySelectorAll("[data-sidebar-toggle]");
 
-  document.querySelectorAll("[data-sidebar-toggle]").forEach((button) => {
+  const setSidebar = (open) => {
+    body.classList.toggle("sidebar-open", open);
+    sidebarToggles.forEach((button) => {
+      button.setAttribute("aria-expanded", String(open));
+    });
+  };
+  const openSidebar = () => setSidebar(true);
+  const closeSidebar = () => setSidebar(false);
+
+  sidebarToggles.forEach((button) => {
     button.addEventListener("click", () => {
-      body.classList.toggle("sidebar-open");
+      setSidebar(!body.classList.contains("sidebar-open"));
     });
   });
 

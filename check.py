@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -631,6 +632,58 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Skip link and sidebar disclosure on the rendered layout page
+        # (authenticated via the TESTING harness user above).
+        # ------------------------------------------------------------------
+        def test_skip_link_disclosure():
+            page = client.get("/").get_data(as_text=True)
+
+            skip = re.search(r'<a\s+class="skip-link"\s+href="#content"', page)
+            main_tag = re.search(r"<main\b[^>]*>", page)
+            main_attrs_ok = bool(
+                main_tag
+                and 'id="content"' in main_tag.group(0)
+                and 'tabindex="-1"' in main_tag.group(0)
+            )
+            main_close = page.find("</main>")
+            footer_at = page.find('class="app-footer"')
+            footer_outside = 0 <= main_close < footer_at
+
+            aside_tag = re.search(r"<aside\b[^>]*>", page)
+            sidebar_id = ""
+            if aside_tag and 'class="sidebar"' in aside_tag.group(0):
+                id_match = re.search(r'id="([^"]+)"', aside_tag.group(0))
+                sidebar_id = id_match.group(1) if id_match else ""
+            toggle_tag = re.search(r"<button\b[^>]*data-sidebar-toggle[^>]*>", page)
+            toggle_attrs = toggle_tag.group(0) if toggle_tag else ""
+            toggle_ok = (
+                'aria-expanded="false"' in toggle_attrs
+                and bool(sidebar_id)
+                and f'aria-controls="{sidebar_id}"' in toggle_attrs
+            )
+
+            body_open_end = page.find(">", page.find("<body")) + 1
+            focusable_before_skip = re.search(
+                r"<(a|button|input|select|textarea)\b",
+                page[body_open_end : skip.start()] if skip else "",
+            )
+            skip_first = bool(
+                skip
+                and not focusable_before_skip
+                and main_tag
+                and skip.start() < main_tag.start()
+                and aside_tag
+                and skip.start() < aside_tag.start()
+            )
+            ok = skip_first and main_attrs_ok and footer_outside and toggle_ok
+            return (
+                ok,
+                f"skip_before_main={skip_first}, main_id_tabindex={main_attrs_ok}, "
+                f"footer_after_main_close={footer_outside}, "
+                f"toggle_disclosure={toggle_ok} (sidebar id={sidebar_id!r})",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +706,10 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "skip link precedes main; footer outside main; toggle disclosure",
+            test_skip_link_disclosure,
+        )
 
         conn.close()
 
