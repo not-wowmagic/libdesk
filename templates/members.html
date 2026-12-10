@@ -40,7 +40,8 @@
 <form class="toolbar" method="get" action="{{ url_for('members') }}" role="search">
   <div class="search-field">
     {{ icon("search") }}
-    <input type="search" name="q" value="{{ query }}"
+    <label class="visually-hidden" for="members-search">Search name or course</label>
+    <input type="search" id="members-search" name="q" value="{{ query }}"
            placeholder="Search name or course…" autocomplete="off">
   </div>
   <select name="course" aria-label="Filter by course">
@@ -123,8 +124,9 @@
               <td>
                 <div class="row-actions">
                   <a class="icon-btn" href="{{ url_for('member_detail', member_id=member.id) }}"
-                     title="View {{ member.name }}">{{ icon("eye") }}</a>
+                     title="View {{ member.name }}" aria-label="View {{ member.name }}">{{ icon("eye") }}</a>
                   <button class="icon-btn" type="button" title="Edit {{ member.name }}"
+                          aria-label="Edit {{ member.name }}"
                           data-edit-member
                           data-action="{{ url_for('edit_member', member_id=member.id) }}"
                           data-id="{{ member.id }}"
@@ -135,7 +137,8 @@
                   </button>
                   <form method="post" action="{{ url_for('delete_member', member_id=member.id) }}"
                         data-confirm="Remove {{ member.name }} and their loan history?">
-                    <button class="icon-btn danger" type="submit" title="Remove {{ member.name }}">
+                    <button class="icon-btn danger" type="submit" title="Remove {{ member.name }}"
+                            aria-label="Remove {{ member.name }}">
                       {{ icon("trash") }}
                     </button>
                   </form>

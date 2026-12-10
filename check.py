@@ -13,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+from html.parser import HTMLParser
 from pathlib import Path
 
 import app as app_module
@@ -631,6 +632,197 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Accessible names (PR-16): icon-only row actions and toolbar searches
+        # ------------------------------------------------------------------
+        class PageProbe(HTMLParser):
+            """Collect elements, labels, and toolbar search inputs per page."""
+
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.elements = []  # (tag, attrs dict)
+                self.labels = {}  # for -> text
+                self.toolbar_searches = []  # attrs dicts of search inputs
+                self._form_classes = []
+                self._label_for = None
+                self._label_text = []
+
+            def handle_starttag(self, tag, attrs):
+                attr = dict(attrs)
+                self.elements.append((tag, attr))
+                if tag == "form":
+                    self._form_classes.append(attr.get("class", ""))
+                elif tag == "label" and attr.get("for"):
+                    self._label_for = attr["for"]
+                    self._label_text = []
+                elif tag == "input" and attr.get("type") == "search":
+                    form = self._form_classes[-1] if self._form_classes else ""
+                    if any("toolbar" in cls for cls in form.split()):
+                        self.toolbar_searches.append(attr)
+
+            def handle_data(self, data):
+                if self._label_for is not None:
+                    self._label_text.append(data)
+
+            def handle_endtag(self, tag):
+                if tag == "form" and self._form_classes:
+                    self._form_classes.pop()
+                elif tag == "label" and self._label_for is not None:
+                    self.labels[self._label_for] = "".join(self._label_text).strip()
+                    self._label_for = None
+                    self._label_text = []
+
+        def probe_page(path):
+            response = client.get(path)
+            probe = PageProbe()
+            probe.feed(response.get_data(as_text=True))
+            return response, probe
+
+        def test_accessible_names():
+            pages = {
+                "catalog": "/catalog",
+                "members": "/members",
+                "dashboard": "/",
+            }
+            row_prefixes = ("View ", "Edit ", "Remove ", "Return ")
+            static_titles = {"Sign out", "Account settings"}
+            unnamed = []
+            total = 0
+            grouped = {}
+            spot_checks = []
+            for page_name, path in pages.items():
+                response, probe = probe_page(path)
+                if response.status_code != 200:
+                    unnamed.append(f"{page_name}: HTTP {response.status_code}")
+                    continue
+                for tag, attr in probe.elements:
+                    if tag not in ("a", "button"):
+                        continue
+                    if "icon-btn" not in attr.get("class", "").split():
+                        continue
+                    title = attr.get("title", "")
+                    inventoried = title in static_titles or title.startswith(
+                        row_prefixes
+                    )
+                    if not inventoried:
+                        continue
+                    total += 1
+                    label = attr.get("aria-label", "").strip()
+                    if not label:
+                        unnamed.append(f"{page_name}: {title!r} has no aria-label")
+                        continue
+                    key = (
+                        page_name,
+                        title.split(" ")[0],
+                    )
+                    grouped.setdefault(key, []).append(label)
+                    spot_checks.append((page_name, label))
+            # Row-scoped labels must not repeat within a page/action group:
+            # two rows must never announce identically.
+            duplicates = [
+                f"{page}/{action}: {len(labels)} labels, "
+                f"{len(set(labels))} distinct"
+                for (page, action), labels in sorted(grouped.items())
+                if len(set(labels)) != len(labels)
+            ]
+            # Dynamic spot-checks against the seed's first book and member.
+            first_title = conn.execute(
+                "SELECT title FROM books ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            first_member = conn.execute(
+                "SELECT name FROM members ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            expected = [
+                f"View {first_title}",
+                f"Edit {first_title}",
+                f"Remove {first_title}",
+                f"View {first_member}",
+                f"Edit {first_member}",
+                f"Remove {first_member}",
+                "Sign out",
+                "Account settings",
+            ]
+            present = {label for _, label in spot_checks}
+            missing = [item for item in expected if item not in present]
+            problems = unnamed + duplicates + [f"missing: {m!r}" for m in missing]
+            ok = not problems and total > 0
+            detail = (
+                f"{total} inventoried icon actions, all aria-labelled; "
+                f"spot-checks include {expected[0]!r} and {expected[3]!r}"
+                if ok else "; ".join(problems[:6])
+            )
+            return ok, detail
+
+        def test_search_labels():
+            pages = {
+                "catalog": "/catalog",
+                "members": "/members",
+                "circulation": "/circulation",
+            }
+            expected = {
+                "catalog": (
+                    "catalog-search",
+                    "Search title, author, or ISBN",
+                    "Search title, author, or ISBN…",
+                ),
+                "members": (
+                    "members-search",
+                    "Search name or course",
+                    "Search name or course…",
+                ),
+                "circulation": (
+                    "circulation-search",
+                    "Search member, book, or accession",
+                    "Member, book, or accession…",
+                ),
+            }
+            problems = []
+            for page_name, path in pages.items():
+                response, probe = probe_page(path)
+                if response.status_code != 200:
+                    problems.append(f"{page_name}: HTTP {response.status_code}")
+                    continue
+                want_id, want_label, want_placeholder = expected[page_name]
+                matches = [
+                    attr for attr in probe.toolbar_searches
+                    if attr.get("id") == want_id
+                ]
+                if len(matches) != 1:
+                    problems.append(
+                        f"{page_name}: {len(matches)} toolbar searches "
+                        f"with id={want_id!r}"
+                    )
+                    continue
+                if probe.labels.get(want_id) != want_label:
+                    problems.append(
+                        f"{page_name}: label[for={want_id!r}]="
+                        f"{probe.labels.get(want_id)!r}"
+                    )
+                if matches[0].get("placeholder") != want_placeholder:
+                    problems.append(
+                        f"{page_name}: placeholder changed to "
+                        f"{matches[0].get('placeholder')!r}"
+                    )
+                id_count = sum(
+                    1 for _tag, attr in probe.elements
+                    if attr.get("id") == want_id
+                )
+                if id_count != 1:
+                    problems.append(f"{page_name}: id {want_id!r} x{id_count}")
+                # Every toolbar search on the page must be label-paired.
+                for attr in probe.toolbar_searches:
+                    if not probe.labels.get(attr.get("id", "")):
+                        problems.append(
+                            f"{page_name}: toolbar search "
+                            f"{attr.get('id')!r} has no label"
+                        )
+            ok = not problems
+            return ok, (
+                "catalog/members/circulation toolbar searches each have a "
+                "label[for] pairing; placeholders unchanged"
+                if ok else "; ".join(problems[:6])
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -648,6 +840,14 @@ def main() -> int:
         run_test("transitive matches hand-computed expectation", test_transitive)
         run_test("optional author closure contains R and is transitive", test_author_closure)
         run_test("report queries execute and agree with the data", test_reports)
+        run_test(
+            "inventoried icon actions expose distinct accessible names",
+            test_accessible_names,
+        )
+        run_test(
+            "toolbar searches have label[for] pairing",
+            test_search_labels,
+        )
         run_test(
             "borrowing decrements by 1 and returning restores availability",
             test_borrow_return,
