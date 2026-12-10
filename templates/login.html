@@ -70,6 +70,7 @@
         <button class="btn primary block" type="submit">Sign in</button>
       </form>
 
+      {% if show_demo_accounts %}
       <div class="demo-box">
         <p class="demo-title">Demo accounts</p>
         <button class="demo-account" type="button"
@@ -83,6 +84,7 @@
           <code>student / student123</code>
         </button>
       </div>
+      {% endif %}
     </div>
   </section>
 </main>

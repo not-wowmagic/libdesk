@@ -10,10 +10,14 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from werkzeug.security import check_password_hash
 
 import app as app_module
 import libdesk_math as dm
@@ -71,10 +75,16 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="libdesk-check-") as temp_dir:
         db_path = Path(temp_dir) / "check.db"
+        # Dev-mode test configuration: LIBDESK_DEV=1 is the ONLY way demo
+        # accounts are seeded, so the checks below run with it on for the
+        # main database. Non-dev records further down flip it off locally
+        # (and restore it), never relying on any TESTING bypass.
+        os.environ["LIBDESK_DEV"] = "1"
         seed.seed_database(db_path, verbose=False)
 
         app_module.app.config.update(
             TESTING=True,
+            DEV_MODE=True,
             DB_PATH=str(db_path),
             SECRET_KEY="libdesk-check-secret",
         )
@@ -631,6 +641,311 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Demo gating (LIBDESK_DEV=1 only) and first-librarian bootstrap
+        # ------------------------------------------------------------------
+        _GATE_ENV_KEYS = (
+            "LIBDESK_DEV",
+            "LIBDESK_BOOTSTRAP_USERNAME",
+            "LIBDESK_BOOTSTRAP_PASSWORD",
+            "LIBDESK_BOOTSTRAP_DISPLAY_NAME",
+        )
+
+        def _save_gate_env():
+            return {key: os.environ.get(key) for key in _GATE_ENV_KEYS}
+
+        def _restore_gate_env(saved):
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+        def _fresh_user_rows(filename, env):
+            """Ensure support schema on a fresh DB under *env*; return rows.
+
+            *env* values of None remove the variable. Rows are
+            (username, role, password_hash, display_name).
+            """
+            from support import ensure_support_schema
+
+            saved = _save_gate_env()
+            try:
+                for key, value in env.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                conn_fresh = sqlite3.connect(Path(temp_dir) / filename)
+                try:
+                    ensure_support_schema(conn_fresh)
+                    conn_fresh.commit()
+                    return conn_fresh.execute(
+                        "SELECT username, role, password_hash, display_name "
+                        "FROM users ORDER BY id"
+                    ).fetchall()
+                finally:
+                    conn_fresh.close()
+            finally:
+                _restore_gate_env(saved)
+
+        def test_demo_seeding_gate():
+            dev_rows = _fresh_user_rows(
+                "gate-dev.db",
+                {
+                    "LIBDESK_DEV": "1",
+                    "LIBDESK_BOOTSTRAP_PASSWORD": None,
+                    "LIBDESK_BOOTSTRAP_USERNAME": None,
+                },
+            )
+            nondev_rows = _fresh_user_rows(
+                "gate-nondeven.db",
+                {
+                    "LIBDESK_DEV": None,
+                    "LIBDESK_BOOTSTRAP_PASSWORD": None,
+                    "LIBDESK_BOOTSTRAP_USERNAME": None,
+                },
+            )
+            # Only exactly "1" enables demo mode; other truthy-looking
+            # values must not seed demo accounts either.
+            also_rows = _fresh_user_rows(
+                "gate-notone.db",
+                {
+                    "LIBDESK_DEV": "true",
+                    "LIBDESK_BOOTSTRAP_PASSWORD": None,
+                    "LIBDESK_BOOTSTRAP_USERNAME": None,
+                },
+            )
+            dev_names = [row[0] for row in dev_rows]
+            ok = (
+                dev_names == ["librarian", "student"]
+                and [row[1] for row in dev_rows] == ["librarian", "student"]
+                and nondev_rows == []
+                and also_rows == []
+            )
+            return (
+                ok,
+                f"LIBDESK_DEV=1 users={dev_names}; non-dev users="
+                f"{[row[0] for row in nondev_rows]}; LIBDESK_DEV=true users="
+                f"{[row[0] for row in also_rows]}",
+            )
+
+        def test_login_demo_box_dev_only():
+            # TESTING is forced off so no test bypass can mask the real
+            # login page; DEV_MODE alone drives the demo box.
+            saved_testing = app_module.app.config.get("TESTING")
+            saved_dev = app_module.app.config.get("DEV_MODE")
+            app_module.app.config["TESTING"] = False
+            try:
+                app_module.app.config["DEV_MODE"] = False
+                nondev_page = app_module.app.test_client().get("/login")
+                nondev_text = nondev_page.get_data(as_text=True)
+                app_module.app.config["DEV_MODE"] = True
+                dev_page = app_module.app.test_client().get("/login")
+                dev_text = dev_page.get_data(as_text=True)
+            finally:
+                app_module.app.config["TESTING"] = saved_testing
+                app_module.app.config["DEV_MODE"] = saved_dev
+            ok = (
+                nondev_page.status_code == 200
+                and "Demo accounts" not in nondev_text
+                and "library123" not in nondev_text
+                and dev_page.status_code == 200
+                and "Demo accounts" in dev_text
+                and "library123" in dev_text
+            )
+            return (
+                ok,
+                f"non-dev /login -> {nondev_page.status_code}, demo box "
+                f"shown={'Demo accounts' in nondev_text}; dev /login -> "
+                f"{dev_page.status_code}, demo box shown="
+                f"{'Demo accounts' in dev_text}",
+            )
+
+        def test_demo_credentials_rejected_nondeven():
+            nondb = Path(temp_dir) / "gate-login.db"
+            rows = _fresh_user_rows(
+                "gate-login.db",
+                {
+                    "LIBDESK_DEV": None,
+                    "LIBDESK_BOOTSTRAP_PASSWORD": None,
+                    "LIBDESK_BOOTSTRAP_USERNAME": None,
+                },
+            )
+            saved_env = _save_gate_env()
+            saved_config = {
+                key: app_module.app.config.get(key)
+                for key in ("DB_PATH", "TESTING", "DEV_MODE")
+            }
+            try:
+                os.environ.pop("LIBDESK_DEV", None)
+                os.environ.pop("LIBDESK_BOOTSTRAP_PASSWORD", None)
+                app_module.app.config.update(
+                    DB_PATH=str(nondb), TESTING=False, DEV_MODE=False
+                )
+                fresh = app_module.app.test_client()
+                login_page = fresh.get("/login")
+                attempt = fresh.post(
+                    "/login",
+                    data={"username": "librarian", "password": "library123"},
+                    follow_redirects=False,
+                )
+                text = attempt.get_data(as_text=True)
+            finally:
+                _restore_gate_env(saved_env)
+                app_module.app.config.update(saved_config)
+            ok = (
+                rows == []
+                and login_page.status_code == 200
+                and "Demo accounts" not in login_page.get_data(as_text=True)
+                and attempt.status_code == 200
+                and "Invalid username or password." in text
+            )
+            return (
+                ok,
+                f"non-dev DB users={[row[0] for row in rows]}; demo login "
+                f"attempt -> {attempt.status_code}, rejected="
+                f"{'Invalid username or password.' in text}",
+            )
+
+        def test_bootstrap_first_librarian():
+            absent_rows = _fresh_user_rows(
+                "boot-absent.db",
+                {
+                    "LIBDESK_DEV": None,
+                    "LIBDESK_BOOTSTRAP_PASSWORD": None,
+                    "LIBDESK_BOOTSTRAP_USERNAME": None,
+                },
+            )
+            short_rows = _fresh_user_rows(
+                "boot-short.db",
+                {
+                    "LIBDESK_DEV": None,
+                    "LIBDESK_BOOTSTRAP_PASSWORD": "short7!",
+                    "LIBDESK_BOOTSTRAP_USERNAME": None,
+                },
+            )
+            created = _fresh_user_rows(
+                "boot-created.db",
+                {
+                    "LIBDESK_DEV": None,
+                    "LIBDESK_BOOTSTRAP_PASSWORD": "bootstrap-check-pass-1",
+                    "LIBDESK_BOOTSTRAP_USERNAME": "chief",
+                    "LIBDESK_BOOTSTRAP_DISPLAY_NAME": "Chief Librarian",
+                },
+            )
+            # Idempotency: re-running ensure on the same DB with a
+            # DIFFERENT bootstrap password must not overwrite the hash.
+            from support import ensure_support_schema
+
+            saved = _save_gate_env()
+            try:
+                os.environ.pop("LIBDESK_DEV", None)
+                os.environ["LIBDESK_BOOTSTRAP_PASSWORD"] = (
+                    "bootstrap-check-pass-2"
+                )
+                os.environ["LIBDESK_BOOTSTRAP_USERNAME"] = "chief"
+                os.environ["LIBDESK_BOOTSTRAP_DISPLAY_NAME"] = "Chief Librarian"
+                conn_boot = sqlite3.connect(Path(temp_dir) / "boot-created.db")
+                try:
+                    ensure_support_schema(conn_boot)
+                    conn_boot.commit()
+                    rerun_rows = conn_boot.execute(
+                        "SELECT username, role, password_hash, display_name "
+                        "FROM users ORDER BY id"
+                    ).fetchall()
+                finally:
+                    conn_boot.close()
+            finally:
+                _restore_gate_env(saved)
+
+            created_ok = (
+                len(created) == 1
+                and created[0][0] == "chief"
+                and created[0][1] == "librarian"
+                and created[0][3] == "Chief Librarian"
+                and check_password_hash(
+                    created[0][2], "bootstrap-check-pass-1"
+                )
+                and not check_password_hash(
+                    created[0][2], "wrong-password-xyz"
+                )
+            )
+            idempotent_ok = (
+                len(rerun_rows) == 1
+                and rerun_rows[0][2] == created[0][2]
+                and not check_password_hash(
+                    rerun_rows[0][2], "bootstrap-check-pass-2"
+                )
+            ) if created and rerun_rows else False
+            ok = (
+                absent_rows == []
+                and short_rows == []
+                and created_ok
+                and idempotent_ok
+            )
+            return (
+                ok,
+                f"absent password users={[r[0] for r in absent_rows]}; "
+                f"short password users={[r[0] for r in short_rows]}; "
+                f"bootstrap users={[r[0] for r in created]}; rerun keeps "
+                f"original password={idempotent_ok}",
+            )
+
+        def test_startup_refuses_nondeven_seeding():
+            # Throwaway subprocesses: every seeding entrypoint must refuse
+            # loudly in non-dev mode without a bootstrap password, rather
+            # than silently producing a demo-seeded or locked-out DB.
+            # LIBDESK_TESTING is deliberately left inherited if present:
+            # it is only an import seam after PR #2, never a seeding gate.
+            repo = Path(__file__).resolve().parent
+            base_env = dict(os.environ)
+            for key in _GATE_ENV_KEYS:
+                base_env.pop(key, None)
+
+            app_db = Path(temp_dir) / "startup-app.db"
+            app_run = subprocess.run(
+                [sys.executable, "app.py"],
+                cwd=repo,
+                env={**base_env, "LIBDESK_DB": str(app_db), "PORT": "5199"},
+                capture_output=True, text=True, timeout=30,
+            )
+            seed_run = subprocess.run(
+                [sys.executable, "seed.py"],
+                cwd=repo, env=base_env,
+                capture_output=True, text=True, timeout=30,
+            )
+            api_tmp = Path(temp_dir) / "api-tmp"
+            api_tmp.mkdir(exist_ok=True)
+            api_run = subprocess.run(
+                [sys.executable, "-c", "import api.index"],
+                cwd=repo,
+                env={**base_env, "TMP": str(api_tmp), "TEMP": str(api_tmp)},
+                capture_output=True, text=True, timeout=30,
+            )
+
+            app_out = app_run.stdout + app_run.stderr
+            seed_out = seed_run.stdout + seed_run.stderr
+            api_out = api_run.stdout + api_run.stderr
+            ok = (
+                app_run.returncode != 0
+                and "Refusing to start" in app_out
+                and not app_db.exists()
+                and seed_run.returncode != 0
+                and "Refusing to seed" in seed_out
+                and api_run.returncode != 0
+                and "Refusing to seed a non-dev database" in api_out
+            )
+            return (
+                ok,
+                f"app.py rc={app_run.returncode} refused="
+                f"{'Refusing to start' in app_out} db_created={app_db.exists()}; "
+                f"seed.py rc={seed_run.returncode} refused="
+                f"{'Refusing to seed' in seed_out}; api import rc="
+                f"{api_run.returncode} refused="
+                f"{'Refusing to seed a non-dev database' in api_out}",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +968,26 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "non-dev fresh DB seeds no demo accounts (LIBDESK_DEV=1 only)",
+            test_demo_seeding_gate,
+        )
+        run_test(
+            "login demo box appears only in dev mode",
+            test_login_demo_box_dev_only,
+        )
+        run_test(
+            "demo credentials cannot log in on a non-dev DB",
+            test_demo_credentials_rejected_nondeven,
+        )
+        run_test(
+            "first-librarian env bootstrap is idempotent and opt-in",
+            test_bootstrap_first_librarian,
+        )
+        run_test(
+            "startup entrypoints refuse non-dev demo seeding without bootstrap",
+            test_startup_refuses_nondeven_seeding,
+        )
 
         conn.close()
 
