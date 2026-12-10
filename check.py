@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -487,6 +488,67 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Tap targets in the served stylesheet (row actions, toast close,
+        # password toggle). Browser bounding boxes are the primary evidence;
+        # this record guards the CSS values themselves.
+        # ------------------------------------------------------------------
+        def test_tap_targets():
+            response = client.get("/static/style.css")
+            if response.status_code != 200:
+                return False, f"stylesheet served with status {response.status_code}"
+            css = response.get_data(as_text=True)
+            rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+
+            def block_for(selector):
+                for selectors, body in rules:
+                    cleaned = re.sub(r"/\*.*?\*/", "", selectors, flags=re.S)
+                    if selector in [part.strip() for part in cleaned.split(",")]:
+                        return body
+                raise ValueError(f"CSS rule not found: {selector}")
+
+            def px(body, prop):
+                match = re.search(
+                    r"(?<![\w-])" + re.escape(prop) + r"\s*:\s*([\d.]+)px", body
+                )
+                if match is None:
+                    raise ValueError(f"CSS declaration not found: {prop}")
+                return float(match.group(1))
+
+            def size(body, width_prop, height_prop):
+                return px(body, width_prop), px(body, height_prop)
+
+            row_icon = block_for(".row-actions .icon-btn")
+            cell_icon = block_for(".data-table td form .icon-btn")
+            cell_small = block_for(".data-table td form .btn.small")
+            row_gap = px(block_for(".row-actions"), "gap")
+            toast_close = block_for(".toast-close")
+            pw_toggle = block_for(".password-toggle")
+
+            cases = [
+                ("row-actions gap", row_gap, 6),
+                ("row-actions .icon-btn width", px(row_icon, "width"), 40),
+                ("row-actions .icon-btn height", px(row_icon, "height"), 40),
+                ("data-table td form .icon-btn width", px(cell_icon, "width"), 40),
+                ("data-table td form .icon-btn height", px(cell_icon, "height"), 40),
+                ("data-table td form .btn.small min-width", px(cell_small, "min-width"), 40),
+                ("data-table td form .btn.small min-height", px(cell_small, "min-height"), 40),
+                ("toast-close width", size(toast_close, "width", "height")[0], 32),
+                ("toast-close height", size(toast_close, "width", "height")[1], 32),
+                ("password-toggle width", size(pw_toggle, "width", "height")[0], 40),
+                ("password-toggle height", size(pw_toggle, "width", "height")[1], 40),
+                (
+                    "password-wrap input padding-right",
+                    px(block_for(".password-wrap input"), "padding-right"),
+                    52,
+                ),
+            ]
+            ok = all(actual >= minimum for _, actual, minimum in cases)
+            detail = "; ".join(
+                f"{label}={actual:g}px (min {minimum:g})" for label, actual, minimum in cases
+            )
+            return ok, detail
+
+        # ------------------------------------------------------------------
         # Borrow and return through the real HTTP endpoints
         # ------------------------------------------------------------------
         def test_borrow_return():
@@ -648,6 +710,11 @@ def main() -> int:
         run_test("transitive matches hand-computed expectation", test_transitive)
         run_test("optional author closure contains R and is transitive", test_author_closure)
         run_test("report queries execute and agree with the data", test_reports)
+        run_test(
+            "tap targets: row actions >=40px with >=6px gaps, toast close "
+            ">=32px and password toggle >=40px",
+            test_tap_targets,
+        )
         run_test(
             "borrowing decrements by 1 and returning restores availability",
             test_borrow_return,

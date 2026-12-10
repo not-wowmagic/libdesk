@@ -600,11 +600,28 @@ button {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 2px;
+  gap: 6px;
 }
 
 .row-actions form {
   display: inline-flex;
+}
+
+/* Tap targets: row actions in tables get a 40px hit area with 6px between
+   neighbours. Scoped to table cells so dialog closes and chrome icon
+   buttons (topbar, sidebar) keep their current size. */
+.row-actions .icon-btn,
+.data-table td form .icon-btn {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+}
+
+.data-table td form .btn.small {
+  min-width: 40px;
+  min-height: 40px;
 }
 
 .badge {
@@ -1614,7 +1631,7 @@ button {
 }
 
 .password-wrap input {
-  padding-right: 42px;
+  padding-right: 52px;
 }
 
 .password-toggle {
@@ -1623,8 +1640,8 @@ button {
   right: 5px;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 40px;
+  height: 40px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -2727,9 +2744,14 @@ button {
 }
 
 .toast-close {
+  display: grid;
   flex: 0 0 auto;
+  place-items: center;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted-light);
 }
