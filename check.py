@@ -80,6 +80,12 @@ def main() -> int:
         )
         client = app_module.app.test_client()
 
+        # Registered before the first request so the 500 handler can be
+        # exercised end to end. Exists only in this check process.
+        @app_module.app.get("/__check_boom")
+        def _check_boom():
+            raise RuntimeError("check boom")
+
         conn = sqlite3.connect(db_path, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -630,6 +636,91 @@ def main() -> int:
                 f"active loans stayed {after_active}",
             )
 
+        def test_hardening():
+            health = client.get("/healthz")
+            health_body = health.get_json() or {}
+            page = client.get("/catalog")
+            headers_ok = (
+                health.headers.get("X-Content-Type-Options") == "nosniff"
+                and health.headers.get("X-Frame-Options") == "DENY"
+                and health.headers.get("Referrer-Policy") == "same-origin"
+                and "default-src 'self'" in health.headers.get(
+                    "Content-Security-Policy", ""
+                )
+                and page.headers.get("Cache-Control") == "no-store"
+            )
+            # Unauthenticated probe with TESTING off: a fresh client has no
+            # session, so the auto-librarian bypass cannot mask a gated route.
+            # Then point DB_PATH at a directory (unopenable) to prove the
+            # probe and login fail cleanly instead of redirect-looping.
+            app_module.app.config["TESTING"] = False
+            try:
+                probe = app_module.app.test_client().get("/healthz")
+                previous_db = app_module.app.config["DB_PATH"]
+                app_module.app.config["DB_PATH"] = temp_dir
+                try:
+                    broken_probe = app_module.app.test_client().get("/healthz")
+                    broken_login = app_module.app.test_client().get("/login")
+                finally:
+                    app_module.app.config["DB_PATH"] = previous_db
+            finally:
+                app_module.app.config["TESTING"] = True
+            probe_body = probe.get_json() or {}
+            broken_body = broken_probe.get_json() or {}
+            ok = (
+                health.status_code == 200
+                and health_body.get("status") == "ok"
+                and page.status_code == 200
+                and headers_ok
+                and probe.status_code == 200
+                and probe_body.get("status") == "ok"
+                and broken_probe.status_code == 500
+                and broken_body.get("status") == "error"
+                and broken_login.status_code == 500
+            )
+            return (
+                ok,
+                f"/healthz -> {health.status_code} {health_body}, "
+                f"/catalog Cache-Control: {page.headers.get('Cache-Control')}, "
+                f"unauth /healthz -> {probe.status_code}, "
+                f"DB-down /healthz -> {broken_probe.status_code}, "
+                f"/login -> {broken_login.status_code}",
+            )
+
+        def test_error_page():
+            previous = app_module.app.config.get("PROPAGATE_EXCEPTIONS")
+            app_module.app.config["PROPAGATE_EXCEPTIONS"] = False
+            try:
+                response = client.get("/__check_boom")
+            finally:
+                app_module.app.config["PROPAGATE_EXCEPTIONS"] = previous
+            text = response.get_data(as_text=True)
+            # Unauthenticated branch: TESTING off + fresh client (no session)
+            # must redirect to login instead of rendering the page.
+            app_module.app.config["PROPAGATE_EXCEPTIONS"] = False
+            app_module.app.config["TESTING"] = False
+            try:
+                anon = app_module.app.test_client().get("/__check_boom")
+            finally:
+                app_module.app.config["TESTING"] = True
+                app_module.app.config["PROPAGATE_EXCEPTIONS"] = previous
+            ok = (
+                response.status_code == 500
+                and "Something went wrong" in text
+                and "RuntimeError" not in text
+                and "Traceback" not in text
+                and anon.status_code == 302
+                and anon.headers.get("Location", "").endswith("/login")
+            )
+            return (
+                ok,
+                f"/__check_boom -> {response.status_code}, "
+                f"500 page shown, exception details hidden: "
+                f"{'RuntimeError' not in text and 'Traceback' not in text}, "
+                f"unauthenticated -> {anon.status_code} "
+                f"{anon.headers.get('Location', '')}",
+            )
+
         # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
@@ -653,6 +744,14 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "healthz answers probe and security headers are set",
+            test_hardening,
+        )
+        run_test(
+            "unhandled errors render the 500 page without leaking",
+            test_error_page,
+        )
 
         conn.close()
 
