@@ -129,10 +129,22 @@ company with specialist teams, not one giant rewrite.
 ## Roadmap — small PRs in order (evidence anchors abbreviated; full audit
 findings in the appendix below)
 
-Wave 0 — operability floor (PR-1 DONE in the PR carrying this prompt):
-- PR-1 Headers/health/500: `after_request` CSP+nosniff+DENY+Referrer-Policy+
-  HTML no-store; unauthenticated `GET /healthz` (`SELECT 1`); `500.html` +
-  logged handler. Files: `app.py`, `templates/500.html`, `check.py` (+2 records).
+Wave 0 — operability floor (PR-1 DONE — see PR):
+- PR-1 Headers/health/500: **done** in
+  https://github.com/not-wowmagic/libdesk/pull/1 (impl `acaf08f` on
+  `feat/production-hardening`, base `origin/main@321a495`). `after_request`
+  CSP+nosniff+DENY+Referrer-Policy+HTML no-store; unauthenticated
+  `GET /healthz` (`SELECT 1`); `500.html` + logged handler. Files: `app.py`,
+  `templates/500.html`, `check.py` (+2 records).
+  Decision record: CSP keeps `'unsafe-inline'` for style/script because the
+  codebase still has inline `style=` width bars (catalog/dashboard/insights)
+  and one `onclick="window.print()"` (reports) — tightening those belongs to
+  the later UX PRs, not PR-1. Unauthenticated 500s redirect to `/login`
+  (mirrors the 404/403 handlers) and `/healthz` answers JSON 500, so a dead
+  database fails probes cleanly instead of redirect-looping through
+  `base.html`, which re-queries the DB. Verify: `python check.py` 17/17
+  (both new records fail on `origin/main` code), live curl probes, browser
+  console 0 errors on login/dashboard/my-loans/reports.
 
 Wave 1 — fail-closed config & auth (security blockers; sequential, disjoint hunks):
 - PR-2 Secret gate + cookie policy + env hygiene: refuse start without
