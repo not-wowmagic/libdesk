@@ -503,7 +503,7 @@ def main() -> int:
             return match.group(1)
 
         def _css_decl(block, prop):
-            match = re.search(re.escape(prop) + r"\s*:\s*([^;]+);", block)
+            match = re.search(r"(?<![\w-])" + re.escape(prop) + r"\s*:\s*([^;]+);", block)
             if match is None:
                 raise ValueError(f"CSS declaration not found: {prop}")
             return match.group(1).strip()
@@ -567,24 +567,34 @@ def main() -> int:
             if alpha_match is None:
                 raise ValueError("nav-section color is not rgba(255, 255, 255, alpha)")
             sidebar_block = _css_block(css, r"\.sidebar")
+            lightest_stop = _lightest_gradient_stop(sidebar_block, tokens)
             nav_cases = []
-            for bg_label in ("navy", "lightest-stop"):
-                bg = (
-                    tokens["navy"]
-                    if bg_label == "navy"
-                    else _lightest_gradient_stop(sidebar_block, tokens)
-                )
+            for bg_label, bg in (("navy", tokens["navy"]), ("lightest-stop", lightest_stop)):
                 fg = _blend_over("#ffffff", float(alpha_match.group(1)), bg)
                 nav_cases.append((f"nav-section vs sidebar {bg_label}", fg, bg))
+            radial = re.search(
+                r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)",
+                _css_decl(sidebar_block, "background"),
+            )
+            if radial is None:
+                raise ValueError("sidebar radial glow not found")
+            glow_hex = "#%02x%02x%02x" % tuple(
+                int(radial.group(index)) for index in (1, 2, 3)
+            )
+            glow_bg = _blend_over(glow_hex, float(radial.group(4)), lightest_stop)
+            glow_fg = _blend_over("#ffffff", float(alpha_match.group(1)), glow_bg)
+            nav_cases.append(("nav-section vs sidebar glow composite", glow_fg, glow_bg))
             footer_fg = _resolve_color(
                 _css_decl(_css_block(css, r"\.app-footer"), "color"), tokens
             )
             badge_block = _css_block(css, r"\.badge\.grey")
             badge_fg = _resolve_color(_css_decl(badge_block, "color"), tokens)
             badge_bg = _resolve_color(_css_decl(badge_block, "background"), tokens)
+            placeholder_block = _css_block(css, r"::placeholder[^{]*")
             placeholder_fg = _resolve_color(
-                _css_decl(_css_block(css, r"::placeholder[^{]*"), "color"), tokens
+                _css_decl(placeholder_block, "color"), tokens
             )
+            placeholder_opacity = _css_decl(placeholder_block, "opacity")
             field_bg = _resolve_color(
                 _css_decl(_css_block(css, r"\.field textarea"), "background"), tokens
             )
@@ -604,6 +614,9 @@ def main() -> int:
                 ratio = _contrast(fg, bg)
                 ok = ok and ratio >= 4.5
                 parts.append(f"{label}: {fg} on {bg} = {ratio:.2f}:1")
+            opacity_ok = placeholder_opacity == "1"
+            ok = ok and opacity_ok
+            parts.append(f"placeholder opacity={placeholder_opacity}")
             return ok, "; ".join(parts)
 
         def test_focus_contrast():
@@ -641,12 +654,24 @@ def main() -> int:
                 ratio = _contrast(fg, bg)
                 ok = ok and ratio >= 3.0
                 parts.append(f"{label}: {fg} on {bg} = {ratio:.2f}:1")
-            suppressed = re.search(r"outline\s*:\s*(none|0)\b", css)
-            ok = ok and suppressed is None
+            control_suppressed = []
+            for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+                if not re.search(r"(?<![\w-])outline\s*:\s*(none|0)\b", body):
+                    continue
+                # main:focus (the skip-link target, PR #15) is focused
+                # programmatically, never by Tab, and is not a control.
+                if re.search(
+                    r"input|select|textarea|button|:focus-visible"
+                    r"|(?:^|[\s>+~,(])(?:a|input|select|textarea|button)(?:[\s>.:#\[]|$)"
+                    r"|^\s*:focus\b",
+                    selector,
+                ):
+                    control_suppressed.append(selector.strip().splitlines()[-1].strip())
+            ok = ok and not control_suppressed
             parts.append(
-                "no outline suppression found"
-                if suppressed is None
-                else f"outline suppression remains: {suppressed.group(0)}"
+                "no outline suppression on controls"
+                if not control_suppressed
+                else f"outline suppressed on: {control_suppressed}"
             )
             return ok, "; ".join(parts)
 
