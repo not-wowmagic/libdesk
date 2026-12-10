@@ -30,16 +30,19 @@
         </div>
 
         <form class="stack-form" method="post" action="{{ url_for('settings') }}">
+          {% if settings_field %}<p class="form-note" id="settings-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
           <div class="field">
             <label for="library_name">Library name</label>
             <input id="library_name" name="library_name" type="text"
-                   value="{{ values.library_name }}" required>
+                   value="{{ values.library_name }}" required
+                   {% if settings_field == 'library_name' %}aria-invalid="true" aria-describedby="settings-error"{% endif %}>
           </div>
 
           <div class="field-row">
             <div class="field">
               <label for="default_loan_days">Default loan length</label>
-              <select id="default_loan_days" name="default_loan_days">
+              <select id="default_loan_days" name="default_loan_days"
+                      {% if settings_field == 'default_loan_days' %}aria-invalid="true" aria-describedby="settings-error"{% endif %}>
                 {% for length in loan_lengths %}
                   <option value="{{ length }}"
                     {% if values.default_loan_days == length|string %}selected{% endif %}>
@@ -51,7 +54,8 @@
             <div class="field">
               <label for="fine_per_day">Fine per day</label>
               <input id="fine_per_day" name="fine_per_day" type="number"
-                     min="0" step="0.01" value="{{ values.fine_per_day }}">
+                     min="0" step="0.01" value="{{ values.fine_per_day }}"
+                     {% if settings_field == 'fine_per_day' %}aria-invalid="true" aria-describedby="settings-error"{% endif %}>
             </div>
           </div>
 
@@ -114,25 +118,29 @@
       <div class="card-head">
         <div>
           <h2>Change password</h2>
-          <p>Use at least eight characters.</p>
+          <p id="password-hint">Use at least eight characters.</p>
         </div>
       </div>
       <form class="stack-form" method="post" action="{{ url_for('change_password') }}">
+        {% if password_field %}<p class="form-note" id="password-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
         <div class="field">
           <label for="current_password">Current password</label>
           <input id="current_password" name="current_password" type="password" required
-                 autocomplete="current-password">
+                 autocomplete="current-password"
+                 {% if password_field == 'current_password' %}aria-invalid="true" aria-describedby="password-error"{% endif %}>
         </div>
         <div class="field-row">
           <div class="field">
             <label for="new_password">New password</label>
             <input id="new_password" name="new_password" type="password" minlength="8" required
-                   autocomplete="new-password">
+                   autocomplete="new-password" aria-describedby="password-hint{% if password_field == 'new_password' %} password-error{% endif %}"
+                   {% if password_field == 'new_password' %}aria-invalid="true"{% endif %}>
           </div>
           <div class="field">
             <label for="confirm_password">Confirm new password</label>
             <input id="confirm_password" name="confirm_password" type="password" minlength="8" required
-                   autocomplete="new-password">
+                   autocomplete="new-password" aria-describedby="password-hint{% if password_field == 'confirm_password' %} password-error{% endif %}"
+                   {% if password_field == 'confirm_password' %}aria-invalid="true"{% endif %}>
           </div>
         </div>
         <div class="form-actions">

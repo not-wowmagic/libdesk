@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -631,6 +632,243 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Validation preservation: refused POSTs keep typed input + culprit
+        # ------------------------------------------------------------------
+        def _tag(html, element_id):
+            match = re.search(
+                rf'<(?:input|select|textarea)\b[^>]*\bid="{element_id}"[^>]*>',
+                html,
+            )
+            return match.group(0) if match else ""
+
+        def _field_value(html, element_id):
+            match = re.search(r'value="([^"]*)"', _tag(html, element_id))
+            return match.group(1) if match else None
+
+        def _marked(html, element_id):
+            tag = _tag(html, element_id)
+            described = re.search(r'aria-describedby="([^"]+)"', tag)
+            if 'aria-invalid="true"' not in tag or not described:
+                return False
+            for ref in described.group(1).split():
+                found = re.search(rf'id="{ref}"[^>]*>([^<]+)', html)
+                if found and found.group(1).strip():
+                    return True
+            return False
+
+        def _refusal(post_url, data, get_url):
+            refused = client.post(post_url, data=data)
+            location = refused.headers.get("Location", "")
+            followed = client.get(get_url)
+            return location, followed.get_data(as_text=True)
+
+        def test_book_add_preserved():
+            location, html = _refusal(
+                "/catalog/add",
+                {
+                    "title": "",
+                    "author": "Preserved Author",
+                    "isbn": "9780000000999",
+                    "category": "Databases",
+                    "copies": "3",
+                },
+                "/catalog#add-book",
+            )
+            clean = client.get("/catalog").get_data(as_text=True)
+            ok = (
+                location.endswith("/catalog#add-book")
+                and _field_value(html, "add-author") == "Preserved Author"
+                and _field_value(html, "add-isbn") == "9780000000999"
+                and _marked(html, "add-title")
+                and _field_value(clean, "add-author") == ""
+            )
+            return ok, f"location={location}"
+
+        def test_book_add_duplicate_isbn():
+            existing = conn.execute(
+                "SELECT isbn FROM books ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            location, html = _refusal(
+                "/catalog/add",
+                {
+                    "title": "Duplicate ISBN Title",
+                    "author": "Someone",
+                    "isbn": existing,
+                    "category": "Databases",
+                    "copies": "1",
+                },
+                "/catalog#add-book",
+            )
+            ok = (
+                location.endswith("/catalog#add-book")
+                and _field_value(html, "add-title") == "Duplicate ISBN Title"
+                and _marked(html, "add-isbn")
+            )
+            return ok, f"location={location}"
+
+        def test_book_edit_preserved():
+            book = conn.execute(
+                "SELECT id FROM books ORDER BY id LIMIT 1"
+            ).fetchone()
+            location, html = _refusal(
+                f"/catalog/{book[0]}/edit",
+                {
+                    "title": "Typed Edit Title",
+                    "author": "",
+                    "isbn": "9780000000123",
+                    "category": "History",
+                },
+                f"/catalog?edit={book[0]}",
+            )
+            clean = client.get("/catalog").get_data(as_text=True)
+            ok = (
+                location.endswith(f"/catalog?edit={book[0]}")
+                and _field_value(html, "edit-title") == "Typed Edit Title"
+                and _field_value(html, "edit-isbn") == "9780000000123"
+                and _marked(html, "edit-author")
+                and _field_value(clean, "edit-title") == ""
+                and 'data-preserved="true"' not in clean
+            )
+            return ok, f"location={location}"
+
+        def test_member_add_preserved():
+            location, html = _refusal(
+                "/members/add",
+                {"name": "", "course": "BS Computer Science", "year_level": "2"},
+                "/members#add-member",
+            )
+            clean = client.get("/members").get_data(as_text=True)
+            ok = (
+                location.endswith("/members#add-member")
+                and _field_value(html, "add-course") == "BS Computer Science"
+                and _marked(html, "add-name")
+                and _field_value(clean, "add-course") == ""
+            )
+            return ok, f"location={location}"
+
+        def test_member_edit_preserved():
+            member = conn.execute(
+                "SELECT id FROM members ORDER BY id LIMIT 1"
+            ).fetchone()
+            location, html = _refusal(
+                f"/members/{member[0]}/edit",
+                {"name": "Typed Member Name", "course": "", "year_level": "3"},
+                f"/members?edit={member[0]}",
+            )
+            clean = client.get("/members").get_data(as_text=True)
+            ok = (
+                location.endswith(f"/members?edit={member[0]}")
+                and _field_value(html, "edit-name") == "Typed Member Name"
+                and _marked(html, "edit-course")
+                and _field_value(clean, "edit-name") == ""
+                and 'data-preserved="true"' not in clean
+            )
+            return ok, f"location={location}"
+
+        def test_add_copies_preserved():
+            book = conn.execute(
+                "SELECT id FROM books ORDER BY id LIMIT 1"
+            ).fetchone()
+            location, html = _refusal(
+                f"/catalog/{book[0]}/copies",
+                {"copies": "99"},
+                f"/catalog/{book[0]}",
+            )
+            clean = client.get(f"/catalog/{book[0]}").get_data(as_text=True)
+            ok = (
+                location.endswith(f"/catalog/{book[0]}")
+                and _field_value(html, "add-copies-count") == "99"
+                and _marked(html, "add-copies-count")
+                and _field_value(clean, "add-copies-count") == "1"
+            )
+            return ok, f"location={location}"
+
+        def test_settings_preserved():
+            location, html = _refusal(
+                "/settings",
+                {
+                    "library_name": "",
+                    "default_loan_days": "14",
+                    "fine_per_day": "2.50",
+                    "academic_year": "2026-2027",
+                    "semester": "First Semester",
+                    "announcement": "Typed notice",
+                },
+                "/settings",
+            )
+            clean = client.get("/settings").get_data(as_text=True)
+            ok = (
+                location.endswith("/settings")
+                and _field_value(html, "fine_per_day") == "2.50"
+                and _marked(html, "library_name")
+                and _field_value(clean, "fine_per_day") != "2.50"
+            )
+            return ok, f"location={location}"
+
+        def test_password_mismatch_no_repopulation():
+            typed_new = "N3wPassphrase!"
+            typed_confirm = "DifferentPass!"
+            location, html = _refusal(
+                "/settings/password",
+                {
+                    "current_password": "library123",
+                    "new_password": typed_new,
+                    "confirm_password": typed_confirm,
+                },
+                "/settings",
+            )
+            ok = (
+                location.endswith("/settings")
+                and typed_new not in html
+                and typed_confirm not in html
+                and _marked(html, "confirm_password")
+            )
+            return ok, f"location={location}"
+
+        def test_password_short_and_hint_link():
+            location, html = _refusal(
+                "/settings/password",
+                {
+                    "current_password": "library123",
+                    "new_password": "Short1!",
+                    "confirm_password": "Short1!",
+                },
+                "/settings",
+            )
+            clean = client.get("/settings").get_data(as_text=True)
+            new_tag = _tag(clean, "new_password")
+            ok = (
+                location.endswith("/settings")
+                and "Short1!" not in html
+                and _marked(html, "new_password")
+                and 'aria-describedby="password-hint' in new_tag
+                and "Use at least eight characters." in clean
+            )
+            return ok, f"location={location}"
+
+        def test_borrow_bad_accession_preserved():
+            member = conn.execute(
+                "SELECT id FROM members ORDER BY id LIMIT 1"
+            ).fetchone()
+            location, html = _refusal(
+                "/borrow",
+                {
+                    "member_id": str(member[0]),
+                    "accession_no": "A9999",
+                    "days": "14",
+                },
+                f"/circulation?member={member[0]}",
+            )
+            clean = client.get("/circulation").get_data(as_text=True)
+            ok = (
+                "A9999" in html
+                and _field_value(html, "accession_no") == "A9999"
+                and _marked(html, "accession_no")
+                and _field_value(clean, "accession_no") == ""
+            )
+            return ok, f"location={location}"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +891,16 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("book add refusal preserves input and marks title", test_book_add_preserved)
+        run_test("book add duplicate ISBN marks ISBN", test_book_add_duplicate_isbn)
+        run_test("book edit refusal preserves input and marks author", test_book_edit_preserved)
+        run_test("member add refusal preserves input and marks name", test_member_add_preserved)
+        run_test("member edit refusal preserves input and marks course", test_member_edit_preserved)
+        run_test("add copies refusal preserves count and marks copies", test_add_copies_preserved)
+        run_test("settings refusal preserves input and marks library name", test_settings_preserved)
+        run_test("password mismatch never repopulates typed passwords", test_password_mismatch_no_repopulation)
+        run_test("short password marks new password, hint linked", test_password_short_and_hint_link)
+        run_test("borrow bad accession preserves typed accession", test_borrow_bad_accession_preserved)
 
         conn.close()
 

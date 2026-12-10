@@ -44,9 +44,11 @@
     </div>
 
     <form class="stack-form" method="post" action="{{ url_for('borrow') }}">
+      {% if borrow_field %}<p class="form-note" id="borrow-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
       <div class="field">
         <label for="member_id">Member</label>
-        <select id="member_id" name="member_id" required>
+        <select id="member_id" name="member_id" required
+                {% if borrow_field == 'member_id' %}aria-invalid="true" aria-describedby="borrow-error"{% endif %}>
           <option value="">Choose a member…</option>
           {% for member in members %}
             <option value="{{ member.id }}"
@@ -59,7 +61,8 @@
 
       <div class="field">
         <label for="copy_id">Available copy</label>
-        <select id="copy_id" name="copy_id">
+        <select id="copy_id" name="copy_id"
+                {% if borrow_field == 'copy_id' %}aria-invalid="true" aria-describedby="borrow-error"{% endif %}>
           <option value="">Choose a copy…</option>
           {% for title, copies in available_by_title.items() %}
             <optgroup label="{{ title }}">
@@ -77,10 +80,11 @@
       <div class="field-row">
         <div class="field">
           <label for="days">Loan length</label>
-          <select id="days" name="days">
+          <select id="days" name="days"
+                  {% if borrow_field == 'days' %}aria-invalid="true" aria-describedby="borrow-error"{% endif %}>
             {% for length in loan_lengths %}
               <option value="{{ length }}"
-                {% if length == library.default_loan_days|int %}selected{% endif %}>
+                {% if (borrow_old.get('days') or library.default_loan_days|string) == length|string %}selected{% endif %}>
                 {{ length }} days
               </option>
             {% endfor %}
@@ -89,7 +93,9 @@
         <div class="field grow">
           <label for="accession_no">Or scan accession</label>
           <input id="accession_no" name="accession_no" type="text"
-                 placeholder="A0001" autocomplete="off" spellcheck="false">
+                 placeholder="A0001" autocomplete="off" spellcheck="false"
+                 value="{{ borrow_old.get('accession_no', '') }}"
+                 {% if borrow_field == 'accession_no' %}aria-invalid="true" aria-describedby="borrow-error"{% endif %}>
         </div>
       </div>
 
