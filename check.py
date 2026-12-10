@@ -743,7 +743,37 @@ def main() -> int:
             ]
             present = {label for _, label in spot_checks}
             missing = [item for item in expected if item not in present]
-            problems = unnamed + duplicates + [f"missing: {m!r}" for m in missing]
+            # Dashboard Return labels must keep the "loaned to <member>"
+            # suffix (the only label that differs from its title), so two
+            # loans of one title to different members announce differently.
+            active_loans = conn.execute(
+                """
+                SELECT b.title AS title, m.name AS member_name
+                FROM loans l
+                JOIN copies c ON c.id = l.copy_id
+                JOIN books b ON b.id = c.book_id
+                JOIN members m ON m.id = l.member_id
+                WHERE l.returned_on IS NULL
+                """
+            ).fetchall()
+            loan_pairs = {
+                (row["title"], row["member_name"]) for row in active_loans
+            }
+            return_labels = grouped.get(("dashboard", "Return"), [])
+            bad_returns = []
+            for label in return_labels:
+                body = label.removeprefix("Return ")
+                title_part, sep, member_part = body.partition(" loaned to ")
+                if not sep or (title_part, member_part.strip()) not in loan_pairs:
+                    bad_returns.append(label)
+            if not return_labels:
+                bad_returns.append("(no dashboard Return labels found)")
+            problems = (
+                unnamed
+                + duplicates
+                + [f"missing: {m!r}" for m in missing]
+                + [f"dashboard Return label malformed: {b!r}" for b in bad_returns]
+            )
             ok = not problems and total > 0
             detail = (
                 f"{total} inventoried icon actions, all aria-labelled; "
