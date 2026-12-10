@@ -658,18 +658,16 @@ def main() -> int:
             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
                 if not re.search(r"(?<![\w-])outline\s*:\s*(none|0)\b", body):
                     continue
+                cleaned = re.sub(r"/\*.*?\*/", "", selector, flags=re.S).strip()
                 # main:focus (the skip-link target, PR #15) is focused
                 # programmatically, never by Tab, and is not a control.
-                if re.search(
-                    r"input|select|textarea|button|:focus-visible"
-                    r"|(?:^|[\s>+~,(])(?:a|input|select|textarea|button)(?:[\s>.:#\[]|$)"
-                    r"|^\s*:focus\b",
-                    selector,
-                ):
-                    control_suppressed.append(selector.strip().splitlines()[-1].strip())
+                if cleaned == "main:focus":
+                    continue
+                if ":focus" in cleaned:
+                    control_suppressed.append(cleaned.splitlines()[-1].strip())
             ok = ok and not control_suppressed
             parts.append(
-                "no outline suppression on controls"
+                "no outline suppression on focus rules"
                 if not control_suppressed
                 else f"outline suppressed on: {control_suppressed}"
             )
