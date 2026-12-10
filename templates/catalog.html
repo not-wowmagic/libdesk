@@ -206,7 +206,7 @@
 
 <dialog class="dialog" id="edit-book-dialog" aria-labelledby="edit-book-title">
   <form method="post" id="edit-book-form" action="#"
-        {% if book_edit_old %}data-preserved="true"{% endif %}>
+        {% if book_edit_old %}data-preserved-id="{{ book_edit_id }}"{% endif %}>
     <header class="dialog-head">
       <div>
         <p class="eyebrow">Catalog</p>

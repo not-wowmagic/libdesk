@@ -204,7 +204,7 @@
 
 <dialog class="dialog" id="edit-member-dialog" aria-labelledby="edit-member-title">
   <form method="post" id="edit-member-form" action="#"
-        {% if member_edit_old %}data-preserved="true"{% endif %}>
+        {% if member_edit_old %}data-preserved-id="{{ member_edit_id }}"{% endif %}>
     <header class="dialog-head">
       <div>
         <p class="eyebrow">Members</p>

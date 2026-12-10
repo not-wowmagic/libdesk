@@ -645,12 +645,15 @@ def main() -> int:
             match = re.search(r'value="([^"]*)"', _tag(html, element_id))
             return match.group(1) if match else None
 
-        def _marked(html, element_id):
+        def _marked(html, element_id, error_ref=None):
             tag = _tag(html, element_id)
             described = re.search(r'aria-describedby="([^"]+)"', tag)
             if 'aria-invalid="true"' not in tag or not described:
                 return False
-            for ref in described.group(1).split():
+            refs = described.group(1).split()
+            if error_ref is not None:
+                refs = [ref for ref in refs if ref == error_ref]
+            for ref in refs:
                 found = re.search(rf'id="{ref}"[^>]*>([^<]+)', html)
                 if found and found.group(1).strip():
                     return True
@@ -726,8 +729,9 @@ def main() -> int:
                 and _field_value(html, "edit-title") == "Typed Edit Title"
                 and _field_value(html, "edit-isbn") == "9780000000123"
                 and _marked(html, "edit-author")
+                and f'data-preserved-id="{book[0]}"' in html
                 and _field_value(clean, "edit-title") == ""
-                and 'data-preserved="true"' not in clean
+                and "data-preserved-id" not in clean
             )
             return ok, f"location={location}"
 
@@ -760,8 +764,9 @@ def main() -> int:
                 location.endswith(f"/members?edit={member[0]}")
                 and _field_value(html, "edit-name") == "Typed Member Name"
                 and _marked(html, "edit-course")
+                and f'data-preserved-id="{member[0]}"' in html
                 and _field_value(clean, "edit-name") == ""
-                and 'data-preserved="true"' not in clean
+                and "data-preserved-id" not in clean
             )
             return ok, f"location={location}"
 
@@ -821,7 +826,7 @@ def main() -> int:
                 location.endswith("/settings")
                 and typed_new not in html
                 and typed_confirm not in html
-                and _marked(html, "confirm_password")
+                and _marked(html, "confirm_password", "password-error")
             )
             return ok, f"location={location}"
 
@@ -840,7 +845,7 @@ def main() -> int:
             ok = (
                 location.endswith("/settings")
                 and "Short1!" not in html
-                and _marked(html, "new_password")
+                and _marked(html, "new_password", "password-error")
                 and 'aria-describedby="password-hint' in new_tag
                 and "Use at least eight characters." in clean
             )
@@ -866,6 +871,96 @@ def main() -> int:
                 and _marked(html, "accession_no")
                 and _field_value(clean, "accession_no") == ""
             )
+            return ok, f"location={location}"
+
+        def test_settings_fine_culprit():
+            location, html = _refusal(
+                "/settings",
+                {
+                    "library_name": "Typed Library",
+                    "default_loan_days": "14",
+                    "fine_per_day": "-1",
+                    "academic_year": "2026-2027",
+                    "semester": "First Semester",
+                    "announcement": "Notice",
+                },
+                "/settings",
+            )
+            ok = (
+                _field_value(html, "library_name") == "Typed Library"
+                and _marked(html, "fine_per_day")
+            )
+            return ok, f"location={location}"
+
+        def test_settings_days_culprit():
+            location, html = _refusal(
+                "/settings",
+                {
+                    "library_name": "Typed Library",
+                    "default_loan_days": "5",
+                    "fine_per_day": "1.00",
+                    "academic_year": "2026-2027",
+                    "semester": "First Semester",
+                    "announcement": "Notice",
+                },
+                "/settings",
+            )
+            ok = (
+                _field_value(html, "library_name") == "Typed Library"
+                and _marked(html, "default_loan_days")
+            )
+            return ok, f"location={location}"
+
+        def test_member_add_bad_year_culprit():
+            location, html = _refusal(
+                "/members/add",
+                {"name": "Typed Name", "course": "BS IT", "year_level": "9"},
+                "/members#add-member",
+            )
+            ok = (
+                _field_value(html, "add-name") == "Typed Name"
+                and _marked(html, "add-year")
+            )
+            return ok, f"location={location}"
+
+        def test_password_wrong_current_culprit():
+            location, html = _refusal(
+                "/settings/password",
+                {
+                    "current_password": "WrongPass1!",
+                    "new_password": "N3wPassphrase!",
+                    "confirm_password": "N3wPassphrase!",
+                },
+                "/settings",
+            )
+            ok = (
+                "WrongPass1!" not in html
+                and "N3wPassphrase!" not in html
+                and _marked(html, "current_password", "password-error")
+            )
+            return ok, f"location={location}"
+
+        def test_borrow_missing_member_culprit():
+            location, html = _refusal(
+                "/borrow",
+                {"accession_no": "A0001", "days": "14"},
+                "/circulation",
+            )
+            ok = _field_value(html, "accession_no") == "A0001" and _marked(
+                html, "member_id"
+            )
+            return ok, f"location={location}"
+
+        def test_borrow_missing_copy_culprit():
+            member = conn.execute(
+                "SELECT id FROM members ORDER BY id LIMIT 1"
+            ).fetchone()
+            location, html = _refusal(
+                "/borrow",
+                {"member_id": str(member[0]), "days": "14"},
+                f"/circulation?member={member[0]}",
+            )
+            ok = _marked(html, "copy_id")
             return ok, f"location={location}"
 
         # ------------------------------------------------------------------
@@ -901,6 +996,12 @@ def main() -> int:
         run_test("password mismatch never repopulates typed passwords", test_password_mismatch_no_repopulation)
         run_test("short password marks new password, hint linked", test_password_short_and_hint_link)
         run_test("borrow bad accession preserves typed accession", test_borrow_bad_accession_preserved)
+        run_test("settings bad fine marks fine_per_day", test_settings_fine_culprit)
+        run_test("settings bad loan days marks default_loan_days", test_settings_days_culprit)
+        run_test("member add bad year marks year_level", test_member_add_bad_year_culprit)
+        run_test("wrong current password marks current_password only", test_password_wrong_current_culprit)
+        run_test("borrow missing member marks member_id", test_borrow_missing_member_culprit)
+        run_test("borrow missing copy marks copy_id", test_borrow_missing_copy_culprit)
 
         conn.close()
 

@@ -79,7 +79,7 @@
 
   /* Deep link to an edit dialog: /catalog?edit=12 or /members?edit=12 */
   const editParam = new URLSearchParams(window.location.search).get("edit");
-  if (editParam) {
+  if (editParam && /^\d+$/.test(editParam)) {
     const editButton =
       document.querySelector(`[data-edit-book][data-id="${editParam}"]`) ||
       document.querySelector(`[data-edit-member][data-id="${editParam}"]`);
@@ -94,8 +94,11 @@
     button.addEventListener("click", () => {
       if (!editBookForm) return;
       editBookForm.action = button.dataset.action;
-      /* Server-rendered preserved values win over the row's clean values. */
-      if (!editBookForm.hasAttribute("data-preserved")) {
+      /* Preserved values win only for the record they were typed for. */
+      if (editBookForm.dataset.preservedId === button.dataset.id) {
+        editBookForm.removeAttribute("data-preserved-id");
+      } else {
+        editBookForm.removeAttribute("data-preserved-id");
         editBookForm.querySelector('[name="title"]').value = button.dataset.title || "";
         editBookForm.querySelector('[name="author"]').value = button.dataset.author || "";
         editBookForm.querySelector('[name="isbn"]').value = button.dataset.isbn || "";
@@ -111,7 +114,10 @@
     button.addEventListener("click", () => {
       if (!editMemberForm) return;
       editMemberForm.action = button.dataset.action;
-      if (!editMemberForm.hasAttribute("data-preserved")) {
+      if (editMemberForm.dataset.preservedId === button.dataset.id) {
+        editMemberForm.removeAttribute("data-preserved-id");
+      } else {
+        editMemberForm.removeAttribute("data-preserved-id");
         editMemberForm.querySelector('[name="name"]').value = button.dataset.name || "";
         editMemberForm.querySelector('[name="course"]').value = button.dataset.course || "";
         editMemberForm.querySelector('[name="year_level"]').value = button.dataset.year || "1";

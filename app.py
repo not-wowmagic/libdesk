@@ -161,7 +161,7 @@ def safe_next(target: str | None, fallback: str) -> str:
     return fallback
 
 
-def _stash_old_form(key: str, culprit: str) -> None:
+def _stash_old_form(key: str, culprit: str, record_id: str = "") -> None:
     """Keep typed (never password) values + culprit field for one render."""
     fields = {
         name: value
@@ -169,11 +169,11 @@ def _stash_old_form(key: str, culprit: str) -> None:
         if "password" not in name.lower() and name != "csrf_token"
     }
     stored = dict(session.get("old_input") or {})
-    stored[key] = {"fields": fields, "culprit": culprit}
+    stored[key] = {"fields": fields, "culprit": culprit, "record_id": record_id}
     session["old_input"] = stored
 
 
-def _take_old_form(key: str) -> tuple[dict[str, str], str]:
+def _take_old_form(key: str) -> tuple[dict[str, str], str, str]:
     stored = dict(session.get("old_input") or {})
     data = stored.pop(key, None)
     if stored:
@@ -181,12 +181,16 @@ def _take_old_form(key: str) -> tuple[dict[str, str], str]:
     else:
         session.pop("old_input", None)
     if not isinstance(data, dict):
-        return {}, ""
-    return dict(data.get("fields") or {}), str(data.get("culprit") or "")
+        return {}, "", ""
+    return (
+        dict(data.get("fields") or {}),
+        str(data.get("culprit") or ""),
+        str(data.get("record_id") or ""),
+    )
 
 
-def _refuse(key: str, culprit: str, target: str):
-    _stash_old_form(key, culprit)
+def _refuse(key: str, culprit: str, target: str, record_id: str = ""):
+    _stash_old_form(key, culprit, record_id)
     return redirect(target)
 
 
@@ -850,8 +854,8 @@ def catalog():
         )
     ]
     total_titles = db.execute("SELECT COUNT(*) FROM books").fetchone()[0]
-    book_add_old, book_add_field = _take_old_form("book_add")
-    book_edit_old, book_edit_field = _take_old_form("book_edit")
+    book_add_old, book_add_field, _add_id = _take_old_form("book_add")
+    book_edit_old, book_edit_field, book_edit_id = _take_old_form("book_edit")
 
     return render_template(
         "catalog.html",
@@ -867,6 +871,7 @@ def catalog():
         book_add_field=book_add_field,
         book_edit_old=book_edit_old,
         book_edit_field=book_edit_field,
+        book_edit_id=book_edit_id,
     )
 
 
@@ -930,7 +935,7 @@ def book_detail(book_id: int):
     available_copy_id = next(
         (row["id"] for row in copies if row["status"] == "available"), None
     )
-    copies_old, copies_field = _take_old_form("add_copies")
+    copies_old, copies_field, _copies_id = _take_old_form("add_copies")
 
     return render_template(
         "book_detail.html",
@@ -1017,7 +1022,7 @@ def edit_book(book_id: int):
     )
     if missing:
         flash("Update refused: all book fields are required.", "error")
-        return _refuse("book_edit", missing, url_for("catalog", edit=book_id))
+        return _refuse("book_edit", missing, url_for("catalog", edit=book_id), str(book_id))
 
     try:
         db.execute(
@@ -1027,7 +1032,7 @@ def edit_book(book_id: int):
         )
     except sqlite3.IntegrityError:
         flash("Update refused: that ISBN already belongs to another title.", "error")
-        return _refuse("book_edit", "isbn", url_for("catalog", edit=book_id))
+        return _refuse("book_edit", "isbn", url_for("catalog", edit=book_id), str(book_id))
 
     flash(f"Updated '{title}'.", "success")
     return redirect(url_for("book_detail", book_id=book_id))
@@ -1132,8 +1137,8 @@ def members():
         )
     ]
 
-    member_add_old, member_add_field = _take_old_form("member_add")
-    member_edit_old, member_edit_field = _take_old_form("member_edit")
+    member_add_old, member_add_field, _member_add_id = _take_old_form("member_add")
+    member_edit_old, member_edit_field, member_edit_id = _take_old_form("member_edit")
     return render_template(
         "members.html",
         members=rows,
@@ -1147,6 +1152,7 @@ def members():
         member_add_field=member_add_field,
         member_edit_old=member_edit_old,
         member_edit_field=member_edit_field,
+        member_edit_id=member_edit_id,
     )
 
 
@@ -1235,7 +1241,7 @@ def edit_member(member_id: int):
     if not name or not course or year_level not in (1, 2, 3, 4):
         culprit = "name" if not name else "course" if not course else "year_level"
         flash("Update refused: name, course, and year are required.", "error")
-        return _refuse("member_edit", culprit, url_for("members", edit=member_id))
+        return _refuse("member_edit", culprit, url_for("members", edit=member_id), str(member_id))
 
     db.execute(
         "UPDATE members SET name = ?, course = ?, year_level = ? WHERE id = ?",
@@ -1304,7 +1310,7 @@ def circulation():
     selected_member = request.args.get("member", type=int)
     selected_copy = request.args.get("copy", type=int)
     requested_book = request.args.get("book", type=int)
-    borrow_old, borrow_field = _take_old_form("borrow")
+    borrow_old, borrow_field, _borrow_id = _take_old_form("borrow")
     if borrow_old.get("member_id"):
         try:
             selected_member = int(borrow_old["member_id"])
@@ -1447,7 +1453,7 @@ def borrow():
             (accession,),
         ).fetchone()
 
-    copy_culprit = "accession_no" if accession else "copy_id"
+    copy_culprit = "copy_id" if copy_id is not None else "accession_no"
     if copy is None:
         flash(
             f"Borrow refused: copy {accession or copy_id} was not found.",
@@ -1785,12 +1791,12 @@ def settings():
                 flash("Library settings saved.", "success")
                 return redirect(url_for("settings"))
 
-    settings_old, settings_field = _take_old_form("settings_save")
+    settings_old, settings_field, _settings_id = _take_old_form("settings_save")
     if settings_old:
         keys = ("library_name", "default_loan_days", "fine_per_day",
                 "academic_year", "semester", "announcement")
         values.update({k: settings_old[k] for k in keys if k in settings_old})
-    _password_old, password_field = _take_old_form("password_change")
+    _password_old, password_field, _password_id = _take_old_form("password_change")
 
     member = get_current_member()
     member_stats = None
