@@ -487,6 +487,647 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Migrations and seed safety (PR-12)
+        # ------------------------------------------------------------------
+        def _make_legacy_db(path, *, with_returned_on=True, duplicate=False):
+            """Pre-support core-only DB: no users/settings, no indexes, v0."""
+            conn_l = sqlite3.connect(path, isolation_level=None)
+            conn_l.execute("PRAGMA foreign_keys = ON")
+            returned_col = "returned_on TEXT," if with_returned_on else ""
+            returned_check = (
+                "CHECK (returned_on IS NULL OR returned_on >= borrowed_on)"
+                if with_returned_on else ""
+            )
+            conn_l.executescript(f"""
+                CREATE TABLE books (
+                    id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                    author TEXT NOT NULL, isbn TEXT NOT NULL UNIQUE,
+                    category TEXT NOT NULL);
+                CREATE TABLE copies (
+                    id INTEGER PRIMARY KEY,
+                    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    accession_no TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL
+                        CHECK (status IN ('available', 'on_loan')));
+                CREATE TABLE members (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                    course TEXT NOT NULL,
+                    year_level INTEGER NOT NULL CHECK (year_level BETWEEN 1 AND 4));
+                CREATE TABLE loans (
+                    id INTEGER PRIMARY KEY,
+                    copy_id INTEGER NOT NULL REFERENCES copies(id),
+                    member_id INTEGER NOT NULL REFERENCES members(id),
+                    borrowed_on TEXT NOT NULL, due_on TEXT NOT NULL,
+                    {returned_col}
+                    CHECK (due_on >= borrowed_on) {returned_check});
+                INSERT INTO books VALUES
+                    (1, 'Sentinel Title', 'Sentinel Author',
+                     '978-sentinel', 'SentinelCat');
+                INSERT INTO copies VALUES (1, 1, 'A0001', 'on_loan');
+                INSERT INTO members VALUES
+                    (1, 'Sentinel Member', 'BS Sentinel', 2),
+                    (2, 'Second Member', 'BS Sentinel', 3);
+            """)
+            if with_returned_on:
+                conn_l.execute(
+                    "INSERT INTO loans VALUES "
+                    "(1, 1, 1, '2026-01-01', '2026-01-15', NULL)"
+                )
+                if duplicate:
+                    conn_l.execute(
+                        "INSERT INTO loans VALUES "
+                        "(2, 1, 2, '2026-01-02', '2026-01-16', NULL)"
+                    )
+            else:
+                conn_l.execute(
+                    "INSERT INTO loans "
+                    "(id, copy_id, member_id, borrowed_on, due_on) VALUES "
+                    "(1, 1, 1, '2026-01-01', '2026-01-15')"
+                )
+            return conn_l
+
+        def _table_names(conn_l):
+            return {
+                row[0]
+                for row in conn_l.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+
+        def _index_sql(conn_l, name):
+            row = conn_l.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'index' AND name = ?",
+                (name,),
+            ).fetchone()
+            return row[0] if row else ""
+
+        def test_migration_legacy():
+            from support import (
+                SCHEMA_VERSION,
+                MigrationError,
+                ensure_support_schema,
+            )
+
+            conn_l = _make_legacy_db(
+                Path(temp_dir) / "legacy.db", with_returned_on=False
+            )
+            try:
+                before_version = conn_l.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                ensure_support_schema(conn_l)
+                version = conn_l.execute("PRAGMA user_version").fetchone()[0]
+                loan_cols = {
+                    row[1] for row in conn_l.execute("PRAGMA table_info(loans)")
+                }
+                partial_sql = _index_sql(
+                    conn_l, "idx_loans_one_active_per_copy"
+                )
+                indexes_ok = all(
+                    _index_sql(conn_l, name)
+                    for name in (
+                        "idx_copies_book_id",
+                        "idx_loans_member_id",
+                        "idx_loans_returned_on",
+                        "idx_loans_one_active_per_copy",
+                    )
+                ) and (
+                    "UNIQUE" in partial_sql.upper()
+                    and "WHERE returned_on IS NULL" in partial_sql
+                )
+                sentinel = conn_l.execute(
+                    "SELECT b.title, m.name, l.copy_id, l.member_id, "
+                    "l.borrowed_on, l.due_on, l.returned_on "
+                    "FROM loans l JOIN books b ON b.id = 1 "
+                    "JOIN members m ON m.id = l.member_id WHERE l.id = 1"
+                ).fetchone()
+                settings_name = conn_l.execute(
+                    "SELECT value FROM settings WHERE key = 'library_name'"
+                ).fetchone()
+                student_link = conn_l.execute(
+                    "SELECT member_id FROM users WHERE username = 'student'"
+                ).fetchone()
+                ok = (
+                    before_version == 0
+                    and version == SCHEMA_VERSION
+                    and {"users", "settings"} <= _table_names(conn_l)
+                    and "returned_on" in loan_cols
+                    and indexes_ok
+                    and tuple(sentinel) == (
+                        "Sentinel Title", "Sentinel Member", 1, 1,
+                        "2026-01-01", "2026-01-15", None,
+                    )
+                    and settings_name is not None
+                    and student_link == (1,)
+                )
+
+                # A same-named but wrong index must not be rubber-stamped.
+                wrong = _make_legacy_db(
+                    Path(temp_dir) / "legacy-wrong-index.db"
+                )
+                try:
+                    wrong.execute(
+                        "CREATE INDEX idx_loans_one_active_per_copy "
+                        "ON loans(copy_id)"
+                    )
+                    wrong_error = None
+                    try:
+                        ensure_support_schema(wrong)
+                    except MigrationError as exc:
+                        wrong_error = exc
+                    wrong_ok = (
+                        wrong_error is not None
+                        and wrong.execute(
+                            "PRAGMA user_version"
+                        ).fetchone()[0] == 1
+                        and wrong.execute(
+                            "SELECT COUNT(*) FROM loans"
+                        ).fetchone()[0] == 1
+                    )
+                finally:
+                    wrong.close()
+
+                # A unique partial index on the wrong column likewise.
+                wrong2 = _make_legacy_db(
+                    Path(temp_dir) / "legacy-wrong-index2.db"
+                )
+                try:
+                    wrong2.execute(
+                        "CREATE UNIQUE INDEX idx_loans_one_active_per_copy "
+                        "ON loans(member_id) WHERE returned_on IS NULL"
+                    )
+                    wrong2_error = None
+                    try:
+                        ensure_support_schema(wrong2)
+                    except MigrationError as exc:
+                        wrong2_error = exc
+                    wrong2_ok = (
+                        wrong2_error is not None
+                        and wrong2.execute(
+                            "PRAGMA user_version"
+                        ).fetchone()[0] == 1
+                    )
+                finally:
+                    wrong2.close()
+                return ok and wrong_ok and wrong2_ok, (
+                    f"user_version {before_version}->{version}, "
+                    f"returned_on added, partial index: {partial_sql.strip()}"
+                    f"; wrong same-named indexes rejected="
+                    f"{wrong_ok and wrong2_ok}"
+                )
+            finally:
+                conn_l.close()
+
+        def test_migration_idempotent():
+            from support import SCHEMA_VERSION, ensure_support_schema
+
+            conn_l = _make_legacy_db(Path(temp_dir) / "legacy-idem.db")
+            try:
+                ensure_support_schema(conn_l)
+
+                def snapshot():
+                    return (
+                        conn_l.execute("PRAGMA user_version").fetchone()[0],
+                        {
+                            table: conn_l.execute(
+                                f"SELECT * FROM {table} ORDER BY 1, 2"
+                            ).fetchall()
+                            for table in (
+                                "books", "copies", "members", "loans",
+                                "users", "settings",
+                            )
+                        },
+                    )
+
+                first = snapshot()
+                ensure_support_schema(conn_l)
+                ensure_support_schema(conn_l)
+                second = snapshot()
+
+                seeded = sqlite3.connect(db_path, isolation_level=None)
+                try:
+                    ensure_support_schema(seeded)
+                    seeded_ok = (
+                        seeded.execute("PRAGMA user_version").fetchone()[0]
+                        == SCHEMA_VERSION
+                        and seeded.execute(
+                            "SELECT COUNT(*) FROM books"
+                        ).fetchone()[0] == 40
+                    )
+                finally:
+                    seeded.close()
+                ok = first == second and seeded_ok
+                return ok, (
+                    f"version and all rows identical after two re-runs "
+                    f"(version={first[0]}); fresh seed DB also at target"
+                )
+            finally:
+                conn_l.close()
+
+        def test_migration_duplicate_active_loans():
+            from support import (
+                SCHEMA_VERSION,
+                MigrationError,
+                ensure_support_schema,
+            )
+
+            conn_l = _make_legacy_db(
+                Path(temp_dir) / "legacy-dup.db", duplicate=True
+            )
+            try:
+                rows_before = conn_l.execute(
+                    "SELECT * FROM loans ORDER BY id"
+                ).fetchall()
+                error = None
+                try:
+                    ensure_support_schema(conn_l)
+                except MigrationError as exc:
+                    error = exc
+                rows_after = conn_l.execute(
+                    "SELECT * FROM loans ORDER BY id"
+                ).fetchall()
+                version = conn_l.execute("PRAGMA user_version").fetchone()[0]
+                ok = (
+                    error is not None
+                    and "duplicate active loans" in str(error)
+                    and "copy 1" in str(error)
+                    and rows_before == rows_after
+                    and len(rows_after) == 2
+                    and version == 1 and version < SCHEMA_VERSION
+                    and not _index_sql(conn_l, "idx_loans_one_active_per_copy")
+                    and "users" not in _table_names(conn_l)
+                )
+                detail = (
+                    f"{type(error).__name__ if error else 'no error'}: "
+                    f"{error}; rows untouched={rows_before == rows_after}, "
+                    f"user_version={version}"
+                )
+                if not ok:
+                    return False, detail
+                # Hand-resolving the duplicate (the documented remedy)
+                # lets a later open finish the migration.
+                conn_l.execute("DELETE FROM loans WHERE id = 2")
+                ensure_support_schema(conn_l)
+                recovered = (
+                    conn_l.execute("PRAGMA user_version").fetchone()[0]
+                    == SCHEMA_VERSION
+                    and bool(
+                        _index_sql(conn_l, "idx_loans_one_active_per_copy")
+                    )
+                    and conn_l.execute(
+                        "SELECT copy_id FROM loans WHERE id = 1"
+                    ).fetchone() == (1,)
+                )
+                # A malformed legacy loans table (no copy_id) must surface
+                # as the named MigrationError, not a raw sqlite error.
+                bad = sqlite3.connect(
+                    Path(temp_dir) / "malformed.db", isolation_level=None
+                )
+                try:
+                    bad.executescript("""
+                        CREATE TABLE books (
+                            id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                            author TEXT NOT NULL, isbn TEXT NOT NULL UNIQUE,
+                            category TEXT NOT NULL);
+                        CREATE TABLE copies (
+                            id INTEGER PRIMARY KEY,
+                            book_id INTEGER NOT NULL, accession_no TEXT NOT NULL,
+                            status TEXT NOT NULL);
+                        CREATE TABLE members (
+                            id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                            course TEXT NOT NULL, year_level INTEGER NOT NULL);
+                        CREATE TABLE loans (
+                            id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL,
+                            borrowed_on TEXT NOT NULL, due_on TEXT NOT NULL,
+                            returned_on TEXT);
+                        INSERT INTO loans VALUES
+                            (1, 1, '2026-01-01', '2026-01-15', NULL);
+                    """)
+                    bad_error = None
+                    try:
+                        ensure_support_schema(bad)
+                    except MigrationError as exc:
+                        bad_error = exc
+                    malformed_ok = (
+                        bad_error is not None
+                        and bad.execute(
+                            "PRAGMA user_version"
+                        ).fetchone()[0] == 1
+                        and bad.execute(
+                            "SELECT COUNT(*) FROM loans"
+                        ).fetchone()[0] == 1
+                    )
+                finally:
+                    bad.close()
+                return recovered and malformed_ok, (
+                    detail
+                    + f"; manual fix then re-open OK; malformed loans "
+                      f"schema rejected as MigrationError={malformed_ok}"
+                )
+            finally:
+                conn_l.close()
+
+        def test_migration_caller_transaction():
+            from support import (
+                SCHEMA_VERSION,
+                MigrationError,
+                ensure_support_schema,
+            )
+
+            # Success path: default isolation, caller transaction open
+            # (the SAVEPOINT path seed.py uses); caller commit persists.
+            ok_path = Path(temp_dir) / "caller-ok.db"
+            _make_legacy_db(ok_path).close()
+            conn_c = sqlite3.connect(ok_path)  # default isolation level
+            try:
+                conn_c.execute(
+                    "INSERT INTO books VALUES "
+                    "(2, 'Caller Row', 'Caller Author', '978-caller', 'CallerCat')"
+                )
+                assert conn_c.in_transaction
+                ensure_support_schema(conn_c)
+                inside_ok = (
+                    conn_c.in_transaction
+                    and conn_c.execute("PRAGMA user_version").fetchone()[0]
+                    == SCHEMA_VERSION
+                    and bool(_index_sql(conn_c, "idx_loans_one_active_per_copy"))
+                    and conn_c.execute(
+                        "SELECT title FROM books WHERE id = 2"
+                    ).fetchone() == ("Caller Row",)
+                )
+                conn_c.commit()
+            finally:
+                conn_c.close()
+            check_c = sqlite3.connect(ok_path, isolation_level=None)
+            try:
+                persisted_ok = (
+                    inside_ok
+                    and check_c.execute(
+                        "PRAGMA user_version"
+                    ).fetchone()[0] == SCHEMA_VERSION
+                    and check_c.execute(
+                        "SELECT COUNT(*) FROM books"
+                    ).fetchone()[0] == 2
+                )
+            finally:
+                check_c.close()
+
+            # Failure path: duplicate active loans inside a caller
+            # transaction roll the step back to its SAVEPOINT, leaving
+            # the caller's inserts and version untouched in that
+            # transaction; the caller's own rollback reverts step 1 too.
+            dup_path = Path(temp_dir) / "caller-dup.db"
+            _make_legacy_db(dup_path, duplicate=True).close()
+            conn_d = sqlite3.connect(dup_path)  # default isolation level
+            try:
+                conn_d.execute(
+                    "INSERT INTO books VALUES "
+                    "(2, 'Caller Row', 'Caller Author', '978-caller', 'CallerCat')"
+                )
+                error = None
+                try:
+                    ensure_support_schema(conn_d)
+                except MigrationError as exc:
+                    error = exc
+                inside_version = conn_d.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                failure_ok = (
+                    error is not None
+                    and conn_d.in_transaction
+                    and inside_version == 1
+                    and not _index_sql(conn_d, "idx_copies_book_id")
+                    and not _index_sql(conn_d, "idx_loans_returned_on")
+                    and not _index_sql(
+                        conn_d, "idx_loans_one_active_per_copy"
+                    )
+                    and conn_d.execute(
+                        "SELECT COUNT(*) FROM loans"
+                    ).fetchone()[0] == 2
+                    and conn_d.execute(
+                        "SELECT COUNT(*) FROM books"
+                    ).fetchone()[0] == 2
+                )
+                conn_d.rollback()
+                after_rollback_ok = (
+                    failure_ok
+                    and conn_d.execute("PRAGMA user_version").fetchone()[0] == 0
+                    and conn_d.execute(
+                        "SELECT COUNT(*) FROM books"
+                    ).fetchone()[0] == 1
+                    and conn_d.execute(
+                        "SELECT COUNT(*) FROM loans"
+                    ).fetchone()[0] == 2
+                )
+            finally:
+                conn_d.close()
+            return persisted_ok and after_rollback_ok, (
+                f"caller-txn success persists after commit={persisted_ok}; "
+                f"duplicate step rolls back to savepoint, caller rollback "
+                f"reverts version/inserts={after_rollback_ok}"
+            )
+
+        def test_migration_memory_and_wal():
+            from support import SCHEMA_VERSION, ensure_support_schema
+
+            memory = sqlite3.connect(":memory:", isolation_level=None)
+            memory.execute("PRAGMA foreign_keys = ON")
+            try:
+                ensure_support_schema(memory)  # used to fail: no members
+                memory_ok = (
+                    memory.execute("PRAGMA user_version").fetchone()[0]
+                    == SCHEMA_VERSION
+                    and {"books", "copies", "members", "loans", "users"}
+                    <= _table_names(memory)
+                    and memory.execute(
+                        "SELECT COUNT(*) FROM users"
+                    ).fetchone()[0] == 2
+                )
+            finally:
+                memory.close()
+
+            wal_path = Path(temp_dir) / "legacy-wal.db"
+            wal = _make_legacy_db(wal_path)
+            try:
+                wal.execute("PRAGMA journal_mode = WAL").fetchone()
+                ensure_support_schema(wal)
+                journal = wal.execute("PRAGMA journal_mode").fetchone()[0]
+                wal_ok = (
+                    str(journal).lower() == "wal"
+                    and wal.execute("PRAGMA user_version").fetchone()[0]
+                    == SCHEMA_VERSION
+                    and wal.execute(
+                        "SELECT title FROM books WHERE id = 1"
+                    ).fetchone() == ("Sentinel Title",)
+                )
+            finally:
+                wal.close()
+            return memory_ok and wal_ok, (
+                f"empty :memory: bootstraps core tables first "
+                f"({memory_ok}); WAL file DB migrates and stays WAL "
+                f"({wal_ok})"
+            )
+
+        def test_seed_backup():
+            probe_dir = Path(temp_dir) / "seed-probe"
+            probe_dir.mkdir()
+
+            def sentinel_value(db_file):
+                probe = sqlite3.connect(db_file)
+                try:
+                    return probe.execute(
+                        "SELECT value FROM sentinel"
+                    ).fetchone()
+                finally:
+                    probe.close()
+
+            # Fresh-directory seeding creates no spurious backup.
+            seed.seed_database(probe_dir / "fresh.db", verbose=False)
+            fresh_backups = list(probe_dir.glob("fresh.backup-*.db"))
+
+            target = probe_dir / "sentinel.db"
+            original = sqlite3.connect(target)
+            original.execute("CREATE TABLE sentinel (value TEXT)")
+            original.execute("INSERT INTO sentinel VALUES ('keep-me')")
+            original.commit()
+            original.close()
+
+            # Pin the backup timestamp so both seeds below land in the
+            # same second: the second must take a counter suffix rather
+            # than overwrite the first backup.
+            from datetime import datetime as _real_datetime
+
+            class _FixedDatetime(_real_datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls(2026, 1, 1, 1, 1, 1)
+
+            _real_seed_datetime = seed.datetime
+            seed.datetime = _FixedDatetime
+            seed.seed_database(target, verbose=False)
+            backups = sorted(probe_dir.glob("sentinel.backup-*.db"))
+            backup_bytes = backups[0].read_bytes() if backups else b""
+            backup_sentinel = (
+                sentinel_value(backups[0]) if len(backups) == 1 else None
+            )
+            counts_conn = sqlite3.connect(target)
+            try:
+                counts = {
+                    row[0]: row[1]
+                    for row in counts_conn.execute(
+                        """
+                        SELECT 'books', COUNT(*) FROM books
+                        UNION ALL SELECT 'copies', COUNT(*) FROM copies
+                        UNION ALL SELECT 'members', COUNT(*) FROM members
+                        UNION ALL SELECT 'loans', COUNT(*) FROM loans
+                        UNION ALL SELECT 'active', COUNT(*) FROM loans
+                            WHERE returned_on IS NULL
+                        UNION ALL SELECT 'overdue', COUNT(*) FROM loans
+                            WHERE returned_on IS NULL
+                            AND due_on < date('now', 'localtime')
+                        """
+                    )
+                }
+            finally:
+                counts_conn.close()
+            expected = {
+                "books": 40, "copies": 90, "members": 25,
+                "loans": 40, "active": 28, "overdue": 12,
+            }
+
+            # A second seed must not overwrite the first backup.
+            seed.seed_database(target, verbose=False)
+            seed.datetime = _real_seed_datetime
+            backups_after = sorted(probe_dir.glob("sentinel.backup-*.db"))
+            first_backup = probe_dir / "sentinel.backup-20260101-010101.db"
+            first_preserved = (
+                len(backups_after) >= 2
+                and first_backup.exists()
+                and first_backup.read_bytes() == backup_bytes
+                and sentinel_value(first_backup) == ("keep-me",)
+            )
+            sidecars_left = [
+                name for name in ("sentinel.db-wal", "sentinel.db-shm")
+                if (probe_dir / name).exists()
+            ]
+
+            # Corrupt existing file: reseeding is the recovery path, so
+            # the raw bytes are preserved and the rebuild proceeds.
+            corrupt = probe_dir / "corrupt.db"
+            corrupt.write_bytes(b"this is not a sqlite database")
+            seed.seed_database(corrupt, verbose=False)
+            corrupt_backups = sorted(probe_dir.glob("corrupt.backup-*.db"))
+            corrupt_conn = sqlite3.connect(corrupt)
+            try:
+                corrupt_fresh = corrupt_conn.execute(
+                    "SELECT COUNT(*) FROM books"
+                ).fetchone()
+            finally:
+                corrupt_conn.close()
+            corrupt_ok = (
+                len(corrupt_backups) == 1
+                and corrupt_backups[0].read_bytes()
+                == b"this is not a sqlite database"
+                and corrupt_fresh == (40,)
+            )
+
+            # WAL database with an uncheckpointed committed row, left by
+            # a writer that exited without closing (hot -wal/-shm): the
+            # backup must contain that row -- a raw main-file copy
+            # would lose it -- and the sidecars must be gone afterwards.
+            import subprocess
+
+            wal_target = probe_dir / "wal-sentinel.db"
+            child_code = (
+                "import os, sqlite3\n"
+                f"c = sqlite3.connect({str(wal_target)!r})\n"
+                "c.execute('PRAGMA journal_mode=WAL').fetchone()\n"
+                "c.execute('PRAGMA wal_autocheckpoint=0')\n"
+                "c.execute('CREATE TABLE sentinel (value TEXT)')\n"
+                "c.execute(\"INSERT INTO sentinel VALUES ('wal-keep-me')\")\n"
+                "c.commit()\n"
+                "os._exit(0)\n"
+            )
+            subprocess.run(
+                [sys.executable, "-c", child_code], check=True
+            )
+            wal_before = sorted(
+                p.name for p in probe_dir.glob("wal-sentinel.db-*")
+            )
+            seed.seed_database(wal_target, verbose=False)
+            wal_backups = sorted(probe_dir.glob("wal-sentinel.backup-*.db"))
+            wal_ok = (
+                "wal-sentinel.db-wal" in wal_before
+                and len(wal_backups) == 1
+                and sentinel_value(wal_backups[0]) == ("wal-keep-me",)
+                and not (probe_dir / "wal-sentinel.db-wal").exists()
+                and not (probe_dir / "wal-sentinel.db-shm").exists()
+            )
+            ok = (
+                not fresh_backups
+                and len(backups) == 1
+                and backup_sentinel == ("keep-me",)
+                and counts == expected
+                and first_preserved
+                and {b.name for b in backups_after} == {
+                    "sentinel.backup-20260101-010101.db",
+                    "sentinel.backup-20260101-010101-1.db",
+                }
+                and not sidecars_left
+                and corrupt_ok
+                and wal_ok
+            )
+            return ok, (
+                f"backups={[b.name for b in backups_after]}, "
+                f"sentinel in backup={backup_sentinel}, "
+                f"fresh counts intact={counts == expected}, "
+                f"first backup preserved={first_preserved}, "
+                f"corrupt file raw-preserved={corrupt_ok}, "
+                f"hot-WAL row in backup + sidecars gone={wal_ok}"
+            )
+
+        # ------------------------------------------------------------------
         # Borrow and return through the real HTTP endpoints
         # ------------------------------------------------------------------
         def test_borrow_return():
@@ -648,6 +1289,27 @@ def main() -> int:
         run_test("transitive matches hand-computed expectation", test_transitive)
         run_test("optional author closure contains R and is transitive", test_author_closure)
         run_test("report queries execute and agree with the data", test_reports)
+        run_test(
+            "legacy DB migrates: tables, columns, indexes, version, data intact",
+            test_migration_legacy,
+        )
+        run_test("migrations are idempotent on re-run", test_migration_idempotent)
+        run_test(
+            "duplicate active loans fail loudly and leave rows untouched",
+            test_migration_duplicate_active_loans,
+        )
+        run_test(
+            "migrations nest in a caller transaction via SAVEPOINT",
+            test_migration_caller_transaction,
+        )
+        run_test(
+            "ensure_support_schema works on empty :memory: and WAL file DBs",
+            test_migration_memory_and_wal,
+        )
+        run_test(
+            "seed backs up existing DB before replacing it",
+            test_seed_backup,
+        )
         run_test(
             "borrowing decrements by 1 and returning restores availability",
             test_borrow_return,
