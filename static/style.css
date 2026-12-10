@@ -10,7 +10,7 @@
   --ink: #111827;
   --ink-soft: #334155;
   --muted: #5f6b7a;
-  --muted-light: #64748b;
+  --muted-light: #475569;
   --bg: #eef1f6;
   --card: #ffffff;
   --line: #e2e8f0;
@@ -23,6 +23,8 @@
   --amber-soft: #fef3c7;
   --blue: #1d4ed8;
   --blue-soft: #dbeafe;
+  --focus: #2563eb;
+  --focus-on-dark: #93c5fd;
   --mono: "Cascadia Code", "Consolas", "SFMono-Regular", monospace;
   --sans: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
   --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
@@ -69,8 +71,14 @@ button {
 }
 
 :focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+.sidebar :focus-visible,
+.table-card-head :focus-visible,
+.student-hero :focus-visible {
+  outline-color: var(--focus-on-dark);
 }
 
 .icon {
@@ -178,7 +186,7 @@ button {
 
 .nav-section {
   margin: 18px 22px 6px;
-  color: rgba(255, 255, 255, 0.42);
+  color: rgba(255, 255, 255, 0.62);
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.12em;
@@ -338,7 +346,6 @@ button {
 .topbar-search input:focus {
   border-color: #93b4e8;
   background: #fff;
-  outline: none;
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 
@@ -648,7 +655,7 @@ button {
 
 .badge.grey {
   background: #f1f5f9;
-  color: #64748b;
+  color: var(--muted-light);
 }
 
 .tag {
@@ -1490,7 +1497,6 @@ button {
 .search-field input:focus {
   border-color: #93b4e8;
   background: #fff;
-  outline: none;
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 
@@ -1542,13 +1548,13 @@ button {
 .field select:focus,
 .field textarea:focus {
   border-color: #93b4e8;
-  outline: none;
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 
-.field input::placeholder,
-.field textarea::placeholder {
-  color: #b3bcc9;
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 .field-row {

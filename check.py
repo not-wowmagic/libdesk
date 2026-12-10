@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -487,6 +488,169 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # WCAG contrast of the served stylesheet (computed, not eyeballed)
+        # ------------------------------------------------------------------
+        def _css_tokens(css):
+            return {
+                name.lower(): value.lower()
+                for name, value in re.findall(r"--([\w-]+)\s*:\s*(#[0-9a-fA-F]{6})\b", css)
+            }
+
+        def _css_block(css, selector_pattern):
+            match = re.search(selector_pattern + r"\s*\{([^}]*)\}", css)
+            if match is None:
+                raise ValueError(f"CSS rule not found: {selector_pattern}")
+            return match.group(1)
+
+        def _css_decl(block, prop):
+            match = re.search(re.escape(prop) + r"\s*:\s*([^;]+);", block)
+            if match is None:
+                raise ValueError(f"CSS declaration not found: {prop}")
+            return match.group(1).strip()
+
+        def _resolve_color(value, tokens):
+            var = re.search(r"var\(--([\w-]+)\)", value)
+            if var:
+                return tokens[var.group(1).lower()]
+            hex_match = re.search(r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b", value)
+            if hex_match:
+                digits = hex_match.group(1).lower()
+                if len(digits) == 3:
+                    digits = "".join(char * 2 for char in digits)
+                return f"#{digits}"
+            raise ValueError(f"cannot resolve color value: {value!r}")
+
+        def _luminance(hex_color):
+            total = 0.0
+            for start, weight in ((1, 0.2126), (3, 0.7152), (5, 0.0722)):
+                channel = int(hex_color[start:start + 2], 16) / 255
+                total += weight * (
+                    channel / 12.92
+                    if channel <= 0.04045
+                    else ((channel + 0.055) / 1.055) ** 2.4
+                )
+            return total
+
+        def _contrast(fg, bg):
+            hi, lo = sorted((_luminance(fg), _luminance(bg)), reverse=True)
+            return (hi + 0.05) / (lo + 0.05)
+
+        def _blend_over(fg, alpha, bg):
+            channels = []
+            for start in (1, 3, 5):
+                top = int(fg[start:start + 2], 16)
+                bottom = int(bg[start:start + 2], 16)
+                channels.append(round(alpha * top + (1 - alpha) * bottom))
+            return "#%02x%02x%02x" % tuple(channels)
+
+        def _lightest_gradient_stop(block, tokens):
+            expanded = block
+            for name, value in tokens.items():
+                expanded = expanded.replace(f"var(--{name})", value)
+            stops = re.findall(r"#[0-9a-fA-F]{6}\b", expanded)
+            if not stops:
+                raise ValueError("no gradient color stops found")
+            return max((stop.lower() for stop in stops), key=_luminance)
+
+        def test_contrast():
+            response = client.get("/static/style.css")
+            if response.status_code != 200:
+                return False, f"stylesheet served with status {response.status_code}"
+            css = response.get_data(as_text=True)
+            tokens = _css_tokens(css)
+
+            nav_block = _css_block(css, r"\.nav-section")
+            alpha_match = re.search(
+                r"rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*([\d.]+)\s*\)",
+                _css_decl(nav_block, "color"),
+            )
+            if alpha_match is None:
+                raise ValueError("nav-section color is not rgba(255, 255, 255, alpha)")
+            sidebar_block = _css_block(css, r"\.sidebar")
+            nav_cases = []
+            for bg_label in ("navy", "lightest-stop"):
+                bg = (
+                    tokens["navy"]
+                    if bg_label == "navy"
+                    else _lightest_gradient_stop(sidebar_block, tokens)
+                )
+                fg = _blend_over("#ffffff", float(alpha_match.group(1)), bg)
+                nav_cases.append((f"nav-section vs sidebar {bg_label}", fg, bg))
+            footer_fg = _resolve_color(
+                _css_decl(_css_block(css, r"\.app-footer"), "color"), tokens
+            )
+            badge_block = _css_block(css, r"\.badge\.grey")
+            badge_fg = _resolve_color(_css_decl(badge_block, "color"), tokens)
+            badge_bg = _resolve_color(_css_decl(badge_block, "background"), tokens)
+            placeholder_fg = _resolve_color(
+                _css_decl(_css_block(css, r"::placeholder[^{]*"), "color"), tokens
+            )
+            field_bg = _resolve_color(
+                _css_decl(_css_block(css, r"\.field textarea"), "background"), tokens
+            )
+            search_bg = _resolve_color(
+                _css_decl(_css_block(css, r"\.search-field input"), "background"), tokens
+            )
+
+            pairs = nav_cases + [
+                ("footer muted text vs page bg", footer_fg, tokens["bg"]),
+                ("grey badge vs badge bg", badge_fg, badge_bg),
+                ("placeholder vs field bg", placeholder_fg, field_bg),
+                ("placeholder vs search bg", placeholder_fg, search_bg),
+            ]
+            parts = []
+            ok = True
+            for label, fg, bg in pairs:
+                ratio = _contrast(fg, bg)
+                ok = ok and ratio >= 4.5
+                parts.append(f"{label}: {fg} on {bg} = {ratio:.2f}:1")
+            return ok, "; ".join(parts)
+
+        def test_focus_contrast():
+            response = client.get("/static/style.css")
+            if response.status_code != 200:
+                return False, f"stylesheet served with status {response.status_code}"
+            css = response.get_data(as_text=True)
+            tokens = _css_tokens(css)
+            focus_fg = _resolve_color(
+                _css_decl(_css_block(css, r"(?<![\w-]):focus-visible"), "outline"),
+                tokens,
+            )
+            dark_fg = _resolve_color(
+                _css_decl(
+                    _css_block(css, r"\.student-hero\s+:focus-visible"), "outline-color"
+                ),
+                tokens,
+            )
+            hero_block = _css_block(css, r"\.student-hero")
+            pairs = [
+                ("focus vs card white", focus_fg, "#ffffff"),
+                ("focus vs page bg", focus_fg, tokens["bg"]),
+                ("focus vs navy-soft", focus_fg, tokens["navy-soft"]),
+                ("dark-surface focus vs navy", dark_fg, tokens["navy"]),
+                ("dark-surface focus vs navy-light", dark_fg, tokens["navy-light"]),
+                (
+                    "dark-surface focus vs hero lightest stop",
+                    dark_fg,
+                    _lightest_gradient_stop(hero_block, tokens),
+                ),
+            ]
+            parts = []
+            ok = True
+            for label, fg, bg in pairs:
+                ratio = _contrast(fg, bg)
+                ok = ok and ratio >= 3.0
+                parts.append(f"{label}: {fg} on {bg} = {ratio:.2f}:1")
+            suppressed = re.search(r"outline\s*:\s*(none|0)\b", css)
+            ok = ok and suppressed is None
+            parts.append(
+                "no outline suppression found"
+                if suppressed is None
+                else f"outline suppression remains: {suppressed.group(0)}"
+            )
+            return ok, "; ".join(parts)
+
+        # ------------------------------------------------------------------
         # Borrow and return through the real HTTP endpoints
         # ------------------------------------------------------------------
         def test_borrow_return():
@@ -648,6 +812,15 @@ def main() -> int:
         run_test("transitive matches hand-computed expectation", test_transitive)
         run_test("optional author closure contains R and is transitive", test_author_closure)
         run_test("report queries execute and agree with the data", test_reports)
+        run_test(
+            "WCAG AA contrast for nav-section, footer, grey badge, placeholder",
+            test_contrast,
+        )
+        run_test(
+            "focus indicator contrast >= 3:1 on light and dark surfaces, "
+            "outline not suppressed",
+            test_focus_contrast,
+        )
         run_test(
             "borrowing decrements by 1 and returning restores availability",
             test_borrow_return,
