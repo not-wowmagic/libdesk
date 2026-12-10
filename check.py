@@ -13,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import app as app_module
@@ -631,6 +632,394 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # SQLite hardening: pragmas, settings transactions, locked writes
+        # ------------------------------------------------------------------
+        def pr11_setting(key):
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+            return row[0] if row is not None else None
+
+        def test_pragmas_file_db():
+            with app_module.app.app_context():
+                db = app_module.get_db()
+                journal = db.execute("PRAGMA journal_mode").fetchone()[0]
+                busy = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                fk = db.execute("PRAGMA foreign_keys").fetchone()[0]
+            ok = str(journal).lower() == "wal" and busy == 5000 and fk == 1
+            return ok, f"journal_mode={journal}, busy_timeout={busy}, foreign_keys={fk}"
+
+        def test_pragmas_memory_db():
+            # Pre-mark the support schema ready for this throwaway probe:
+            # an empty in-memory database has no seeded ``members`` table
+            # for ensure_support_schema's users FK to reference (true on
+            # origin/main too), so bootstrapping it here would fail for
+            # reasons unrelated to pragmas. This isolates get_db()'s
+            # pragma choices: busy_timeout set, WAL skipped for :memory:.
+            original = app_module.app.config["DB_PATH"]
+            try:
+                app_module.app.config["DB_PATH"] = ":memory:"
+                app_module._support_ready.add(":memory:")
+                with app_module.app.app_context():
+                    db = app_module.get_db()
+                    journal = db.execute("PRAGMA journal_mode").fetchone()[0]
+                    busy = db.execute("PRAGMA busy_timeout").fetchone()[0]
+                    fk = db.execute("PRAGMA foreign_keys").fetchone()[0]
+            finally:
+                app_module.app.config["DB_PATH"] = original
+                app_module._support_ready.discard(":memory:")
+            ok = str(journal).lower() == "memory" and busy == 5000 and fk == 1
+            return ok, (
+                f"journal_mode={journal} (no WAL for :memory:), "
+                f"busy_timeout={busy}, foreign_keys={fk}"
+            )
+
+        def test_settings_transaction():
+            # Caller-owned transaction: set_settings must nest (SAVEPOINT),
+            # neither committing early nor surviving the caller's rollback.
+            with app_module.app.app_context():
+                db = app_module.get_db()
+                db.execute("BEGIN IMMEDIATE")
+                app_module.set_settings(db, {"pr11_caller_key": "committed-value"})
+                inside = pr11_setting("pr11_caller_key")
+                db.execute("COMMIT")
+            committed = pr11_setting("pr11_caller_key")
+            caller_commit_ok = inside is None and committed == "committed-value"
+
+            with app_module.app.app_context():
+                db = app_module.get_db()
+                db.execute("BEGIN IMMEDIATE")
+                app_module.set_settings(db, {"pr11_rollback_key": "never-sticks"})
+                db.execute("ROLLBACK")
+            caller_rollback_ok = pr11_setting("pr11_rollback_key") is None
+
+            # Own transaction: a failing multi-key write rolls back whole.
+            original_name = pr11_setting("library_name")
+            raised = False
+            still_in_txn = None
+            with app_module.app.app_context():
+                db = app_module.get_db()
+                try:
+                    app_module.set_settings(
+                        db,
+                        {"library_name": "SHOULD NOT STICK", "pr11_bad": object()},
+                    )
+                except sqlite3.Error:
+                    raised = True
+                    still_in_txn = db.in_transaction
+            atomic_ok = (
+                raised
+                and still_in_txn is False
+                and pr11_setting("library_name") == original_name
+                and pr11_setting("pr11_bad") is None
+            )
+            ok = caller_commit_ok and caller_rollback_ok and atomic_ok
+            return ok, (
+                f"caller txn: invisible before commit={inside is None}, "
+                f"visible after={committed!r}, gone after caller rollback="
+                f"{caller_rollback_ok}; own txn error rolled back atomically="
+                f"{atomic_ok} (raised={raised}, in_transaction={still_in_txn})"
+            )
+
+        def test_settings_concurrent():
+            started = threading.Event()
+            errors = []
+
+            def writer():
+                try:
+                    with app_module.app.app_context():
+                        db = app_module.get_db()
+                        # Signal immediately before the contended write so
+                        # is_alive() below evidences blocking on it, not
+                        # merely a late-scheduled thread.
+                        started.set()
+                        app_module.set_settings(
+                            db, {"pr11_thread_key": "thread-value"}
+                        )
+                except Exception as exc:  # surfaced via the record detail
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+            holder = sqlite3.connect(db_path, isolation_level=None)
+            holder.execute("PRAGMA busy_timeout = 5000")
+            holder.execute("BEGIN IMMEDIATE")
+            holder.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                ("pr11_holder_key", "holder-value"),
+            )
+            thread = threading.Thread(target=writer, daemon=True)
+            thread.start()
+            started.wait(timeout=10)
+            thread.join(timeout=0.5)
+            blocked_while_locked = thread.is_alive()
+            holder.execute("COMMIT")
+            holder.close()
+            thread.join(timeout=10)
+            ok = (
+                blocked_while_locked
+                and not thread.is_alive()
+                and not errors
+                and pr11_setting("pr11_holder_key") == "holder-value"
+                and pr11_setting("pr11_thread_key") == "thread-value"
+            )
+            return ok, (
+                f"writer blocked while holder held BEGIN IMMEDIATE="
+                f"{blocked_while_locked}, finished after release="
+                f"{not thread.is_alive()}, errors={errors}, "
+                f"holder key={pr11_setting('pr11_holder_key')!r}, "
+                f"thread key={pr11_setting('pr11_thread_key')!r}"
+            )
+
+        def pr11_hold_write_lock():
+            holder = sqlite3.connect(db_path, isolation_level=None)
+            holder.execute("PRAGMA busy_timeout = 5000")
+            holder.execute("BEGIN IMMEDIATE")
+            holder.execute(
+                "UPDATE settings SET value = value WHERE key = 'library_name'"
+            )
+            return holder
+
+        def test_locked_borrow():
+            candidate = conn.execute(
+                """
+                SELECT c.id AS copy_id, c.book_id, c.accession_no, m.id AS member_id
+                FROM copies c
+                CROSS JOIN members m
+                WHERE c.status = 'available'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM loans l
+                      JOIN copies c2 ON c2.id = l.copy_id
+                      WHERE l.member_id = m.id
+                        AND l.returned_on IS NULL
+                        AND c2.book_id = c.book_id
+                  )
+                ORDER BY c.id, m.id
+                LIMIT 1
+                """
+            ).fetchone()
+            if candidate is None:
+                return False, "no eligible available copy found"
+            copy_id = candidate["copy_id"]
+            member_id = candidate["member_id"]
+
+            def active_count():
+                return conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+                ).fetchone()[0]
+
+            def copy_status():
+                return conn.execute(
+                    "SELECT status FROM copies WHERE id = ?", (copy_id,)
+                ).fetchone()[0]
+
+            before_active = active_count()
+            holder = pr11_hold_write_lock()
+            try:
+                response = client.post(
+                    "/borrow",
+                    data={"member_id": member_id, "copy_id": copy_id, "days": 14},
+                    follow_redirects=True,
+                )
+                text = response.get_data(as_text=True).lower()
+                locked_status = response.status_code
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+            locked_ok = (
+                locked_status == 200
+                and "borrow refused" in text
+                and "busy" in text
+                and copy_status() == "available"
+                and active_count() == before_active
+            )
+
+            resume = client.post(
+                "/borrow",
+                data={"member_id": member_id, "copy_id": copy_id, "days": 14},
+                follow_redirects=True,
+            )
+            resume_text = resume.get_data(as_text=True)
+            loan = conn.execute(
+                "SELECT id FROM loans WHERE copy_id = ? AND member_id = ? "
+                "AND returned_on IS NULL",
+                (copy_id, member_id),
+            ).fetchone()
+            resumed_ok = (
+                resume.status_code == 200
+                and "Borrowed" in resume_text
+                and loan is not None
+                and active_count() == before_active + 1
+            )
+            if loan is not None:
+                client.post(
+                    "/return",
+                    data={"loan_id": loan["id"], "member_id": member_id},
+                    follow_redirects=True,
+                )
+            restored_ok = (
+                copy_status() == "available"
+                and active_count() == before_active
+            )
+            ok = locked_ok and resumed_ok and restored_ok
+            return ok, (
+                f"{candidate['accession_no']}: locked borrow status="
+                f"{locked_status}, refusal shown, copy stayed available, "
+                f"active loans {before_active} during lock; after release "
+                f"borrow+return resumed (active back to {active_count()})"
+            )
+
+        def test_locked_return():
+            loan_row = conn.execute(
+                """
+                SELECT l.id AS loan_id, l.copy_id, c.accession_no
+                FROM loans l
+                JOIN copies c ON c.id = l.copy_id
+                WHERE l.returned_on IS NULL
+                ORDER BY l.id
+                LIMIT 1
+                """
+            ).fetchone()
+            if loan_row is None:
+                return False, "no active loan found"
+            loan_id = loan_row["loan_id"]
+            copy_id = loan_row["copy_id"]
+
+            def active_count():
+                return conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+                ).fetchone()[0]
+
+            before_active = active_count()
+            holder = pr11_hold_write_lock()
+            try:
+                response = client.post(
+                    "/return",
+                    data={"loan_id": loan_id},
+                    follow_redirects=True,
+                )
+                text = response.get_data(as_text=True).lower()
+                locked_status = response.status_code
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+            returned_on = conn.execute(
+                "SELECT returned_on FROM loans WHERE id = ?", (loan_id,)
+            ).fetchone()[0]
+            copy_status = conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()[0]
+            during_active = active_count()
+            locked_ok = (
+                locked_status == 200
+                and "return refused" in text
+                and "busy" in text
+                and returned_on is None
+                and copy_status == "on_loan"
+                and during_active == before_active
+            )
+
+            resume = client.post(
+                "/return",
+                data={"loan_id": loan_id},
+                follow_redirects=True,
+            )
+            resume_text = resume.get_data(as_text=True)
+            returned_after = conn.execute(
+                "SELECT returned_on FROM loans WHERE id = ?", (loan_id,)
+            ).fetchone()[0]
+            copy_after = conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()[0]
+            resumed_ok = (
+                resume.status_code == 200
+                and "Returned" in resume_text
+                and returned_after is not None
+                and copy_after == "available"
+                and active_count() == before_active - 1
+            )
+            ok = locked_ok and resumed_ok
+            return ok, (
+                f"{loan_row['accession_no']}: locked return status="
+                f"{locked_status}, refusal shown, loan still active "
+                f"(active {before_active} before, {during_active} during "
+                f"lock), copy stayed on_loan; after release return "
+                f"resumed (active={active_count()} after)"
+            )
+
+        def test_borrow_success_survives_count_read_failure():
+            # Post-commit reread failure (sol-loop S1): the loan commits,
+            # so the response must report the borrow, never a refusal.
+            candidate = conn.execute(
+                """
+                SELECT c.id AS copy_id, c.book_id, c.accession_no, m.id AS member_id
+                FROM copies c
+                CROSS JOIN members m
+                WHERE c.status = 'available'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM loans l
+                      JOIN copies c2 ON c2.id = l.copy_id
+                      WHERE l.member_id = m.id
+                        AND l.returned_on IS NULL
+                        AND c2.book_id = c.book_id
+                  )
+                ORDER BY c.id, m.id
+                LIMIT 1
+                """
+            ).fetchone()
+            if candidate is None:
+                return False, "no eligible available copy found"
+            copy_id = candidate["copy_id"]
+            member_id = candidate["member_id"]
+
+            original_fn = app_module.dm.available_copies
+
+            def boom(*_args, **_kwargs):
+                raise sqlite3.OperationalError("simulated post-commit read failure")
+
+            app_module.dm.available_copies = boom
+            try:
+                response = client.post(
+                    "/borrow",
+                    data={"member_id": member_id, "copy_id": copy_id, "days": 14},
+                    follow_redirects=True,
+                )
+                text = response.get_data(as_text=True)
+            finally:
+                app_module.dm.available_copies = original_fn
+            loan = conn.execute(
+                "SELECT id FROM loans WHERE copy_id = ? AND member_id = ? "
+                "AND returned_on IS NULL",
+                (copy_id, member_id),
+            ).fetchone()
+            copy_status = conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()[0]
+            ok = (
+                response.status_code == 200
+                and "Borrowed" in text
+                and "Borrow refused" not in text
+                and loan is not None
+                and copy_status == "on_loan"
+            )
+            if loan is not None:
+                client.post(
+                    "/return",
+                    data={"loan_id": loan["id"], "member_id": member_id},
+                    follow_redirects=True,
+                )
+            restored = conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()[0]
+            return ok and restored == "available", (
+                f"{candidate['accession_no']}: post-commit count read failed, "
+                f"status={response.status_code}, success shown without "
+                f"refusal, loan committed (copy on_loan), cleanup return "
+                f"restored copy to {restored}"
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +1042,13 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("get_db sets WAL + busy_timeout on file databases", test_pragmas_file_db)
+        run_test("get_db leaves :memory: databases without WAL", test_pragmas_memory_db)
+        run_test("set_settings is transactional and respects caller transactions", test_settings_transaction)
+        run_test("concurrent set_settings writes do not lose updates", test_settings_concurrent)
+        run_test("locked borrow is refused without state change, then resumes", test_locked_borrow)
+        run_test("committed borrow still reports success if count reread fails", test_borrow_success_survives_count_read_failure)
+        run_test("locked return is refused without state change, then resumes", test_locked_return)
 
         conn.close()
 
