@@ -494,6 +494,14 @@ button {
   height: 16px;
 }
 
+/* Submit pending: the delegated handler in app.js disables the submitter
+   and swaps its label to "Working..." while the POST is in flight. */
+.btn:disabled,
+.icon-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
 .btn.primary {
   border-color: var(--navy);
   background: var(--navy);
