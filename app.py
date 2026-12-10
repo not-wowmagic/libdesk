@@ -19,6 +19,8 @@ import csv
 import io
 import os
 import sqlite3
+import threading
+import time
 from collections import defaultdict
 from datetime import date, timedelta
 from functools import wraps
@@ -257,6 +259,75 @@ def inject_layout() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Login throttling and password policy
+# ---------------------------------------------------------------------------
+# Failure counters are in-process only: they reset on restart and are not
+# shared between processes. That fits the single-VM, single-process
+# deployment; a multi-process deploy needs a shared store behind these
+# helpers. A key is throttled once it reaches LOGIN_MAX_FAILURES failures
+# inside a sliding LOGIN_WINDOW_SECONDS window.
+
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_THROTTLED_MESSAGE = (
+    "Too many failed sign-in attempts. Wait a few minutes, then try again."
+)
+MIN_PASSWORD_LENGTH = 12
+
+_login_failures: dict[str, list[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _login_throttle_keys(username: str) -> tuple[str, str]:
+    # Key on remote_addr only: X-Forwarded-For is client-spoofable unless a
+    # trusted proxy strips and sets it, so trusting it would let an attacker
+    # rotate fake IPs and dodge the IP counter. Behind a reverse proxy every
+    # client shares the proxy's address and the IP counter collapses into one
+    # bucket; the per-username counter still protects each account. The
+    # username key uses the attempted string, normalized, so unknown users
+    # are throttled exactly like known ones.
+    ip = request.remote_addr or "unknown"
+    return (f"ip:{ip}", f"user:{username.strip().lower()}")
+
+
+def _prune_login_failures(key: str, now: float) -> list[float]:
+    stamps = [
+        t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS
+    ]
+    if stamps:
+        _login_failures[key] = stamps
+    else:
+        _login_failures.pop(key, None)
+    return stamps
+
+
+def _reserve_login_attempt(keys: tuple[str, str]) -> bool:
+    # Check-and-stamp atomically, before credential verification: recording
+    # only after a failed verify would let a parallel burst of guesses all
+    # pass the check first. Returns True when throttled (no stamp taken).
+    # A stamp taken here stands for a failed attempt; a successful sign-in
+    # clears both keys.
+    now = time.monotonic()
+    with _login_lock:
+        if any(
+            len(_prune_login_failures(key, now)) >= LOGIN_MAX_FAILURES
+            for key in keys
+        ):
+            return True
+        for key in keys:
+            stamps = _prune_login_failures(key, now)
+            stamps.append(now)
+            _login_failures[key] = stamps
+        return False
+
+
+def _clear_login_failures(keys: tuple[str, str]) -> None:
+    with _login_lock:
+        for key in keys:
+            _login_failures.pop(key, None)
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if g.get("user") is not None:
@@ -274,6 +345,19 @@ def login():
         if not username or not password:
             error = "Enter both your username and password."
         else:
+            throttle_keys = _login_throttle_keys(username)
+            if _reserve_login_attempt(throttle_keys):
+                # Same status and message whether or not the username
+                # exists, so throttling cannot be used to enumerate users.
+                return (
+                    render_template(
+                        "login.html",
+                        error=LOGIN_THROTTLED_MESSAGE,
+                        username=username,
+                        next_url=next_url,
+                    ),
+                    429,
+                )
             user = get_db().execute(
                 "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
                 (username,),
@@ -281,8 +365,11 @@ def login():
             if user is None or not check_password_hash(
                 user["password_hash"], password
             ):
+                # The stamp from _reserve_login_attempt stands as the
+                # recorded failure.
                 error = "Invalid username or password."
             else:
+                _clear_login_failures(throttle_keys)
                 session.clear()
                 session["user_id"] = user["id"]
                 session.permanent = True
@@ -1762,15 +1849,32 @@ def change_password():
 
     if user is None or not check_password_hash(user["password_hash"], current):
         flash("Password not changed: current password is incorrect.", "error")
-    elif len(new) < 8:
-        flash("Password not changed: use at least 8 characters.", "error")
+    elif len(new) < MIN_PASSWORD_LENGTH:
+        flash(
+            f"Password not changed: use at least {MIN_PASSWORD_LENGTH} characters.",
+            "error",
+        )
     elif new != confirm:
         flash("Password not changed: the new passwords do not match.", "error")
+    elif check_password_hash(user["password_hash"], new):
+        flash(
+            "Password not changed: the new password must differ from "
+            "your current password.",
+            "error",
+        )
     else:
         db.execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",
             (generate_password_hash(new, method="pbkdf2:sha256"), user["id"]),
         )
+        # Rotate the session: drop everything the old session carried and
+        # re-issue only the fresh auth keys. Limitation: sessions are
+        # client-side signed cookies, so a copy of the pre-change cookie
+        # stays cryptographically valid until it expires; clearing the
+        # session here cannot revoke copies already handed out.
+        session.clear()
+        session["user_id"] = user["id"]
+        session.permanent = True
         flash("Password changed.", "success")
 
     return redirect(url_for("settings"))
