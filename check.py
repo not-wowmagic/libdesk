@@ -79,8 +79,9 @@ def main() -> int:
             SECRET_KEY="libdesk-check-secret",
         )
         # PR #1 (merged ahead of this PR) registers /__check_boom after this
-        # line and its hardening tests call client.get(...); keep the name.
-        client = app_module.app.test_client()  # noqa: F841
+        # line and its hardening tests call client.get(...); log this client
+        # in just before the run-test block, after that registration.
+        client = app_module.app.test_client()
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -491,7 +492,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Borrow and return through the real HTTP endpoints
         # ------------------------------------------------------------------
-        def real_login(username="librarian", password="library123"):
+        def real_login(username="librarian", password="library123", auth_client=None):
             """Log in through the real /login route on a fresh client.
 
             The session cookie comes only from the login response itself;
@@ -500,7 +501,8 @@ def main() -> int:
             config set above (TESTING/DB_PATH). PR-7 seam: fetch a CSRF
             token here and add it to the login data, in this one place.
             """
-            auth_client = app_module.app.test_client()
+            if auth_client is None:
+                auth_client = app_module.app.test_client()
             response = auth_client.post(
                 "/login",
                 data={"username": username, "password": password},
@@ -777,6 +779,9 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
+        # First request happens here, after PR #1's /__check_boom registration
+        # near the top (Flask rejects route registration after a request).
+        real_login(auth_client=client)
         run_test("available copies = owned - on loan = SQL count", test_sets)
         run_test("Cartesian product counts and policy filter", test_cartesian)
         run_test(
