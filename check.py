@@ -78,7 +78,9 @@ def main() -> int:
             DB_PATH=str(db_path),
             SECRET_KEY="libdesk-check-secret",
         )
-        client = app_module.app.test_client()
+        # PR #1 (merged ahead of this PR) registers /__check_boom after this
+        # line and its hardening tests call client.get(...); keep the name.
+        client = app_module.app.test_client()  # noqa: F841
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         conn.row_factory = sqlite3.Row
