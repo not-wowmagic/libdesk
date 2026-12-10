@@ -1,0 +1,28 @@
+# EXAMPLE ONLY - adapt paths/user to the VM, then install under
+# /etc/systemd/system/. Nothing here deploys anything by itself.
+#
+# One process on purpose: login throttling/sessions are in-process and
+# SQLite is a single file on this VM's persistent disk. Do not add
+# workers or a second instance. See README "Deploy on a VM".
+[Unit]
+Description=LibDesk (single-process Flask app behind the TLS proxy)
+After=network.target
+
+[Service]
+Type=simple
+User=libdesk
+Group=libdesk
+WorkingDirectory=/opt/libdesk
+EnvironmentFile=/etc/libdesk/libdesk.env
+ExecStart=/opt/libdesk/venv/bin/python /opt/libdesk/wsgi.py
+Restart=on-failure
+RestartSec=3
+# Hardening that still allows the persistent database directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/libdesk
+
+[Install]
+WantedBy=multi-user.target

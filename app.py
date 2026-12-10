@@ -1810,5 +1810,9 @@ if __name__ == "__main__":
         import seed
 
         seed.seed_database(db_path)
-    port = int(os.environ.get("PORT", "5050"))
-    app.run(host="127.0.0.1", port=port, debug=False)
+    # Same names as wsgi.py: LIBDESK_HOST/LIBDESK_PORT, with PORT kept as a
+    # fallback for the long-standing local-dev spelling. The default bind
+    # stays loopback; public exposure is via the TLS proxy (see README).
+    host = os.environ.get("LIBDESK_HOST") or "127.0.0.1"
+    port = int(os.environ.get("LIBDESK_PORT") or os.environ.get("PORT") or "5050")
+    app.run(host=host, port=port, debug=False)
