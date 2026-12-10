@@ -631,6 +631,205 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # PR-9 validation caps: oversized/malformed input is refused with
+        # no DB state change; valid boundary input is accepted.
+        # MERGE NOTE (campaign order #1..#6 -> #8 -> PR-9): repoint
+        # pr9_post at csrf_post(client, ...) on a real_login(...) librarian
+        # client once PR #3 (real_login), PR #4 (dev seeding), PR #5
+        # (throttle-safe pr6_login) and PR #6 (csrf_post) have merged.
+        # Keep both this block and theirs.
+        # ------------------------------------------------------------------
+        pr9_ids = {}
+
+        def pr9_post(path, data):
+            return client.post(path, data=data, follow_redirects=True)
+
+        def pr9_count(table):
+            return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+        def pr9_setting(key):
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)
+            ).fetchone()
+            return row[0] if row else None
+
+        def test_oversized_book_add_refused():
+            before_books, before_copies = pr9_count("books"), pr9_count("copies")
+            base = {"author": "A U Thor", "isbn": "9780306406157",
+                    "category": "Fiction", "copies": 1}
+            cases = [
+                {**base, "title": "T" * 201},
+                {**base, "title": "Ok", "author": "A" * 121},
+                {**base, "title": "Ok", "category": "C" * 81},
+                # 33 raw chars but shape-valid once hyphens are ignored:
+                # rejected by the raw ISBN length cap alone.
+                {**base, "title": "Ok", "isbn": "9780306406157" + "-" * 20},
+            ]
+            for data in cases:
+                page = pr9_post("/catalog/add", data)
+                text = page.get_data(as_text=True)
+                if page.status_code != 200 or "refused" not in text:
+                    return False, f"oversized add not refused for {sorted(data)}"
+            unchanged = (
+                pr9_count("books") == before_books
+                and pr9_count("copies") == before_copies
+            )
+            return unchanged, (
+                f"4 oversized adds refused; books={pr9_count('books')}, "
+                f"copies={pr9_count('copies')} (unchanged={unchanged})"
+            )
+
+        def test_malformed_isbn_refused_and_seeded_isbn_edit_ok():
+            before = pr9_count("books")
+            for bad_isbn in ("12345", "97803064061AB", "030640615Y"):
+                page = pr9_post("/catalog/add", {
+                    "title": "Bad ISBN", "author": "A U Thor",
+                    "isbn": bad_isbn, "category": "Fiction", "copies": 1,
+                })
+                if "ISBN must be a valid" not in page.get_data(as_text=True):
+                    return False, f"malformed ISBN {bad_isbn!r} not refused"
+            if pr9_count("books") != before:
+                return False, "malformed ISBN add changed the book count"
+            # Seeded ISBNs are shape-valid but mostly checksum-invalid;
+            # re-submitting book 1 unchanged must still be accepted.
+            book1 = conn.execute(
+                "SELECT title, author, isbn, category FROM books WHERE id = 1"
+            ).fetchone()
+            page = pr9_post("/catalog/1/edit", dict(book1))
+            ok = "Updated" in page.get_data(as_text=True)
+            return ok, (
+                "malformed ISBNs refused; seeded book 1 (shape-only ISBN "
+                "9780000000001) edit accepted" if ok else "seeded edit refused"
+            )
+
+        def test_boundary_book_adds_accepted():
+            cases = [
+                ("boundary_a", {"title": "T" * 200, "author": "A" * 120,
+                                "isbn": "978-0-306-40615-7",
+                                "category": "C" * 80, "copies": 1}),
+                ("boundary_b", {"title": "Boundary Ten X", "author": "A U Thor",
+                                "isbn": "080442957X", "category": "Fiction",
+                                "copies": 1}),
+                ("boundary_c", {"title": "Boundary Ten", "author": "A U Thor",
+                                "isbn": "0-306-40615-2", "category": "Fiction",
+                                "copies": 1}),
+            ]
+            for key, data in cases:
+                page = pr9_post("/catalog/add", data)
+                if "Added" not in page.get_data(as_text=True):
+                    return False, f"boundary add {key} not accepted"
+                row = conn.execute(
+                    "SELECT id, isbn FROM books WHERE title = ?", (data["title"],)
+                ).fetchone()
+                if row is None or row["isbn"] != data["isbn"]:
+                    return False, f"boundary add {key} stored wrong ISBN"
+                pr9_ids[key] = row["id"]
+            return True, "at-cap fields, hyphenated ISBN-13, ISBN-10 X and hyphenated ISBN-10 stored as entered"
+
+        def test_book_edit_refusal_then_valid_edit():
+            book_id = pr9_ids.get("boundary_a")
+            if book_id is None:
+                return False, "boundary book missing (earlier record failed)"
+            before = dict(conn.execute(
+                "SELECT title, author, isbn, category FROM books WHERE id = ?",
+                (book_id,),
+            ).fetchone())
+            page = pr9_post(f"/catalog/{book_id}/edit",
+                            {**before, "title": "T" * 201})
+            refused = "refused" in page.get_data(as_text=True)
+            after = dict(conn.execute(
+                "SELECT title, author, isbn, category FROM books WHERE id = ?",
+                (book_id,),
+            ).fetchone())
+            page = pr9_post(f"/catalog/{book_id}/edit",
+                            {**before, "title": "Boundary Edited"})
+            accepted = "Updated" in page.get_data(as_text=True)
+            title_now = conn.execute(
+                "SELECT title FROM books WHERE id = ?", (book_id,)
+            ).fetchone()[0]
+            ok = refused and after == before and accepted and title_now == "Boundary Edited"
+            return ok, f"oversized edit refused unchanged={after == before}; valid edit accepted={accepted}"
+
+        def test_member_validation():
+            before = pr9_count("members")
+            for data in (
+                {"name": "N" * 121, "course": "BS Computer Science", "year_level": 2},
+                {"name": "Ok Name", "course": "C" * 81, "year_level": 2},
+            ):
+                page = pr9_post("/members/add", data)
+                if "refused" not in page.get_data(as_text=True):
+                    return False, "oversized member add not refused"
+            if pr9_count("members") != before:
+                return False, "oversized member add changed the member count"
+            page = pr9_post("/members/add", {
+                "name": "N" * 120, "course": "C" * 80, "year_level": 2})
+            if "Added member" not in page.get_data(as_text=True):
+                return False, "boundary member add not accepted"
+            member_id = conn.execute(
+                "SELECT id FROM members WHERE name = ?", ("N" * 120,)
+            ).fetchone()[0]
+            page = pr9_post(f"/members/{member_id}/edit", {
+                "name": "N" * 121, "course": "BS Computer Science", "year_level": 2})
+            refused = "refused" in page.get_data(as_text=True)
+            name_now = conn.execute(
+                "SELECT name FROM members WHERE id = ?", (member_id,)
+            ).fetchone()[0]
+            page = pr9_post(f"/members/{member_id}/edit", {
+                "name": "Boundary Member", "course": "BS Computer Science",
+                "year_level": 3})
+            accepted = "Updated member" in page.get_data(as_text=True)
+            ok = refused and name_now == "N" * 120 and accepted
+            return ok, f"oversized add/edit refused; boundary add + valid edit accepted={accepted}"
+
+        def test_settings_fine_validation():
+            original = {row["key"]: row["value"] for row in conn.execute(
+                "SELECT key, value FROM settings")}
+            base_form = {
+                "library_name": original.get("library_name", "LibDesk Library"),
+                "default_loan_days": "14", "fine_per_day": "5.00",
+                "academic_year": original.get("academic_year", "2025-2026"),
+                "semester": original.get("semester", "Second Semester"),
+                "announcement": original.get("announcement", ""),
+            }
+
+            def post_settings(**overrides):
+                return pr9_post("/settings", {**base_form, **overrides})
+
+            for bad in ("nan", "inf", "-inf", "-5", "1000.01", "1e999"):
+                page = post_settings(fine_per_day=bad)
+                if "Settings not saved" not in page.get_data(as_text=True):
+                    return False, f"fine {bad!r} not refused"
+                if pr9_setting("fine_per_day") != original["fine_per_day"]:
+                    return False, f"fine {bad!r} changed the stored setting"
+            page = post_settings(announcement="x" * 501)
+            if "Settings not saved" not in page.get_data(as_text=True):
+                return False, "oversized announcement not refused"
+            if pr9_setting("announcement") != original["announcement"]:
+                return False, "oversized announcement changed the stored setting"
+            for field, oversized, at_cap in (
+                ("library_name", "L" * 121, "L" * 120),
+                ("academic_year", "Y" * 33, "Y" * 32),
+                ("semester", "S" * 81, "S" * 80),
+            ):
+                page = post_settings(**{field: oversized})
+                if "Settings not saved" not in page.get_data(as_text=True):
+                    return False, f"oversized {field} not refused"
+                if pr9_setting(field) != original[field]:
+                    return False, f"oversized {field} changed the stored setting"
+                page = post_settings(**{field: at_cap})
+                if pr9_setting(field) != at_cap:
+                    return False, f"at-cap {field} not accepted"
+                post_settings(**{field: original[field]})
+            for good, stored in (("0", "0.00"), ("1000", "1000.00"), ("7.5", "7.50")):
+                page = post_settings(fine_per_day=good)
+                if "saved" not in page.get_data(as_text=True).lower():
+                    return False, f"valid fine {good!r} not saved"
+                if pr9_setting("fine_per_day") != stored:
+                    return False, f"valid fine {good!r} stored as {pr9_setting('fine_per_day')!r}"
+            post_settings(fine_per_day=original["fine_per_day"])
+            return True, "nan/inf/-inf/negative/over-cap refused unchanged; 0, cap 1000 and 7.5 saved"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +852,12 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("PR-9 oversized book add refused, no DB change", test_oversized_book_add_refused)
+        run_test("PR-9 malformed ISBN refused, seeded ISBN edit ok", test_malformed_isbn_refused_and_seeded_isbn_edit_ok)
+        run_test("PR-9 boundary book adds accepted", test_boundary_book_adds_accepted)
+        run_test("PR-9 book edit refusal then valid edit", test_book_edit_refusal_then_valid_edit)
+        run_test("PR-9 member oversized refused, boundary accepted", test_member_validation)
+        run_test("PR-9 settings fine nan/inf/over-cap refused", test_settings_fine_validation)
 
         conn.close()
 
