@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -631,6 +632,24 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Mobile login layout: the served stylesheet must restack the
+        # two-column .auth-shell into a single column at phone widths.
+        # ------------------------------------------------------------------
+        def test_mobile_login_css():
+            css = client.get("/static/style.css").get_data(as_text=True)
+            pattern = (
+                r"@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{"
+                r".*?\.auth-shell\s*\{[^}]*"
+                r"grid-template-columns\s*:\s*minmax\(\s*0\s*,\s*1fr\s*\)"
+            )
+            match = re.search(pattern, css, flags=re.DOTALL)
+            return (
+                match is not None,
+                "760px media query restacks .auth-shell to one column"
+                if match else "no single-column .auth-shell rule in the 760px media query",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +672,7 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("mobile login layout restacks to one column", test_mobile_login_css)
 
         conn.close()
 

@@ -3202,6 +3202,69 @@ button {
     top: 74px;
     right: 16px;
   }
+
+  /* Login stacks into one column so the form gets the full content width
+     instead of the ~106px left over in the desktop two-column split. */
+  .auth-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .auth-visual {
+    padding: 28px 20px 26px;
+  }
+
+  .auth-visual-inner {
+    max-width: none;
+  }
+
+  .auth-brand {
+    margin-bottom: 18px;
+  }
+
+  .auth-logo {
+    width: 44px;
+    height: 44px;
+  }
+
+  .auth-copy h1 {
+    font-size: 27px;
+  }
+
+  .auth-tagline {
+    margin-top: 10px;
+  }
+
+  .auth-points {
+    display: none;
+  }
+
+  .auth-panel {
+    padding: 28px 20px 40px;
+  }
+
+  .auth-form .field input {
+    height: 48px;
+    font-size: 16px;
+  }
+
+  .auth-form .password-wrap input {
+    padding-right: 48px;
+  }
+
+  .auth-form .password-toggle {
+    width: 44px;
+    height: 44px;
+    right: 2px;
+  }
+
+  .auth-form .btn {
+    height: 48px;
+  }
+
+  .auth-panel .demo-account {
+    min-height: 44px;
+  }
 }
 
 @media (max-width: 520px) {
