@@ -858,35 +858,50 @@ def book_detail(book_id: int):
         )
     }
 
-    copies = db.execute(
-        """
-        SELECT c.id, c.accession_no, c.status,
-               l.id AS loan_id, l.borrowed_on, l.due_on,
-               m.name AS borrower,
-               CAST(julianday(date('now', 'localtime')) - julianday(l.due_on)
-                    AS INTEGER) AS days_late
-        FROM copies c
-        LEFT JOIN loans l ON l.copy_id = c.id AND l.returned_on IS NULL
-        LEFT JOIN members m ON m.id = l.member_id
-        WHERE c.book_id = ?
-        ORDER BY c.accession_no
-        """,
-        (book_id,),
-    ).fetchall()
+    is_librarian = g.user["role"] == "librarian"
+    if is_librarian:
+        copies = db.execute(
+            """
+            SELECT c.id, c.accession_no, c.status,
+                   l.id AS loan_id, l.borrowed_on, l.due_on,
+                   m.name AS borrower,
+                   CAST(julianday(date('now', 'localtime')) - julianday(l.due_on)
+                        AS INTEGER) AS days_late
+            FROM copies c
+            LEFT JOIN loans l ON l.copy_id = c.id AND l.returned_on IS NULL
+            LEFT JOIN members m ON m.id = l.member_id
+            WHERE c.book_id = ?
+            ORDER BY c.accession_no
+            """,
+            (book_id,),
+        ).fetchall()
 
-    history = db.execute(
-        """
-        SELECT l.id, l.borrowed_on, l.due_on, l.returned_on,
-               m.name AS member_name, c.accession_no
-        FROM loans l
-        JOIN copies c ON c.id = l.copy_id
-        JOIN members m ON m.id = l.member_id
-        WHERE c.book_id = ?
-        ORDER BY l.id DESC
-        LIMIT 10
-        """,
-        (book_id,),
-    ).fetchall()
+        history = db.execute(
+            """
+            SELECT l.id, l.borrowed_on, l.due_on, l.returned_on,
+                   m.name AS member_name, c.accession_no
+            FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            JOIN members m ON m.id = l.member_id
+            WHERE c.book_id = ?
+            ORDER BY l.id DESC
+            LIMIT 10
+            """,
+            (book_id,),
+        ).fetchall()
+    else:
+        # Students never receive borrower identities or due dates: shape the
+        # data here instead of only hiding it in the template.
+        copies = db.execute(
+            """
+            SELECT c.id, c.accession_no, c.status
+            FROM copies c
+            WHERE c.book_id = ?
+            ORDER BY c.accession_no
+            """,
+            (book_id,),
+        ).fetchall()
+        history = []
 
     available_copy_id = next(
         (row["id"] for row in copies if row["status"] == "available"), None
@@ -902,7 +917,7 @@ def book_detail(book_id: int):
         on_loan_labels=[copy_labels[i] for i in sorted(on_loan)],
         available_labels=[copy_labels[i] for i in sorted(available)],
         available_copy_id=available_copy_id,
-        is_librarian=g.user["role"] == "librarian",
+        is_librarian=is_librarian,
     )
 
 
@@ -1454,7 +1469,7 @@ def borrow():
 
 
 @app.post("/return")
-@login_required
+@librarian_required
 def return_loan():
     db = get_db()
     loan_id = request.form.get("loan_id", type=int)
@@ -1484,10 +1499,6 @@ def return_loan():
 
     if loan is None:
         flash("Return refused: that loan was not found.", "error")
-        return back
-
-    if g.user["role"] == "student" and loan["member_id"] != g.user["member_id"]:
-        flash("Return refused: that loan belongs to another member.", "error")
         return back
 
     if loan["returned_on"] is not None:
@@ -1728,14 +1739,20 @@ def settings():
             (member["id"], member["id"]),
         ).fetchone()
 
-    system_counts = db.execute(
-        """
-        SELECT (SELECT COUNT(*) FROM books) AS books,
-               (SELECT COUNT(*) FROM copies) AS copies,
-               (SELECT COUNT(*) FROM members) AS members,
-               (SELECT COUNT(*) FROM loans) AS loans
-        """
-    ).fetchone()
+    # System counts and the database filename are staff-only details:
+    # students do not receive them in the render context at all.
+    system_counts = None
+    db_name = None
+    if is_librarian:
+        system_counts = db.execute(
+            """
+            SELECT (SELECT COUNT(*) FROM books) AS books,
+                   (SELECT COUNT(*) FROM copies) AS copies,
+                   (SELECT COUNT(*) FROM members) AS members,
+                   (SELECT COUNT(*) FROM loans) AS loans
+            """
+        ).fetchone()
+        db_name = Path(app.config["DB_PATH"]).name
 
     return render_template(
         "settings.html",
@@ -1744,7 +1761,7 @@ def settings():
         member=member,
         member_stats=member_stats,
         system_counts=system_counts,
-        db_name=Path(app.config["DB_PATH"]).name,
+        db_name=db_name,
     )
 
 

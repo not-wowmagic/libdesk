@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -631,6 +632,180 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # PR-8: desk-only returns and student-facing exposure limits.
+        # Real logins through /login with TESTING switched off for the login
+        # request (seeded demo accounts, successful logins only), so these
+        # records keep passing once the TESTING bypass and ungated demo
+        # seeding are gone. Merge seam: after the CSRF PR merges, replace
+        # _csrf_token_if_present/real_post with its csrf_post helper.
+        # ------------------------------------------------------------------
+        def _csrf_token_if_present(c, path):
+            page = c.get(path, follow_redirects=True)
+            match = re.search(
+                r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True)
+            )
+            return match.group(1) if match else None
+
+        def real_login(username, password):
+            c = app_module.app.test_client()
+            was_testing = app_module.app.config.get("TESTING")
+            app_module.app.config["TESTING"] = False
+            try:
+                data = {"username": username, "password": password}
+                token = _csrf_token_if_present(c, "/login")
+                if token:
+                    data["csrf_token"] = token
+                resp = c.post("/login", data=data, follow_redirects=False)
+            finally:
+                app_module.app.config["TESTING"] = was_testing
+            return c, resp
+
+        def real_post(c, path, data, token_page="/settings"):
+            payload = dict(data)
+            token = _csrf_token_if_present(c, token_page)
+            if token:
+                payload["csrf_token"] = token
+            return c.post(path, data=payload, follow_redirects=True)
+
+        def test_student_book_detail():
+            from datetime import date as _date
+
+            student_member = 1  # the seeded "student" account links to M01
+            others = conn.execute(
+                """
+                SELECT DISTINCT m.name, l.due_on
+                FROM loans l
+                JOIN copies c ON c.id = l.copy_id
+                JOIN members m ON m.id = l.member_id
+                WHERE c.book_id = 1 AND l.member_id != ?
+                """,
+                (student_member,),
+            ).fetchall()
+            other_names = sorted({row["name"] for row in others})
+            # Only active-loan due dates are shown anywhere (copies table);
+            # history rows show borrowed/returned dates, even to librarians.
+            active_dues = conn.execute(
+                """
+                SELECT l.due_on, m.name FROM loans l
+                JOIN copies c ON c.id = l.copy_id
+                JOIN members m ON m.id = l.member_id
+                WHERE c.book_id = 1 AND l.member_id != ? AND l.returned_on IS NULL
+                """,
+                (student_member,),
+            ).fetchall()
+            other_due_dates = sorted(
+                {
+                    _date.fromisoformat(row["due_on"]).strftime("%b %d, %Y")
+                    for row in active_dues
+                    if row["due_on"]
+                }
+            )
+            # The librarian copies table shows active borrowers; history is
+            # capped at the latest 10 rows, so only active borrowers are
+            # asserted on the librarian side (student leak check above still
+            # covers every other borrower name, history included).
+            active_names = sorted({row["name"] for row in active_dues})
+            c, login_resp = real_login("student", "student123")
+            if login_resp.status_code not in (301, 302):
+                return False, f"student login failed: {login_resp.status_code}"
+            page = c.get("/catalog/1")
+            html = page.get_data(as_text=True)
+            leaked_names = [name for name in other_names if name in html]
+            leaked_dues = [due for due in other_due_dates if due in html]
+            shelf_ok = "A0001" in html and "On loan" in html
+            lib_client, lib_login = real_login("librarian", "library123")
+            lib_html = (
+                lib_client.get("/catalog/1").get_data(as_text=True)
+                if lib_login.status_code in (301, 302)
+                else ""
+            )
+            librarian_ok = all(name in lib_html for name in active_names) and all(
+                due in lib_html for due in other_due_dates
+            )
+            ok = (
+                page.status_code == 200
+                and not leaked_names
+                and not leaked_dues
+                and shelf_ok
+                and librarian_ok
+            )
+            return (
+                ok,
+                f"student: leaked names={leaked_names}, leaked dues={leaked_dues}, "
+                f"shelf info kept={shelf_ok}; librarian still sees borrowers={librarian_ok}",
+            )
+
+        def test_student_return_refused():
+            loan = conn.execute(
+                """
+                SELECT l.id, l.copy_id FROM loans l
+                WHERE l.member_id = 1 AND l.returned_on IS NULL ORDER BY l.id LIMIT 1
+                """
+            ).fetchone()
+            if loan is None:
+                return False, "student member has no active loan to probe"
+            c, login_resp = real_login("student", "student123")
+            if login_resp.status_code not in (301, 302):
+                return False, f"student login failed: {login_resp.status_code}"
+            resp = real_post(c, "/return", {"loan_id": loan["id"]})
+            text = resp.get_data(as_text=True)
+            after = conn.execute(
+                "SELECT returned_on FROM loans WHERE id = ?", (loan["id"],)
+            ).fetchone()
+            copy_status = conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (loan["copy_id"],)
+            ).fetchone()[0]
+            unchanged = after["returned_on"] is None and copy_status == "on_loan"
+            refused = "library staff" in text and "Returned '" not in text
+            # The desk flow itself must still work for a librarian.
+            lib_client, lib_login = real_login("librarian", "library123")
+            lib_ok = False
+            if lib_login.status_code in (301, 302):
+                real_post(
+                    lib_client, "/return", {"loan_id": loan["id"]},
+                    token_page="/circulation",
+                )
+                lib_row = conn.execute(
+                    "SELECT returned_on FROM loans WHERE id = ?", (loan["id"],)
+                ).fetchone()
+                lib_ok = lib_row["returned_on"] is not None
+            ok = refused and unchanged and lib_ok
+            return (
+                ok,
+                f"student POST /return refused={refused}, loan unchanged={unchanged} "
+                f"(copy={copy_status}); librarian desk return works={lib_ok}",
+            )
+
+        def test_student_settings():
+            db_name = Path(db_path).name
+            c, login_resp = real_login("student", "student123")
+            if login_resp.status_code not in (301, 302):
+                return False, f"student login failed: {login_resp.status_code}"
+            html = c.get("/settings").get_data(as_text=True)
+            student_ok = (
+                db_name not in html
+                and "Library status" not in html
+                and "Physical copies" not in html
+            )
+            lib_client, lib_login = real_login("librarian", "library123")
+            lib_html = (
+                lib_client.get("/settings").get_data(as_text=True)
+                if lib_login.status_code in (301, 302)
+                else ""
+            )
+            librarian_ok = (
+                db_name in lib_html
+                and "Library status" in lib_html
+                and "Physical copies" in lib_html
+            )
+            ok = student_ok and librarian_ok
+            return (
+                ok,
+                f"student settings hide counts/db={student_ok}; "
+                f"librarian settings show them={librarian_ok} (db={db_name})",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +828,18 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "student book detail hides other borrowers and due dates",
+            test_student_book_detail,
+        )
+        run_test(
+            "student cannot mark a loan returned (desk-only returns)",
+            test_student_return_refused,
+        )
+        run_test(
+            "student settings hide system counts and database filename",
+            test_student_settings,
+        )
 
         conn.close()
 
