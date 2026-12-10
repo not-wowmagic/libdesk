@@ -631,6 +631,53 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Empty-state and print presentation (template/CSS source records)
+        # ------------------------------------------------------------------
+        root = Path(__file__).resolve().parent
+
+        def _read(rel: str) -> str:
+            return (root / rel).read_text(encoding="utf-8")
+
+        def test_dashboard_empty_branches():
+            src = _read("templates/dashboard.html")
+            ok = (
+                "No copies catalogued yet." in src
+                and "No titles have been borrowed yet." in src
+                and "No loan activity yet." in src
+                and src.count("{% else %}") >= 5
+            )
+            return ok, "dashboard category/popular/recent mini-empty branches present"
+
+        def test_insights_empty_branches():
+            src = _read("templates/insights.html")
+            ok = (
+                "No readers are connected yet." in src
+                and "No titles have been borrowed yet." in src
+                and "No borrowing data yet." in src
+            )
+            return ok, "insights top-readers/popular/matrix empty branches present"
+
+        def test_book_detail_empty_and_issue_disabled():
+            src = _read("templates/book_detail.html")
+            ok = (
+                "No copies catalogued yet for this title." in src
+                and "{% if available_copy_id %}" in src
+                and '<button class="btn primary" type="button" disabled' in src
+                and "Issue a copy" in src
+            )
+            return ok, "copies empty branch + server-side disabled Issue control"
+
+        def test_print_css_rules():
+            src = _read("static/style.css")
+            print_block = src[src.index("@media print"):]
+            ok = (
+                "@page" in src
+                and ".page-actions" in print_block
+                and "display: none" in print_block
+            )
+            return ok, "@page margins + .page-actions hidden in print media"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +700,13 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("dashboard lists carry mini-empty branches", test_dashboard_empty_branches)
+        run_test("insights lists carry mini-empty branches", test_insights_empty_branches)
+        run_test(
+            "book copies empty branch and disabled Issue control",
+            test_book_detail_empty_and_issue_disabled,
+        )
+        run_test("print rules hide page actions with @page margins", test_print_css_rules)
 
         conn.close()
 

@@ -558,6 +558,17 @@ button {
   width: 100%;
 }
 
+.btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.btn.primary:disabled:hover {
+  border-color: var(--navy);
+  background: var(--navy);
+  color: #fff;
+}
+
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -3262,6 +3273,10 @@ button {
    Print
    -------------------------------------------------------------------------- */
 
+@page {
+  margin: 18mm 16mm;
+}
+
 @media print {
   body {
     background: #fff;
@@ -3272,6 +3287,7 @@ button {
   .topbar,
   .app-footer,
   .toasts,
+  .page-actions,
   .print-hide {
     display: none !important;
   }
