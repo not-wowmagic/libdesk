@@ -558,6 +558,14 @@ button {
   width: 100%;
 }
 
+.logout-form {
+  display: flex;
+}
+
+.logout-form .btn {
+  flex: 1;
+}
+
 .icon-btn {
   display: inline-flex;
   align-items: center;

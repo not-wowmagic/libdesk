@@ -44,6 +44,7 @@
     </div>
 
     <form class="stack-form" method="post" action="{{ url_for('borrow') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div class="field">
         <label for="member_id">Member</label>
         <select id="member_id" name="member_id" required>
@@ -165,6 +166,7 @@
                 </td>
                 <td>
                   <form method="post" action="{{ url_for('return_loan') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="loan_id" value="{{ loan.id }}">
                     <button class="btn small secondary" type="submit">Return</button>
                   </form>

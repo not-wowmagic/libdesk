@@ -105,6 +105,7 @@
                 <td>{{ loan_badge(loan.days_late) }}</td>
                 <td>
                   <form method="post" action="{{ url_for('return_loan') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="loan_id" value="{{ loan.id }}">
                     <input type="hidden" name="next" value="{{ url_for('dashboard') }}">
                     <button class="icon-btn" type="submit" title="Return {{ loan.title }}">

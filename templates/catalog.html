@@ -121,6 +121,7 @@
                     </button>
                     <form method="post" action="{{ url_for('delete_book', book_id=book.id) }}"
                           data-confirm="Remove '{{ book.title }}' and its loan history from the catalog?">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                       <button class="icon-btn danger" type="submit" title="Remove {{ book.title }}">
                         {{ icon("trash") }}
                       </button>
@@ -146,6 +147,7 @@
 {% if is_librarian %}
 <dialog class="dialog" id="add-book-dialog" aria-labelledby="add-book-title">
   <form method="post" action="{{ url_for('add_book') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <header class="dialog-head">
       <div>
         <p class="eyebrow">Catalog</p>
@@ -195,6 +197,7 @@
 
 <dialog class="dialog" id="edit-book-dialog" aria-labelledby="edit-book-title">
   <form method="post" id="edit-book-form" action="#">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <header class="dialog-head">
       <div>
         <p class="eyebrow">Catalog</p>

@@ -135,6 +135,7 @@
                   </button>
                   <form method="post" action="{{ url_for('delete_member', member_id=member.id) }}"
                         data-confirm="Remove {{ member.name }} and their loan history?">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <button class="icon-btn danger" type="submit" title="Remove {{ member.name }}">
                       {{ icon("trash") }}
                     </button>
@@ -158,6 +159,7 @@
 
 <dialog class="dialog" id="add-member-dialog" aria-labelledby="add-member-title">
   <form method="post" action="{{ url_for('add_member') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <header class="dialog-head">
       <div>
         <p class="eyebrow">Members</p>
@@ -199,6 +201,7 @@
 
 <dialog class="dialog" id="edit-member-dialog" aria-labelledby="edit-member-title">
   <form method="post" id="edit-member-form" action="#">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <header class="dialog-head">
       <div>
         <p class="eyebrow">Members</p>

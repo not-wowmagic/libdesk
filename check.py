@@ -10,6 +10,7 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
@@ -79,6 +80,44 @@ def main() -> int:
             SECRET_KEY="libdesk-check-secret",
         )
         client = app_module.app.test_client()
+
+        # CSRF helpers: fetch a page/token first, then post with it.
+        # PR-4 seam: its real_login() must adopt login_with_csrf()'s shape
+        # (GET /login, take token, post it) and these flows then run on
+        # that authed client instead of the TESTING-bypass client.
+        # PR-6 seam: tokenless/wrong-token posts die in before_request
+        # (400, no throttle stamp); the one valid-token failed login below
+        # uses a unique username and a successful login clears counters.
+        def fetch_csrf_token(c, path="/circulation"):
+            page = c.get(path, follow_redirects=True)
+            match = re.search(
+                r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True)
+            )
+            return match.group(1) if match else ""
+
+        def csrf_post(c, path, data, token_page="/circulation"):
+            payload = dict(data, csrf_token=fetch_csrf_token(c, token_page))
+            return c.post(path, data=payload, follow_redirects=True)
+
+        def login_with_csrf(c, username="librarian", password="library123"):
+            # Real login even while the TESTING bypass is on this base: it
+            # short-circuits /login, so switch it off for these requests.
+            was_testing = app_module.app.config.get("TESTING")
+            app_module.app.config["TESTING"] = False
+            try:
+                token = fetch_csrf_token(c, "/login")
+                return c.post(
+                    "/login",
+                    data={"username": username, "password": password,
+                          "csrf_token": token},
+                    follow_redirects=False,
+                )
+            finally:
+                app_module.app.config["TESTING"] = was_testing
+
+        def logged_client():
+            c = app_module.app.test_client()
+            return c, login_with_csrf(c)
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         conn.row_factory = sqlite3.Row
@@ -517,10 +556,9 @@ def main() -> int:
             accession = candidate["accession_no"]
 
             before = len(dm.available_copies(conn, book_id)[2])
-            borrow_page = client.post(
-                "/borrow",
-                data={"member_id": member_id, "copy_id": copy_id, "days": 14},
-                follow_redirects=True,
+            borrow_page = csrf_post(
+                client, "/borrow",
+                {"member_id": member_id, "copy_id": copy_id, "days": 14},
             )
             borrow_text = borrow_page.get_data(as_text=True)
             loan = conn.execute(
@@ -547,10 +585,8 @@ def main() -> int:
                     f"before={before}, after={after_borrow}, status={status_after_borrow}"
                 )
 
-            return_page = client.post(
-                "/return",
-                data={"loan_id": loan["id"], "member_id": member_id},
-                follow_redirects=True,
+            return_page = csrf_post(
+                client, "/return", {"loan_id": loan["id"], "member_id": member_id}
             )
             return_text = return_page.get_data(as_text=True)
             after_return = len(dm.available_copies(conn, book_id)[2])
@@ -605,10 +641,9 @@ def main() -> int:
             before_active = conn.execute(
                 "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
             ).fetchone()[0]
-            response = client.post(
-                "/borrow",
-                data={"member_id": member_id, "copy_id": copy_id, "days": 14},
-                follow_redirects=True,
+            response = csrf_post(
+                client, "/borrow",
+                {"member_id": member_id, "copy_id": copy_id, "days": 14},
             )
             text = response.get_data(as_text=True).lower()
             after_available = len(dm.available_copies(conn, book_id)[2])
@@ -628,6 +663,287 @@ def main() -> int:
                 f"{accession} (B{book_id:02d}) by M{member_id:02d}: "
                 f"refusal message shown, availability stayed {after_available}, "
                 f"active loans stayed {after_active}",
+            )
+
+        # ------------------------------------------------------------------
+        # CSRF: every POST route class rejects tokenless/wrong-token posts
+        # with 400 and no state change; valid tokens behave as before.
+        # ------------------------------------------------------------------
+        def test_csrf_rejected_everywhere():
+            cand = conn.execute(
+                "SELECT c.id AS copy_id, m.id AS member_id FROM copies c "
+                "CROSS JOIN members m WHERE c.status = 'available' AND NOT EXISTS "
+                "(SELECT 1 FROM loans l JOIN copies c2 ON c2.id = l.copy_id "
+                "WHERE l.member_id = m.id AND l.returned_on IS NULL "
+                "AND c2.book_id = c.book_id) ORDER BY c.id, m.id LIMIT 1"
+            ).fetchone()
+            loan = conn.execute(
+                "SELECT id FROM loans WHERE returned_on IS NULL ORDER BY id LIMIT 1"
+            ).fetchone()
+            book = conn.execute(
+                "SELECT id, title, author, isbn, category FROM books ORDER BY id LIMIT 1"
+            ).fetchone()
+            member = conn.execute(
+                "SELECT id, name, course, year_level FROM members ORDER BY id LIMIT 1"
+            ).fetchone()
+
+            def snapshot():
+                return (
+                    conn.execute("SELECT COUNT(*) FROM books").fetchone()[0],
+                    conn.execute("SELECT COUNT(*) FROM members").fetchone()[0],
+                    conn.execute("SELECT COUNT(*) FROM copies").fetchone()[0],
+                    conn.execute(
+                        "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+                    ).fetchone()[0],
+                    conn.execute(
+                        "SELECT returned_on FROM loans WHERE id = ?", (loan["id"],)
+                    ).fetchone()[0],
+                    conn.execute(
+                        "SELECT title FROM books WHERE id = ?", (book["id"],)
+                    ).fetchone()[0],
+                    conn.execute(
+                        "SELECT name FROM members WHERE id = ?", (member["id"],)
+                    ).fetchone()[0],
+                    conn.execute(
+                        "SELECT value FROM settings WHERE key = 'library_name'"
+                    ).fetchone()[0],
+                    conn.execute(
+                        "SELECT password_hash FROM users WHERE username = 'librarian'"
+                    ).fetchone()[0],
+                )
+
+            settings_data = {
+                "library_name": "Pwned Library", "default_loan_days": "14",
+                "fine_per_day": "0.50", "academic_year": "2025-2026",
+                "semester": "Second Semester", "announcement": "pwned",
+            }
+            cases = [
+                ("borrow", "/borrow",
+                 {"member_id": cand["member_id"], "copy_id": cand["copy_id"], "days": 14}),
+                ("return", "/return", {"loan_id": loan["id"]}),
+                ("add_book", "/catalog/add",
+                 {"title": "CSRF Probe", "author": "Probe", "isbn": "978csrfprobe001",
+                  "category": "Probe", "copies": 1}),
+                ("edit_book", f"/catalog/{book['id']}/edit",
+                 {"title": "Pwned Title", "author": book["author"],
+                  "isbn": book["isbn"], "category": book["category"]}),
+                ("add_copies", f"/catalog/{book['id']}/copies", {"copies": 1}),
+                ("delete_book", f"/catalog/{book['id']}/delete", {}),
+                ("add_member", "/members/add",
+                 {"name": "CSRF Probe", "course": "BS Computer Science", "year_level": 1}),
+                ("edit_member", f"/members/{member['id']}/edit",
+                 {"name": "Pwned Name", "course": member["course"],
+                  "year_level": member["year_level"]}),
+                ("delete_member", f"/members/{member['id']}/delete", {}),
+                ("settings", "/settings", settings_data),
+                ("password", "/settings/password",
+                 {"current_password": "library123", "new_password": "PwnedProbe12345",
+                  "confirm_password": "PwnedProbe12345"}),
+            ]
+            bad = []
+            for label, path, data in cases:
+                before = snapshot()
+                tokenless = client.post(path, data=data)
+                wrong = client.post(path, data=dict(data, csrf_token="wrong-token"))
+                if (tokenless.status_code, wrong.status_code) != (400, 400) or snapshot() != before:
+                    bad.append(
+                        f"{label}: tokenless={tokenless.status_code} wrong={wrong.status_code} "
+                        f"state_changed={snapshot() != before}"
+                    )
+            # A non-ASCII wrong token must be a plain 400, not a 500.
+            before = snapshot()
+            non_ascii = client.post(
+                "/borrow",
+                data={"member_id": cand["member_id"], "copy_id": cand["copy_id"],
+                      "days": 14, "csrf_token": "tökén-✓"},
+            )
+            if non_ascii.status_code != 400 or snapshot() != before:
+                bad.append(f"borrow non-ascii token: status={non_ascii.status_code} "
+                           f"state_changed={snapshot() != before}")
+            return (not bad), (
+                "11 POST routes: tokenless and wrong-token both 400, state unchanged"
+                if not bad else "; ".join(bad)
+            )
+
+        def test_csrf_valid_flows():
+            c, login_resp = logged_client()
+            if login_resp.status_code not in (301, 302):
+                return False, f"valid login failed: {login_resp.status_code}"
+            steps = []
+
+            # Catalog: add -> edit -> add copies -> delete (throwaway book).
+            csrf_post(c, "/catalog/add",
+                      {"title": "CSRF Probe Book", "author": "Probe",
+                       "isbn": "978csrfprobe777", "category": "Probe", "copies": 1},
+                      token_page="/catalog")
+            row = conn.execute(
+                "SELECT id FROM books WHERE isbn = '978csrfprobe777'"
+            ).fetchone()
+            book_id = row["id"] if row else None
+            steps.append(("add_book", book_id is not None))
+            if book_id:
+                csrf_post(c, f"/catalog/{book_id}/edit",
+                          {"title": "CSRF Probe Edited", "author": "Probe",
+                           "isbn": "978csrfprobe777", "category": "Probe"},
+                          token_page="/catalog")
+                steps.append(("edit_book", conn.execute(
+                    "SELECT title FROM books WHERE id = ?", (book_id,)).fetchone()[0]
+                    == "CSRF Probe Edited"))
+                csrf_post(c, f"/catalog/{book_id}/copies", {"copies": 1},
+                          token_page=f"/catalog/{book_id}")
+                steps.append(("add_copies", conn.execute(
+                    "SELECT COUNT(*) FROM copies WHERE book_id = ?", (book_id,)
+                ).fetchone()[0] == 2))
+                csrf_post(c, f"/catalog/{book_id}/delete", {}, token_page="/catalog")
+                steps.append(("delete_book", conn.execute(
+                    "SELECT COUNT(*) FROM books WHERE id = ?", (book_id,)
+                ).fetchone()[0] == 0))
+
+            # Members: add -> edit -> delete (throwaway member).
+            csrf_post(c, "/members/add",
+                      {"name": "CSRF Probe Member", "course": "BS Computer Science",
+                       "year_level": 2}, token_page="/members")
+            row = conn.execute(
+                "SELECT id FROM members WHERE name = 'CSRF Probe Member'"
+            ).fetchone()
+            member_id = row["id"] if row else None
+            steps.append(("add_member", member_id is not None))
+            if member_id:
+                csrf_post(c, f"/members/{member_id}/edit",
+                          {"name": "CSRF Probe Member Edited",
+                           "course": "BS Computer Science", "year_level": 3},
+                          token_page="/members")
+                steps.append(("edit_member", conn.execute(
+                    "SELECT name FROM members WHERE id = ?", (member_id,)
+                ).fetchone()[0] == "CSRF Probe Member Edited"))
+                csrf_post(c, f"/members/{member_id}/delete", {}, token_page="/members")
+                steps.append(("delete_member", conn.execute(
+                    "SELECT COUNT(*) FROM members WHERE id = ?", (member_id,)
+                ).fetchone()[0] == 0))
+
+            # Settings: change then restore the original values.
+            saved = dict(conn.execute("SELECT key, value FROM settings"))
+            changed = dict(saved, library_name="CSRF Probe Library")
+            csrf_post(c, "/settings", changed, token_page="/settings")
+            steps.append(("settings_save", conn.execute(
+                "SELECT value FROM settings WHERE key = 'library_name'"
+            ).fetchone()[0] == "CSRF Probe Library"))
+            csrf_post(c, "/settings", saved, token_page="/settings")
+            steps.append(("settings_restore", conn.execute(
+                "SELECT value FROM settings WHERE key = 'library_name'"
+            ).fetchone()[0] == saved["library_name"]))
+
+            failed = [name for name, ok in steps if not ok]
+            return (not failed), (
+                ", ".join(name for name, _ok in steps) + " all worked with valid tokens"
+                if not failed else f"failed steps: {failed}"
+            )
+
+        def test_csrf_login_and_logout():
+            c = app_module.app.test_client()
+            was_testing = app_module.app.config.get("TESTING")
+            app_module.app.config["TESTING"] = False
+
+            def session_user():
+                with c.session_transaction() as sess:
+                    return sess.get("user_id")
+
+            try:
+                tokenless = c.post(
+                    "/login",
+                    data={"username": "librarian", "password": "library123"},
+                )
+                pre_login_token = fetch_csrf_token(c, "/login")
+                wrong = c.post(
+                    "/login",
+                    data={"username": "librarian", "password": "library123",
+                          "csrf_token": "wrong-token"},
+                )
+                # One valid-token failed login (unique username): reaches
+                # the handler, shows the generic message, and the success
+                # below clears any PR-6 throttle counters.
+                failed_login = c.post(
+                    "/login",
+                    data={"username": "csrf-no-such-user", "password": "whatever123",
+                          "csrf_token": pre_login_token},
+                )
+                failed_text = failed_login.get_data(as_text=True)
+                ok_login = login_with_csrf(c)
+                # The pre-login token must be dead after rotation.
+                name_before = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'library_name'"
+                ).fetchone()[0]
+                replay = c.post(
+                    "/settings",
+                    data={"library_name": "Pwned Library", "default_loan_days": "14",
+                          "fine_per_day": "0.50", "academic_year": "2025-2026",
+                          "semester": "Second", "announcement": "x",
+                          "csrf_token": pre_login_token},
+                )
+                get_logout = c.get("/logout")
+                tokenless_logout = c.post("/logout", data={})
+                still_in = session_user() is not None
+                fresh = fetch_csrf_token(c, "/settings")
+                post_logout = c.post("/logout", data={"csrf_token": fresh})
+                logged_out = session_user() is None
+                name_unchanged = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'library_name'"
+                ).fetchone()[0] == name_before
+            finally:
+                app_module.app.config["TESTING"] = was_testing
+            ok = (
+                tokenless.status_code == 400
+                and wrong.status_code == 400
+                and failed_login.status_code == 200
+                and "Invalid username or password." in failed_text
+                and ok_login.status_code in (301, 302)
+                and replay.status_code == 400
+                and name_unchanged
+                and get_logout.status_code == 405
+                and tokenless_logout.status_code == 400
+                and still_in
+                and post_logout.status_code in (301, 302)
+                and logged_out
+            )
+            return ok, (
+                f"login tokenless={tokenless.status_code} wrong={wrong.status_code} "
+                f"valid-wrong-pw={failed_login.status_code} valid={ok_login.status_code} "
+                f"pre-login-token-replay={replay.status_code} GET/logout={get_logout.status_code} "
+                f"tokenless-logout={tokenless_logout.status_code} POST/logout={post_logout.status_code}"
+            )
+
+        def test_csrf_password_change_valid():
+            c, login_resp = logged_client()
+            if login_resp.status_code not in (301, 302):
+                return False, f"valid login failed: {login_resp.status_code}"
+            probe_pw = "CsrfProbePw12345"
+            old_token = fetch_csrf_token(c, "/settings")
+            csrf_post(c, "/settings/password",
+                      {"current_password": "library123", "new_password": probe_pw,
+                       "confirm_password": probe_pw}, token_page="/settings")
+            stored = conn.execute(
+                "SELECT password_hash FROM users WHERE username = 'librarian'"
+            ).fetchone()[0]
+            changed_ok = app_module.check_password_hash(stored, probe_pw)
+            replay = c.post(
+                "/settings/password",
+                data={"current_password": probe_pw, "new_password": "ReplayPw123456",
+                      "confirm_password": "ReplayPw123456", "csrf_token": old_token},
+            )
+            rejected_ok = replay.status_code == 400 and app_module.check_password_hash(stored, probe_pw)
+            # Always restore the demo password before reporting.
+            csrf_post(c, "/settings/password",
+                      {"current_password": probe_pw, "new_password": "library123",
+                       "confirm_password": "library123"}, token_page="/settings")
+            restored = app_module.check_password_hash(
+                conn.execute(
+                    "SELECT password_hash FROM users WHERE username = 'librarian'"
+                ).fetchone()[0],
+                "library123",
+            )
+            return (changed_ok and rejected_ok and restored), (
+                f"valid change took effect={changed_ok}, old-token replay={replay.status_code} "
+                f"rejected={rejected_ok}, demo password restored={restored}"
             )
 
         # ------------------------------------------------------------------
@@ -653,6 +969,22 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "CSRF: tokenless/wrong-token POSTs refused with 400, no state change (11 routes)",
+            test_csrf_rejected_everywhere,
+        )
+        run_test(
+            "CSRF: valid tokens keep catalog/member/settings behavior",
+            test_csrf_valid_flows,
+        )
+        run_test(
+            "CSRF: login protected and rotated, logout is POST-only",
+            test_csrf_login_and_logout,
+        )
+        run_test(
+            "CSRF: password change works with token, old token dead, restored",
+            test_csrf_password_change_valid,
+        )
 
         conn.close()
 
