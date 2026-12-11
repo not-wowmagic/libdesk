@@ -56,7 +56,7 @@
     <div class="table-wrap">
       <table class="data-table">
         <thead>
-          <tr><th>Book</th><th>Copy</th><th>Borrowed</th><th>Due</th><th>Status</th></tr>
+          <tr><th>Book</th><th>Copy</th><th>Borrowed</th><th>Due</th><th>Renewals</th><th>Status</th></tr>
         </thead>
         <tbody>
           {% for loan in active_loans %}
@@ -70,6 +70,20 @@
               <td class="mono">{{ loan.accession_no }}</td>
               <td class="nowrap">{{ loan.borrowed_on|datefmt }}</td>
               <td class="nowrap">{{ loan.due_on|datefmt }}</td>
+              <td>
+                {% set state = renewal_states[loan.id] %}
+                <span>{{ state.remaining }} renewal{{ "" if state.remaining == 1 else "s" }} left</span>
+                {% if state.eligible %}
+                  <form method="post" action="{{ url_for('renew_loan') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="loan_id" value="{{ loan.id }}">
+                    <input type="hidden" name="next" value="{{ url_for('my_loans') }}">
+                    <button class="btn small secondary" type="submit">Renew</button>
+                  </form>
+                {% elif state.reason %}
+                  <span class="form-note">{{ state.reason }}</span>
+                {% endif %}
+              </td>
               <td>{{ loan_badge(loan.days_late) }}</td>
             </tr>
           {% endfor %}

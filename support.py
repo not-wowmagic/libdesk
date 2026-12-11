@@ -34,7 +34,7 @@ DEFAULT_BOOTSTRAP_DISPLAY_NAME = "Librarian"
 MIN_BOOTSTRAP_PASSWORD_LENGTH = 8
 
 # Bump only by appending a step to MIGRATIONS below.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class MigrationError(RuntimeError):
@@ -262,9 +262,21 @@ def _migration_2_loans_shape_and_indexes(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_3_renewal_count(conn: sqlite3.Connection) -> None:
+    """Backfill ``loans.renewal_count`` (default 0) (2 -> 3).
+
+    Folded in from the renewals PR per its seam note: idempotent, and a
+    database that already has the column keeps its counts untouched.
+    """
+    _add_column_if_missing(
+        conn, "loans", "renewal_count", "INTEGER NOT NULL DEFAULT 0"
+    )
+
+
 MIGRATIONS = (
     (1, _migration_1_core_tables),
     (2, _migration_2_loans_shape_and_indexes),
+    (3, _migration_3_renewal_count),
 )
 
 
