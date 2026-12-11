@@ -74,11 +74,13 @@
       {% if show_demo_accounts %}
       <div class="demo-box">
         <p class="demo-title">Demo accounts</p>
+        {% if show_demo_admin %}
         <button class="demo-account" type="button"
                 data-fill-username="admin" data-fill-password="admin12345">
           <span class="demo-role">{{ icon("user") }} Administrator</span>
           <code>admin / admin12345</code>
         </button>
+        {% endif %}
         <button class="demo-account" type="button"
                 data-fill-username="librarian" data-fill-password="library123">
           <span class="demo-role">{{ icon("user") }} Librarian</span>

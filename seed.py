@@ -453,7 +453,12 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
 
         # Portal accounts and editable library settings. These are extra
         # support tables; the four required tables above are unchanged.
-        ensure_support_schema(conn)
+        # FULL dev seeding skips the env bootstrap so the cohort
+        # admins below are the first admins (see D-S5-8).
+        ensure_support_schema(
+            conn,
+            skip_bootstrap=book_records is not None and dev_mode_enabled(),
+        )
 
         if book_records is not None and dev_mode_enabled():
             # FULL dev-mode cohorts ONLY (Decisions 4-5): one student

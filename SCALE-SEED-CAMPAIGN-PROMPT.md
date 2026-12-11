@@ -1018,6 +1018,21 @@ numbers live here.
   canonical-only until PR-S6; updated in place in the S1-profile and
   S4b-timing records. SMALL stays silent. Non-dev FULL seeding still
   creates books/copies/members with ZERO user rows.
+- Decision D-S5-7 (demo admin gate, sol-loop S5-S1): the login demo
+  box's Administrator row renders only when a flagship `admin` user
+  actually exists in the DB (fail-closed helper in app.py, checked
+  only in dev mode). SMALL dev seeds no admin, so its box shows
+  librarian/student only -- previously the row advertised a
+  credential that could not log in on SMALL. FULL dev still shows it
+  (asserted in check.py against both DBs).
+- Decision D-S5-8 (bootstrap suppression, sol-loop S5-S2): the FULL
+  dev seed path passes `skip_bootstrap=True` to
+  `ensure_support_schema`, so a stray LIBDESK_BOOTSTRAP_* env cannot
+  create a non-cohort admin (1,529 users) or crash the cohort insert
+  with a UNIQUE failure when the bootstrap username collides
+  (`admin`/`librarian02`). Every other path (non-dev seed, SMALL,
+  app boot) keeps bootstrap behavior unchanged; check.py pins the
+  colliding-username FULL dev seed at exactly 1,528 users / 3 admins.
 - Decision D-S5-6 (determinism): the record compares two pristine
   FULL builds row-for-row over all 12 tables excluding
   users.password_hash (salts differ), then verifies sampled hashes

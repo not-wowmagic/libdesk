@@ -12825,6 +12825,44 @@ def main() -> int:
                 "SELECT role, member_id, display_name FROM users "
                 "WHERE username = 'admin'"
             ).fetchone())
+            # FULL dev seed must not let a stray bootstrap env create
+            # or collide with cohort admins (D-S5-8): the crash case
+            # is LIBDESK_BOOTSTRAP_USERNAME=admin set alongside dev.
+            import contextlib as _ctx_boot
+
+            boot_path = Path(temp_dir) / "s5-full-boot.db"
+            saved_boot_env = {k: os.environ.get(k) for k in _S5_ENV_KEYS}
+            try:
+                for k in _S5_ENV_KEYS:
+                    os.environ.pop(k, None)
+                os.environ["LIBDESK_DEV"] = "1"
+                os.environ["LIBDESK_BOOTSTRAP_PASSWORD"] = "throwaway-boot-pw"
+                os.environ["LIBDESK_BOOTSTRAP_USERNAME"] = "admin"
+                with _ctx_boot.redirect_stderr(io.StringIO()):
+                    seed.seed_database(
+                        boot_path, today=date(2026, 1, 15), verbose=False,
+                        scale=seed_data.FULL,
+                    )
+            finally:
+                for k, v in saved_boot_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            boot = sqlite3.connect(f"file:{boot_path}?mode=ro", uri=True)
+            try:
+                boot_admin = tuple(boot.execute(
+                    "SELECT role, member_id, display_name FROM users "
+                    "WHERE username = 'admin'"
+                ).fetchone())
+                boot_users = boot.execute(
+                    "SELECT COUNT(*) FROM users"
+                ).fetchone()[0]
+                boot_admins = boot.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin'"
+                ).fetchone()[0]
+            finally:
+                boot.close()
             ok = (
                 [tuple(r) for r in canon_full] == [tuple(r) for r in canon_small]
                 and conn_f.execute(
@@ -12862,6 +12900,8 @@ def main() -> int:
                 ).fetchone()[0] == 0
                 and canon_users_full == canon_users_small
                 and flagship == ("admin", None, "Adrian Soriano")
+                and boot_admin == flagship
+                and boot_users == 1528 and boot_admins == 3
                 and conn_f.execute(
                     "SELECT name FROM members WHERE id = 1"
                 ).fetchone()[0] == "Alicia Ramos"
@@ -12872,7 +12912,8 @@ def main() -> int:
                 f"gen_ids={tuple(gen_ids)} courses={len(courses)} "
                 f"roles={roles} users={len(db_usernames)} "
                 f"expected_usernames={len(expected_usernames)} "
-                f"admin_flagship={flagship} warn_s5="
+                f"admin_flagship={flagship} boot_users={boot_users} "
+                f"boot_admins={boot_admins} warn_s5="
                 f"{'dev-mode users are wired (PR-S5)' in s['warn']}"
             )
 
@@ -12986,6 +13027,25 @@ def main() -> int:
                     and "student123" not in nondev_text
                     and "Demo accounts" not in nondev_text
                 )
+                # SMALL dev seeds no admin, so its demo box must not
+                # advertise the FULL-only admin credential (D-S5-7).
+                app_module.app.config["DEV_MODE"] = True
+                app_module.app.config["DB_PATH"] = str(
+                    Path(temp_dir) / "s5-small.db"
+                )
+                was_testing = app_module.app.config.get("TESTING")
+                app_module.app.config["TESTING"] = False
+                try:
+                    c3 = app_module.app.test_client()
+                    small_text = c3.get("/login").get_data(as_text=True)
+                finally:
+                    app_module.app.config["TESTING"] = was_testing
+                results["demo_box_admin_absent_small"] = (
+                    'data-fill-username="admin"' not in small_text
+                    and "admin12345" not in small_text
+                    and "librarian / library123" in small_text
+                )
+                app_module.app.config["DB_PATH"] = str(s["path"])
             finally:
                 app_module.app.config["DB_PATH"] = saved_path
                 app_module.app.config["DEV_MODE"] = saved_dev_mode
