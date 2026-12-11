@@ -36,13 +36,15 @@ Bootstrap is idempotent: once any librarian exists, re-running with a
 different bootstrap password changes nothing — an existing librarian's
 password is never reset. If `LIBDESK_BOOTSTRAP_USERNAME` is already taken
 by a non-librarian account, bootstrap creates nothing; choose a different
-bootstrap username. Starting the app (or running `python seed.py`) against
+bootstrap username. Starting the app locally (or running `python seed.py`) against
 a missing database with neither `LIBDESK_DEV=1` nor a usable
 `LIBDESK_BOOTSTRAP_PASSWORD` refuses instead of silently seeding demo
-data. On Vercel the database is rebuilt on cold start, so set
-`LIBDESK_DEV=1` for the demo or the `LIBDESK_BOOTSTRAP_*` variables there;
-with neither, seeding refuses loudly instead of serving a locked-out
-login page.
+data. On Vercel the ephemeral database is rebuilt on cold start either
+way, but the seed creates no user accounts without `LIBDESK_DEV=1` or a
+usable `LIBDESK_BOOTSTRAP_PASSWORD` — so set the `LIBDESK_BOOTSTRAP_*`
+variables there to create the first librarian; with neither, the
+deployment serves health/login pages with no accounts (locked out)
+until they are set.
 
 **Limitation — existing databases:** a database seeded before this gating
 keeps its existing user rows; nothing is deleted automatically. Rotate or
@@ -324,7 +326,7 @@ demo-script.md            2-minute walkthrough
 - non-dev fresh DB seeds no demo accounts; dev mode seeds both
 - login demo box appears only in dev mode, and demo credentials cannot log in on a non-dev DB
 - first-librarian env bootstrap creates one librarian, never overwrites an existing password, and absent/short passwords create none
-- `python seed.py`, `python app.py`, and the Vercel entrypoint refuse to seed demo data in non-dev mode without a bootstrap password (throwaway subprocess probes)
+- `python seed.py` and `python app.py` refuse to seed demo data in non-dev mode without a bootstrap password, while the Vercel entrypoint imports and seeds its ephemeral database with no user accounts (throwaway subprocess probes)
 - `wsgi.application` is the Flask app, with loopback/port defaults from the env
 - a backup round-trip preserves the seed counts and a sentinel row, refuses in-repo destinations, and never overwrites
 - `seed.py` honors the `LIBDESK_DB` target path
