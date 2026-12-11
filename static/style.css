@@ -3495,6 +3495,11 @@ textarea::placeholder {
     display: none !important;
   }
 
+  .receipt-card {
+    border: 1px solid #111827;
+    box-shadow: none;
+  }
+
   .app-shell {
     display: block;
   }

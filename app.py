@@ -1570,6 +1570,7 @@ def my_loans():
         my_holds=my_hold_rows(db, member["id"]),
         fines=fine_rows(db, member["id"]),
         fines_balance=member_fine_balance_cents(db, member["id"]),
+        receipt_fines=receipt_fine_rows(db, member["id"]),
     )
 
 
@@ -2065,6 +2066,7 @@ def _member_detail_page(member_id: int, portal_old=None, portal_field=None):
         min_password_length=MIN_PASSWORD_LENGTH,
         fines=fine_rows(db, member_id),
         fines_balance=member_fine_balance_cents(db, member_id),
+        receipt_fines=receipt_fine_rows(db, member_id),
     )
 
 
@@ -2072,6 +2074,150 @@ def _member_detail_page(member_id: int, portal_old=None, portal_field=None):
 @librarian_required
 def member_detail(member_id: int):
     return _member_detail_page(member_id)
+
+
+# ---------------------------------------------------------------------------
+# Fine receipts (GET views; figures derived server-side from ledger rows)
+# Ledger schema is owned by PR #28; helpers degrade to no receipts until
+# it lands, so this also runs on a clean origin/main database.
+# ---------------------------------------------------------------------------
+
+def _fine_tables_exist(db: sqlite3.Connection) -> bool:
+    row = db.execute(
+        "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' "
+        "AND name IN ('fines', 'fine_transactions')"
+    ).fetchone()
+    return row["n"] == 2
+
+
+def receipt_fine_rows(db: sqlite3.Connection, member_id: int) -> list:
+    """(fine, [transactions]) pairs for entry-point links on member views."""
+    if not _fine_tables_exist(db):
+        return []
+    fines = db.execute(
+        """
+        SELECT f.id, f.loan_id, f.assessed_cents, f.assessed_on, b.title,
+               c.accession_no, l.due_on, l.returned_on,
+               COALESCE(SUM(t.amount_cents), 0) AS settled_cents
+        FROM fines f
+        JOIN loans l ON l.id = f.loan_id
+        JOIN copies c ON c.id = l.copy_id
+        JOIN books b ON b.id = c.book_id
+        LEFT JOIN fine_transactions t ON t.fine_id = f.id
+        WHERE f.member_id = ?
+        GROUP BY f.id
+        ORDER BY f.assessed_on DESC, f.id DESC
+        """,
+        (member_id,),
+    ).fetchall()
+    pairs = []
+    for fine in fines:
+        txs = db.execute(
+            "SELECT * FROM fine_transactions WHERE fine_id = ? "
+            "ORDER BY created_on, id",
+            (fine["id"],),
+        ).fetchall()
+        pairs.append((fine, txs))
+    return pairs
+
+
+def _receipt_fine(db: sqlite3.Connection, fine_id: int):
+    if not _fine_tables_exist(db):
+        return None
+    return db.execute(
+        """
+        SELECT f.id, f.loan_id, f.member_id, f.assessed_cents, f.rate_cents,
+               f.billable_days, f.assessed_on, l.due_on, l.returned_on,
+               l.borrowed_on, m.name AS member_name, m.course, b.title,
+               b.author, c.accession_no
+        FROM fines f
+        JOIN loans l ON l.id = f.loan_id
+        JOIN copies c ON c.id = l.copy_id
+        JOIN books b ON b.id = c.book_id
+        JOIN members m ON m.id = f.member_id
+        WHERE f.id = ?
+        """,
+        (fine_id,),
+    ).fetchone()
+
+
+def _authorize_receipt(fine) -> None:
+    if g.user["role"] == "librarian":
+        return
+    if g.user["role"] == "student" and g.user["member_id"] == fine["member_id"]:
+        return
+    abort(404)
+
+
+def _render_receipt(db: sqlite3.Connection, fine, tx=None):
+    txs = db.execute(
+        "SELECT * FROM fine_transactions WHERE fine_id = ? "
+        "ORDER BY created_on, id",
+        (fine["id"],),
+    ).fetchall()
+    if tx is None:
+        # Balance after assessment: only earlier-dated txs precede it.
+        upto = [t for t in txs if t["created_on"] < fine["assessed_on"]]
+        kind, label, amount = None, "Fine assessment", fine["assessed_cents"]
+        receipt_no = f"FINE-{fine['id']:06d}"
+        receipt_date = fine["assessed_on"]
+    else:
+        upto = [
+            t for t in txs
+            if (t["created_on"], t["id"]) <= (tx["created_on"], tx["id"])
+        ]
+        kind = tx["kind"]
+        label = "Payment receipt" if kind == "payment" else "Waiver receipt"
+        amount = tx["amount_cents"]
+        receipt_no = f"FTX-{tx['id']:06d}"
+        receipt_date = tx["created_on"]
+    paid_after = sum(t["amount_cents"] for t in upto if t["kind"] == "payment")
+    waived_after = sum(t["amount_cents"] for t in upto if t["kind"] == "waiver")
+    rate = fine["rate_cents"] or 0
+    capped = bool(rate) and fine["assessed_cents"] < fine["billable_days"] * rate
+    charged_days = fine["assessed_cents"] // rate if capped else fine["billable_days"]
+    receipt = {
+        "label": label,
+        "kind": kind,
+        "receipt_no": receipt_no,
+        "date": receipt_date,
+        "amount_cents": amount,
+        "paid_after_cents": paid_after,
+        "waived_after_cents": waived_after,
+        "balance_after_cents": fine["assessed_cents"] - paid_after - waived_after,
+        "capped": capped,
+        "charged_days": charged_days,
+        "transactions": upto,
+    }
+    return render_template("receipt.html", fine=fine, receipt=receipt)
+
+
+@app.get("/fines/<int:fine_id>/receipt")
+@login_required
+def fine_receipt(fine_id: int):
+    db = get_db()
+    fine = _receipt_fine(db, fine_id)
+    if fine is None:
+        abort(404)
+    _authorize_receipt(fine)
+    return _render_receipt(db, fine)
+
+
+@app.get("/fines/<int:fine_id>/transactions/<int:tx_id>/receipt")
+@login_required
+def fine_transaction_receipt(fine_id: int, tx_id: int):
+    db = get_db()
+    fine = _receipt_fine(db, fine_id)
+    if fine is None:
+        abort(404)
+    _authorize_receipt(fine)
+    tx = db.execute(
+        "SELECT * FROM fine_transactions WHERE id = ? AND fine_id = ?",
+        (tx_id, fine_id),
+    ).fetchone()
+    if tx is None:
+        abort(404)
+    return _render_receipt(db, fine, tx)
 
 
 @app.post("/members/add")
