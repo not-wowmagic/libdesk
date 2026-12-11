@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import random
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from support import (
@@ -216,6 +216,60 @@ def _delete_if_exists(path: Path) -> None:
             pass
 
 
+def _backup_existing_database(target: Path) -> Path | None:
+    """Copy an existing database beside itself before it is replaced.
+
+    SQLite backup API: a WAL database is copied with its committed WAL
+    contents, never a raw file copy. Never overwrites an existing
+    backup (exclusive reservation + counter). Prints only the path.
+    """
+    if not target.exists():
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = target.suffix or ".db"
+    # Reserve the name exclusively so two seed processes in the same
+    # second can never select (and interleave writes into) one backup.
+    counter = 0
+    while True:
+        stem = f"{target.stem}.backup-{stamp}"
+        if counter:
+            stem += f"-{counter}"
+        backup = target.with_name(f"{stem}{suffix}")
+        try:
+            with open(backup, "xb"):
+                pass
+            break
+        except FileExistsError:
+            counter += 1
+
+    try:
+        source = sqlite3.connect(target)
+        try:
+            dest = sqlite3.connect(backup)
+            try:
+                source.backup(dest)
+            except sqlite3.DatabaseError as exc:
+                # Only the exact "file is not a database" error takes
+                # the raw-bytes path (reseeding is a corrupt file's
+                # recovery). Subclasses (locked, I/O) abort loudly
+                # instead of raw-copying a possibly inconsistent main
+                # file while its WAL sidecars are about to be deleted.
+                dest.close()
+                if type(exc) is not sqlite3.DatabaseError:
+                    raise
+                backup.write_bytes(target.read_bytes())
+                print(backup)
+                return backup
+            dest.close()
+        finally:
+            source.close()
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+    print(backup)
+    return backup
+
+
 def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                   verbose: bool = True) -> Path:
     """Delete and rebuild the database at *path*.
@@ -225,6 +279,10 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve whatever is being replaced; _delete_if_exists below also
+    # removes the old -wal/-shm sidecars, which the backup has already
+    # captured consistently.
+    _backup_existing_database(target)
     _delete_if_exists(target)
 
     day = today or date.today()
