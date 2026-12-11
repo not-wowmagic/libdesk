@@ -3690,6 +3690,24 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Mobile login layout: the served stylesheet must restack the
+        # two-column .auth-shell into a single column at phone widths.
+        # ------------------------------------------------------------------
+        def test_mobile_login_css():
+            css = client.get("/static/style.css").get_data(as_text=True)
+            pattern = (
+                r"@media\s*\(\s*max-width\s*:\s*760px\s*\)\s*\{"
+                r".*?\.auth-shell\s*\{[^}]*"
+                r"grid-template-columns\s*:\s*minmax\(\s*0\s*,\s*1fr\s*\)"
+            )
+            match = re.search(pattern, css, flags=re.DOTALL)
+            return (
+                match is not None,
+                "760px media query restacks .auth-shell to one column"
+                if match else "no single-column .auth-shell rule in the 760px media query",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -3881,6 +3899,7 @@ def main() -> int:
         run_test("wsgi.application is the app; host/port from env, loopback default", test_wsgi_entrypoint)
         run_test("backup round-trip preserves seed counts and a sentinel row", test_backup_roundtrip)
         run_test("seed.py honors LIBDESK_DB target path", test_seed_honors_libdesk_db)
+        run_test("mobile login layout restacks to one column", test_mobile_login_css)
 
         conn.close()
 
