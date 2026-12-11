@@ -826,9 +826,15 @@ numbers live here.
   (`88b29f7`, Merge PR #41).
 - Base verification (untouched tree): `python check.py` ->
   237/237 passed, 0 failed, 302.7s.
-- PR: Wire the 10,000-book catalog into the full seed (number and
-  merge commit reported in the final answer to the lead, per the
-  standing no-direct-push-to-main rule).
+- PR: [#42 Wire the 10,000-book catalog into the full
+  seed](https://github.com/not-wowmagic/libdesk/pull/42)
+  (sol-loop: 2 rounds, session-default model, APPROVE; round-1
+  blocker S4b-1 -- lifecycle rebuild dropping v5 copies indexes
+  on legacy DBs -- fixed with recreation + ensure-time re-assert
+  and a legacy regression leg; S2/S3 nits fixed, S4 nit declined
+  as logged follow-up D-S4b-6). Merge commit: reported in the
+  final answer to the lead, per the standing no-direct-push-to-main
+  rule.
 - Catalog wired: FULL `seed_database` loads `seed_books.jsonl` via
   the S1 loader in file order -- canonical 40 first (ids 1-40,
   titles/authors unchanged, isbn column = verified isbn13 for 38,
