@@ -9783,10 +9783,10 @@ def main() -> int:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
-            # FULL in PR-S6: catalog + generated copies/members,
-            # dev-mode users and generated circulation wired; Insights
-            # scoped in PR-S7a and only the member-detail scoping
-            # (PR-S7b) outstanding, warning even with verbose=False
+            # FULL: catalog + generated copies/members, dev-mode users and
+            # generated circulation wired (PR-S5/S6), Insights scoped
+            # (PR-S7a) and member-detail suggestions SQL-filtered and paged
+            # (PR-S7b); the warning prints even with verbose=False
             # (sol-loop S1-3) -- never silent.
             import contextlib as _contextlib
 
@@ -9811,8 +9811,9 @@ def main() -> int:
                 "are wired (PR-S6)" in full_warn_text
                 and "Insights renders a labelled scoped slice (PR-S7a)"
                 in full_warn_text
-                and "member-detail ready-to-borrow and recommendations "
-                "scoping remains for PR-S7b" in full_warn_text
+                and "member-detail ready-to-borrow and recommendations are "
+                "SQL-filtered and paged 15 rows at a time (PR-S7b)"
+                in full_warn_text
                 and "remain canonical-only" not in full_warn_text
             )
             full_file_books = len(seed_data.load_seed_books(
@@ -14785,6 +14786,620 @@ def main() -> int:
             "PR-S7a narrowed slices equal brute-force recomputation",
             test_s7a_brute_force_narrowed_slice,
         )
+
+        # ------------------------------------------------------------------
+        # PR-S7b: member-detail ready-to-borrow + recommendations are
+        # SQL-filtered, policy-excluded in SQL and paged 15 rows at a time
+        # (Decision 9). Every expectation below is recomputed from the raw
+        # tables in plain Python; the page's data-* markers are the only
+        # seam, so a payload that never reaches the HTML cannot pass.
+        # ------------------------------------------------------------------
+        _S7B_PAGE = 15
+        _s7b_small = {}
+
+        def _s7b_context(source):
+            ctx = {
+                "members": [r[0] for r in source.execute(
+                    "SELECT id FROM members ORDER BY id")],
+                "order": [r[0] for r in source.execute(
+                    "SELECT id FROM books "
+                    "ORDER BY title COLLATE NOCASE, id")],
+                "available": {r[0] for r in source.execute(
+                    "SELECT DISTINCT book_id FROM copies "
+                    "WHERE status = 'available'")},
+                "loan_counts": dict(source.execute(
+                    "SELECT c.book_id, COUNT(*) FROM loans l "
+                    "JOIN copies c ON c.id = l.copy_id "
+                    "GROUP BY c.book_id")),
+            }
+            ctx["rank"] = {bid: i for i, bid in enumerate(ctx["order"])}
+            active = source.execute(
+                "SELECT l.member_id, c.book_id FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                "WHERE l.returned_on IS NULL").fetchall()
+            ctx["active_by_member"] = {}
+            ctx["active_by_book"] = {}
+            for mid, bid in active:
+                ctx["active_by_member"].setdefault(mid, []).append(bid)
+                ctx["active_by_book"].setdefault(bid, []).append(mid)
+            ctx["read"] = {}
+            for mid, bid in source.execute(
+                "SELECT DISTINCT l.member_id, c.book_id FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id"
+            ):
+                ctx["read"].setdefault(mid, set()).add(bid)
+            return ctx
+
+        def _s7b_held(ctx, member_id):
+            return set(ctx["active_by_member"].get(member_id, []))
+
+        def _s7b_ready_ids(ctx, member_id):
+            held = _s7b_held(ctx, member_id)
+            return [bid for bid in ctx["order"]
+                    if bid in ctx["available"] and bid not in held]
+
+        def _s7b_peer_ids(ctx, member_id):
+            mine = _s7b_held(ctx, member_id)
+            read = ctx["read"].get(member_id, set())
+            peers = set()
+            for bid in mine:
+                peers.update(
+                    mid for mid in ctx["active_by_book"].get(bid, [])
+                    if mid != member_id)
+            scores = {}
+            for peer in peers:
+                for bid in ctx["active_by_member"].get(peer, []):
+                    if bid in read or bid not in ctx["available"]:
+                        continue
+                    scores[bid] = scores.get(bid, 0) + 1
+            return sorted(
+                scores, key=lambda bid: (-scores[bid], ctx["rank"][bid]))
+
+        def _s7b_popular_ids(ctx, member_id):
+            read = ctx["read"].get(member_id, set())
+            pool = [bid for bid in ctx["order"]
+                    if bid in ctx["available"] and bid not in read]
+            return sorted(
+                pool,
+                key=lambda bid: (
+                    -ctx["loan_counts"].get(bid, 0), ctx["rank"][bid]))
+
+        def _s7b_ids(html, marker):
+            return [int(value) for value in re.findall(
+                rf'data-{marker}="(\d+)"', html)]
+
+        def _s7b_pager(html, label):
+            match = re.search(
+                r'aria-label="' + re.escape(label)
+                + r'".*?Page (\d+) of (\d+) . (\d+) total', html, re.S)
+            return (tuple(int(match.group(i)) for i in (1, 2, 3))
+                    if match else None)
+
+        def _s7b_full_member(ctx):
+            return next(
+                (mid for mid in ctx["members"]
+                 if mid >= 26 and _s7b_held(ctx, mid)), None)
+
+        def test_s7b_full_ready_to_borrow():
+            import time as _time
+
+            ctx = _s7b_context(_s6_live_setup()["conn"])
+            member_id = _s7b_full_member(ctx)
+            if member_id is None:
+                return False, "no generated member with an active loan"
+            expected = _s7b_ready_ids(ctx, member_id)
+            pages = -(-len(expected) // _S7B_PAGE)
+            c, saved = _s6_login_client()
+            try:
+                started = _time.perf_counter()
+                first = c.get(f"/members/{member_id}")
+                first_secs = _time.perf_counter() - started
+                first_html = first.get_data(as_text=True)
+                started = _time.perf_counter()
+                last = c.get(f"/members/{member_id}?ready_page={pages}")
+                last_secs = _time.perf_counter() - started
+                last_html = last.get_data(as_text=True)
+                visited = []
+                for page in range(1, min(3, pages) + 1):
+                    visited.extend(_s7b_ids(
+                        c.get(f"/members/{member_id}?ready_page={page}")
+                        .get_data(as_text=True), "eligible-book"))
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            page1 = _s7b_ids(first_html, "eligible-book")
+            last_ids = _s7b_ids(last_html, "eligible-book")
+            pager = _s7b_pager(first_html, "Ready to borrow pages")
+            prefix = expected[:len(visited)]
+            ok = (
+                first.status_code == 200
+                and last.status_code == 200
+                and first_secs < 2.0
+                and last_secs < 2.0
+                and len(expected) > _S7B_PAGE * 3
+                and pager == (1, pages, len(expected))
+                and page1 == expected[:_S7B_PAGE]
+                and last_ids == expected[_S7B_PAGE * (pages - 1):]
+                and visited == prefix
+                and len(set(visited)) == len(visited)
+            )
+            return ok, (
+                f"M{member_id} candidates={len(expected)} pages={pages} "
+                f"page1={first_secs:.3f}s ({len(page1)} rows) last="
+                f"{last_secs:.3f}s ({len(last_ids)} rows) pager={pager} "
+                f"page-through {len(visited)} ids exact={visited == prefix} "
+                f"| budget 2.0s"
+            )
+
+        def test_s7b_full_recommendations():
+            import time as _time
+
+            ctx = _s7b_context(_s6_live_setup()["conn"])
+            member_id = _s7b_full_member(ctx)
+            member_peers = _s7b_peer_ids(ctx, member_id)
+            basis = "peers" if member_peers else "popular"
+            expected = (
+                member_peers if member_peers
+                else _s7b_popular_ids(ctx, member_id))
+            pages = -(-len(expected) // _S7B_PAGE)
+            peers_member = next(
+                (mid for mid in ctx["members"]
+                 if mid >= 26 and _s7b_peer_ids(ctx, mid)), None)
+            peers_expected = (
+                _s7b_peer_ids(ctx, peers_member)
+                if peers_member is not None else [])
+            peers_pages = -(-len(peers_expected) // _S7B_PAGE)
+            # A fallback-basis member carries the multi-page pool (the
+            # co-borrower pool is small by construction).
+            deep_member = next(
+                (mid for mid in ctx["members"]
+                 if mid >= 26 and not _s7b_peer_ids(ctx, mid)), None)
+            deep_expected = (
+                _s7b_popular_ids(ctx, deep_member)
+                if deep_member is not None else [])
+            deep_pages = -(-len(deep_expected) // _S7B_PAGE)
+            c, saved = _s6_login_client()
+            try:
+                started = _time.perf_counter()
+                first = c.get(f"/members/{member_id}")
+                first_secs = _time.perf_counter() - started
+                first_html = first.get_data(as_text=True)
+                started = _time.perf_counter()
+                last = c.get(f"/members/{member_id}?rec_page={pages}")
+                last_secs = _time.perf_counter() - started
+                last_html = last.get_data(as_text=True)
+                deep_visited = []
+                for page in range(1, min(3, deep_pages) + 1):
+                    deep_visited.extend(_s7b_ids(
+                        c.get(f"/members/{deep_member}?rec_page={page}")
+                        .get_data(as_text=True), "rec-book"))
+                started = _time.perf_counter()
+                deep_last = c.get(
+                    f"/members/{deep_member}?rec_page={deep_pages}")
+                deep_last_secs = _time.perf_counter() - started
+                deep_last_html = deep_last.get_data(as_text=True)
+                peers_first = (
+                    c.get(f"/members/{peers_member}").get_data(as_text=True)
+                    if peers_member is not None else "")
+                peers_last = (
+                    c.get(f"/members/{peers_member}?rec_page={peers_pages}")
+                    .get_data(as_text=True)
+                    if peers_member is not None else "")
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            page1 = _s7b_ids(first_html, "rec-book")
+            pager = _s7b_pager(first_html, "Recommendation pages")
+            basis_label = (
+                "Books held by readers who share this member's titles."
+                if basis == "peers"
+                else "popular across the library right now")
+            deep_prefix = deep_expected[:len(deep_visited)]
+            deep_ok = (
+                deep_member is not None
+                and deep_pages > 3
+                and _s7b_pager(deep_last_html, "Recommendation pages")
+                == (deep_pages, deep_pages, len(deep_expected))
+                and deep_visited == deep_prefix
+                and len(set(deep_visited)) == len(deep_visited)
+                and _s7b_ids(deep_last_html, "rec-book")
+                == deep_expected[_S7B_PAGE * (deep_pages - 1):]
+                and deep_last_secs < 2.0
+                and "popular across the library right now"
+                in " ".join(deep_last_html.split())
+            )
+            peers_ok = (
+                peers_member is not None
+                and _s7b_ids(peers_first, "rec-book")
+                == peers_expected[:_S7B_PAGE]
+                and _s7b_ids(peers_last, "rec-book")
+                == peers_expected[_S7B_PAGE * (peers_pages - 1):]
+                and _s7b_pager(peers_first, "Recommendation pages")
+                == (1, peers_pages, len(peers_expected))
+                and "Books held by readers who share this member's titles."
+                in " ".join(peers_first.split())
+            )
+            ok = (
+                first.status_code == 200
+                and last.status_code == 200
+                and first_secs < 2.0
+                and last_secs < 2.0
+                and pager == (1, pages, len(expected))
+                and page1 == expected[:_S7B_PAGE]
+                and _s7b_ids(last_html, "rec-book")
+                == expected[_S7B_PAGE * (pages - 1):]
+                and basis_label in " ".join(first_html.split())
+                and deep_ok
+                and peers_ok
+            )
+            return ok, (
+                f"M{member_id} basis={basis} total={len(expected)} "
+                f"pages={pages} page1={first_secs:.3f}s "
+                f"({len(page1)} rows) last={last_secs:.3f}s pager={pager} | "
+                f"fallback M{deep_member} total={len(deep_expected)} "
+                f"pages={deep_pages} thru {len(deep_visited)} ids exact="
+                f"{deep_visited == deep_prefix} last={deep_last_secs:.3f}s "
+                f"ok={deep_ok} | co-borrower M{peers_member} total="
+                f"{len(peers_expected)} pages={peers_pages} exact="
+                f"{peers_ok} | budget 2.0s"
+            )
+
+        def test_s7b_policy_exclusions():
+            ctx = _s7b_context(_s6_live_setup()["conn"])
+            conn = _s6_live_setup()["conn"]
+            member_id = _s7b_full_member(ctx)
+            held = _s7b_held(ctx, member_id)
+            unavailable = set(ctx["order"]) - ctx["available"]
+            ready = _s7b_ready_ids(ctx, member_id)
+            rec = _s7b_peer_ids(ctx, member_id)
+            if not rec:
+                rec = _s7b_popular_ids(ctx, member_id)
+            held_proof = conn.execute(
+                "SELECT COUNT(DISTINCT c.book_id) FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                "WHERE l.member_id = ? AND l.returned_on IS NULL",
+                (member_id,)).fetchone()[0]
+            unavailable_proof = all(
+                conn.execute(
+                    "SELECT COUNT(*) FROM copies WHERE book_id = ? "
+                    "AND status = 'available'", (bid,)).fetchone()[0] == 0
+                for bid in list(unavailable)[:20])
+            c, saved = _s6_login_client()
+            try:
+                html = c.get(f"/members/{member_id}").get_data(as_text=True)
+                blocked_member = conn.execute(
+                    "SELECT f.member_id FROM fines f "
+                    "GROUP BY f.member_id "
+                    "HAVING SUM(f.assessed_cents) > COALESCE((SELECT "
+                    "SUM(t.amount_cents) FROM fine_transactions t "
+                    "JOIN fines f2 ON f2.id = t.fine_id "
+                    "WHERE f2.member_id = f.member_id), 0) "
+                    "ORDER BY f.member_id LIMIT 1").fetchone()
+                blocked_html = (
+                    c.get(f"/members/{blocked_member[0]}")
+                    .get_data(as_text=True)
+                    if blocked_member else "")
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            shown_ready = set(_s7b_ids(html, "eligible-book"))
+            shown_rec = set(_s7b_ids(html, "rec-book"))
+            blocked = " ".join(blocked_html.split())
+            blocked_ok = (
+                blocked_member is not None
+                and "Borrowing is blocked for this member right now"
+                in blocked
+                and blocked.count("data-eligible-book=") > 0
+            )
+            excluded = held | unavailable
+            ok = (
+                held_proof == len(held)
+                and len(held) > 0
+                and len(unavailable) > 0
+                and unavailable_proof
+                and not (set(ready) & excluded)
+                and not (set(rec) & excluded)
+                and not (shown_ready & excluded)
+                and not (shown_rec & excluded)
+                and blocked_ok
+            )
+            return ok, (
+                f"M{member_id} held={len(held)} (SQL {held_proof}) "
+                f"unavailable={len(unavailable)} no-free-copy proof="
+                f"{unavailable_proof} | absent from ready SQL/page="
+                f"{len(set(ready) & excluded)}/{len(shown_ready & excluded)} "
+                f"rec SQL/page={len(set(rec) & excluded)}/"
+                f"{len(shown_rec & excluded)} | fine-blocked member "
+                f"{blocked_member[0] if blocked_member else None} still "
+                f"lists candidates={blocked_ok}"
+            )
+
+        def test_s7b_no_silent_truncation():
+            ctx = _s7b_context(_s6_live_setup()["conn"])
+            member_id = _s7b_full_member(ctx)
+            ready = _s7b_ready_ids(ctx, member_id)
+            rec = _s7b_peer_ids(ctx, member_id) or _s7b_popular_ids(
+                ctx, member_id)
+            product = len(ctx["members"]) * len(ctx["order"])
+            ready_pages = -(-len(ready) // _S7B_PAGE)
+            rec_pages = -(-len(rec) // _S7B_PAGE)
+            c, saved = _s6_login_client()
+            try:
+                html = " ".join(
+                    c.get(f"/members/{member_id}")
+                    .get_data(as_text=True).split())
+                second = _s7b_ids(
+                    c.get(f"/members/{member_id}?ready_page=2")
+                    .get_data(as_text=True), "eligible-book")
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            labels = {
+                "pairs": f"{len(ready):,} of {product:,} pairs",
+                "ready_pager": f"Page 1 of {ready_pages} · "
+                               f"{len(ready)} total",
+                "rec_pager": f"Page 1 of {rec_pages} · {len(rec)} total",
+            }
+            missing = [name for name, text in labels.items()
+                       if text not in html]
+            ok = (
+                not missing
+                and product == 1500 * len(ctx["order"])
+                and len(ready) > _S7B_PAGE
+                and len(rec) > _S7B_PAGE
+                and ready_pages == -(-len(ready) // _S7B_PAGE)
+                and rec_pages == -(-len(rec) // _S7B_PAGE)
+                and second == ready[_S7B_PAGE:_S7B_PAGE * 2]
+            )
+            return ok, (
+                f"M{member_id} ready={len(ready)}/{product} pairs "
+                f"rec={len(rec)} pages {ready_pages}/{rec_pages} "
+                f"labels {len(labels) - len(missing)}/{len(labels)} "
+                f"missing={missing} page2 exact="
+                f"{second == ready[_S7B_PAGE:_S7B_PAGE * 2]}"
+            )
+
+        def _s7b_small_setup():
+            if _s7b_small:
+                return _s7b_small
+            import contextlib as _ctx
+
+            path = Path(temp_dir) / "s7b-small.db"
+            saved = {k: os.environ.get(k) for k in _S5_ENV_KEYS}
+            try:
+                for k in _S5_ENV_KEYS:
+                    os.environ.pop(k, None)
+                os.environ["LIBDESK_DEV"] = "1"
+                with _ctx.redirect_stderr(io.StringIO()):
+                    seed.seed_database(
+                        path, today=date.today(), verbose=False,
+                        scale=seed_data.SMALL,
+                    )
+            finally:
+                for k, value in saved.items():
+                    if value is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = value
+            conn_small = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn_small.row_factory = sqlite3.Row
+            _s7b_small.update(path=path, conn=conn_small)
+            return _s7b_small
+
+        def _s7b_old_after(source):
+            # The pre-change candidate_pairs loop, recreated here so the
+            # old behaviour has a test instead of dead code.
+            members = [r[0] for r in source.execute(
+                "SELECT id FROM members ORDER BY id")]
+            titles = [r[0] for r in source.execute(
+                "SELECT id FROM books ORDER BY id")]
+            active_pairs = {(r[0], r[1]) for r in source.execute(
+                "SELECT DISTINCT l.member_id, c.book_id FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                "WHERE l.returned_on IS NULL")}
+            availability = {}
+            for book_id in titles:
+                owned = {r[0] for r in source.execute(
+                    "SELECT id FROM copies WHERE book_id = ?", (book_id,))}
+                busy = {r[0] for r in source.execute(
+                    "SELECT id FROM copies WHERE book_id = ? "
+                    "AND status != 'available'", (book_id,))}
+                availability[book_id] = len(owned - busy)
+            after = []
+            for member_id in members:
+                for book_id in titles:
+                    if (member_id, book_id) in active_pairs:
+                        continue
+                    if availability[book_id] == 0:
+                        continue
+                    after.append((member_id, book_id))
+            return after
+
+        def _s7b_old_recommendations(source, member_id):
+            active_books = {row[0] for row in source.execute(
+                "SELECT DISTINCT c.book_id FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                "WHERE l.member_id = ? AND l.returned_on IS NULL",
+                (member_id,))}
+            read_books = {row[0] for row in source.execute(
+                "SELECT DISTINCT c.book_id FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                "WHERE l.member_id = ?", (member_id,))}
+            if active_books:
+                marks = ", ".join("?" for _ in active_books)
+                peer_ids = [row[0] for row in source.execute(
+                    "SELECT DISTINCT l.member_id FROM loans l "
+                    "JOIN copies c ON c.id = l.copy_id "
+                    "WHERE l.returned_on IS NULL AND l.member_id <> ? "
+                    f"AND c.book_id IN ({marks})",
+                    [member_id, *active_books])]
+                if peer_ids:
+                    marks = ", ".join("?" for _ in peer_ids)
+                    exclude = set(read_books) | set(active_books)
+                    ex_marks = ", ".join("?" for _ in exclude)
+                    ids = [row[0] for row in source.execute(
+                        "SELECT b.id FROM loans l "
+                        "JOIN copies c ON c.id = l.copy_id "
+                        "JOIN books b ON b.id = c.book_id "
+                        "WHERE l.returned_on IS NULL "
+                        f"AND l.member_id IN ({marks}) "
+                        f"AND b.id NOT IN ({ex_marks}) "
+                        "GROUP BY b.id "
+                        "HAVING (SELECT COUNT(*) FROM copies c2 "
+                        "WHERE c2.book_id = b.id "
+                        "AND c2.status = 'available') > 0 "
+                        "ORDER BY COUNT(*) DESC, b.title COLLATE NOCASE",
+                        [*peer_ids, *exclude])]
+                    if ids:
+                        return ids, "peers"
+            popular = [row[0] for row in source.execute(
+                "SELECT b.id FROM books b "
+                "LEFT JOIN copies c ON c.book_id = b.id "
+                "LEFT JOIN loans l ON l.copy_id = c.id "
+                "GROUP BY b.id "
+                "ORDER BY COUNT(l.id) DESC, b.title COLLATE NOCASE")]
+            available = {row[0] for row in source.execute(
+                "SELECT DISTINCT book_id FROM copies WHERE status = 'available'")}
+            return [bid for bid in popular
+                    if bid not in read_books and bid in available], "popular"
+
+        def test_s7b_small_set_equality():
+            s = _s7b_small_setup()
+            small_conn = s["conn"]
+            saved = app_module.app.config.get("DB_PATH")
+            app_module.app.config["DB_PATH"] = str(s["path"])
+            problems, summary = [], []
+            try:
+                c = app_module.app.test_client()
+                login_with_csrf(c, "librarian", "library123")
+                # The member page is read-only, so expectations read here
+                # match every request the loop below makes.
+                ctx = _s7b_context(small_conn)
+                old_after = _s7b_old_after(small_conn)
+                old_ready = {}
+                for member_id, book_id in old_after:
+                    old_ready.setdefault(member_id, set()).add(book_id)
+                for member_id in ctx["members"]:
+                    expected = _s7b_ready_ids(ctx, member_id)
+                    pages = -(-len(expected) // _S7B_PAGE)
+                    seen = []
+                    for page in range(1, pages + 1):
+                        seen.extend(_s7b_ids(
+                            c.get(f"/members/{member_id}?ready_page={page}")
+                            .get_data(as_text=True), "eligible-book"))
+                    if (set(seen) != old_ready.get(member_id, set())
+                            or len(seen) != len(expected)):
+                        problems.append(f"ready M{member_id}")
+                    old_rec, old_basis = _s7b_old_recommendations(
+                        small_conn, member_id)
+                    new_rec = _s7b_peer_ids(ctx, member_id)
+                    new_basis = "peers"
+                    if not new_rec:
+                        new_rec = _s7b_popular_ids(ctx, member_id)
+                        new_basis = "popular"
+                    if set(new_rec) != set(old_rec) or new_basis != old_basis:
+                        problems.append(f"rec-set M{member_id}")
+                    rec_pages = -(-len(new_rec) // _S7B_PAGE)
+                    seen_rec = []
+                    for page in range(1, rec_pages + 1):
+                        seen_rec.extend(_s7b_ids(
+                            c.get(f"/members/{member_id}?rec_page={page}")
+                            .get_data(as_text=True), "rec-book"))
+                    if (set(seen_rec) != set(old_rec)
+                            or len(seen_rec) != len(new_rec)):
+                        problems.append(f"rec-page M{member_id}")
+                    if len(old_rec) >= 4 and seen_rec[:4] != old_rec[:4]:
+                        problems.append(f"rec-order M{member_id}")
+                    summary.append(
+                        f"{member_id}:{len(expected)}"
+                        f"/{len(old_ready.get(member_id, set()))}"
+                        f"/{len(old_rec)}{old_basis[0]}")
+                # Targeted fixture: free a co-borrowed copy so the
+                # co-borrower pool is non-empty on SMALL too, then compare
+                # the old loop against the new pages on that state. Pick
+                # (member, book) from the raw tables: a peer actively
+                # holds book_id, shares an active title with member_id,
+                # and member_id never read it while no copy is free.
+                fixture_member, fixture_book = None, None
+                for candidate in ctx["members"]:
+                    mine = _s7b_held(ctx, candidate)
+                    read = ctx["read"].get(candidate, set())
+                    for book_id in ctx["order"]:
+                        if book_id in ctx["available"] or book_id in read:
+                            continue
+                        borrowers = [
+                            mid for mid in ctx["active_by_book"].get(book_id, [])
+                            if mid != candidate]
+                        if any(_s7b_held(ctx, mid) & mine
+                               for mid in borrowers):
+                            fixture_member, fixture_book = candidate, book_id
+                            break
+                    if fixture_member is not None:
+                        break
+                writer = sqlite3.connect(s["path"])
+                try:
+                    if fixture_book is not None:
+                        writer.execute(
+                            "UPDATE copies SET status = 'available' WHERE id = ("
+                            "SELECT id FROM copies WHERE book_id = ? "
+                            "AND status = 'on_loan' ORDER BY id LIMIT 1)",
+                            (fixture_book,))
+                        writer.commit()
+                finally:
+                    writer.close()
+                ctx2 = _s7b_context(small_conn)
+                old_rec2, old_basis2 = _s7b_old_recommendations(
+                    small_conn, fixture_member)
+                new_rec2 = _s7b_peer_ids(ctx2, fixture_member)
+                new_basis2 = "peers" if new_rec2 else "popular"
+                if not new_rec2:
+                    new_rec2 = _s7b_popular_ids(ctx2, fixture_member)
+                if (fixture_book is None
+                        or set(new_rec2) != set(old_rec2)
+                        or new_basis2 != old_basis2 or new_basis2 != "peers"
+                        or fixture_book not in new_rec2):
+                    problems.append(f"fixture-peers M{fixture_member}")
+                fixture_expected = _s7b_ready_ids(ctx2, fixture_member)
+                fixture_seen = []
+                for page in range(
+                        1, -(-len(fixture_expected) // _S7B_PAGE) + 1):
+                    fixture_seen.extend(_s7b_ids(
+                        c.get(f"/members/{fixture_member}?ready_page={page}")
+                        .get_data(as_text=True), "eligible-book"))
+                old_fixture_after = {
+                    book for member, book in _s7b_old_after(small_conn)
+                    if member == fixture_member}
+                if set(fixture_seen) != old_fixture_after:
+                    problems.append(f"fixture-ready M{fixture_member}")
+                summary.append(
+                    f"fixture M{fixture_member} book={fixture_book} "
+                    f"ready={len(fixture_expected)} "
+                    f"rec={len(old_rec2)}/{old_basis2}")
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            return not problems, (
+                "old full-loop logic re-created in the check, SMALL "
+                "(25 members x 40 books): " + "; ".join(summary)
+                + f" | problems={problems}")
+
+        run_test(
+            "PR-S7b FULL ready-to-borrow: SQL candidates paged, each <2s",
+            test_s7b_full_ready_to_borrow,
+        )
+        run_test(
+            "PR-S7b FULL recommendations: SQL ranking paged, each <2s",
+            test_s7b_full_recommendations,
+        )
+        run_test(
+            "PR-S7b policy exclusions hold in SQL (held + unavailable)",
+            test_s7b_policy_exclusions,
+        )
+        run_test(
+            "PR-S7b no silent truncation: real totals and page arithmetic",
+            test_s7b_no_silent_truncation,
+        )
+        run_test(
+            "PR-S7b SMALL candidate sets equal the old full-loop logic",
+            test_s7b_small_set_equality,
+        )
+        if _s7b_small:
+            _s7b_small["conn"].close()
         if _s6live:
             _s6live["conn"].close()
         if _s6:

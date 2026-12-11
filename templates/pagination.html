@@ -1,4 +1,4 @@
-{% macro page_nav(endpoint, pager, label, params) %}
+{% macro page_nav(endpoint, pager, label, params, page_param='page', path_args={}) %}
 {% set ns = namespace(extra="") %}
 {% for key, value in params.items() %}
   {% if value not in ("", None) %}{% set ns.extra = ns.extra + "&" + key + "=" + (value|string|urlencode) %}{% endif %}
@@ -6,14 +6,14 @@
 {% set extra = ns.extra %}
 <nav class="pager" aria-label="{{ label }}">
   {% if pager.has_prev %}
-    <a class="btn secondary" href="{{ url_for(endpoint, page=pager.page - 1) }}{{ extra }}"
+    <a class="btn secondary" href="{{ url_for(endpoint, **dict({page_param: pager.page - 1}, **path_args)) }}{{ extra }}"
        aria-label="Previous page">Previous</a>
   {% else %}
     <span class="btn secondary is-disabled" aria-disabled="true">Previous</span>
   {% endif %}
   <span class="pager-info">Page {{ pager.page }} of {{ pager.total_pages }} · {{ pager.total }} total</span>
   {% if pager.has_next %}
-    <a class="btn secondary" href="{{ url_for(endpoint, page=pager.page + 1) }}{{ extra }}"
+    <a class="btn secondary" href="{{ url_for(endpoint, **dict({page_param: pager.page + 1}, **path_args)) }}{{ extra }}"
        aria-label="Next page">Next</a>
   {% else %}
     <span class="btn secondary is-disabled" aria-disabled="true">Next</span>
