@@ -1362,8 +1362,12 @@ def _read_import(raw: bytes, accepted_headers, canonical):
                 "copies" if "copies" in header else "total_copies"
             )
         rows, errors, seen_rows = [], [], 0
+        prev_line_num = reader.line_num
         for row in reader:
-            line_no = reader.line_num
+            # Start line of this record (line_num is its last physical line,
+            # which differs only for quoted multiline fields).
+            line_no = prev_line_num + 1
+            prev_line_num = reader.line_num
             cells = [cell.strip() for cell in row]
             if not cells or not any(cells):
                 continue
@@ -1515,11 +1519,13 @@ def import_books():
             copies_total += copies
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         _import_refusal(["the database rejected the file (duplicate ISBN?)."])
         return redirect(url_for("catalog"))
     except sqlite3.Error:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         _import_refusal(["the database rejected the file."])
         return redirect(url_for("catalog"))
 
@@ -1561,7 +1567,8 @@ def import_members():
             last_id = cursor.lastrowid
         db.execute("COMMIT")
     except sqlite3.Error:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         _import_refusal(["the database rejected the file."])
         return redirect(url_for("members"))
 
