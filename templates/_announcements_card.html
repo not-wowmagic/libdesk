@@ -1,0 +1,28 @@
+{% from "icons.html" import icon %}
+<section class="card announcement-card announcements-list">
+  <div class="card-head">
+    <div>
+      <h2>{{ card_title }}</h2>
+      <p>{{ card_sub }}</p>
+    </div>
+    {% if manage_link %}
+      <a class="link-muted" href="{{ url_for('announcements') }}">Manage {{ icon("arrow-right") }}</a>
+    {% else %}
+      {{ icon("info") }}
+    {% endif %}
+  </div>
+  {% for item in announcements %}
+    <div class="announcement-manage-row">
+      <div>
+        <strong>{{ item.title }}</strong>
+        <p class="announcement-text">{{ item.body }}</p>
+        <div class="notice-meta">
+          <span>{{ icon("clock") }} {{ item.created_on|datefmt }}{% if item.expires_on %} · expires {{ item.expires_on|datefmt }}{% endif %}</span>
+        </div>
+      </div>
+    </div>
+  {% endfor %}
+  {% if announcements_total > announcements|length %}
+    <p class="form-note">Showing latest {{ announcements|length }} of {{ announcements_total }} active announcements.</p>
+  {% endif %}
+</section>

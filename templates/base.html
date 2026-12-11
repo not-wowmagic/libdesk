@@ -58,6 +58,11 @@
         </a>
 
         <p class="nav-section">System</p>
+        <a class="nav-link {{ 'active' if request.endpoint in ('announcements', 'create_announcement', 'delete_announcement') }}"
+           href="{{ url_for('announcements') }}"
+           {% if request.endpoint in ('announcements', 'create_announcement', 'delete_announcement') %}aria-current="page"{% endif %}>
+          {{ icon("info") }}<span>Announcements</span>
+        </a>
         <a class="nav-link {{ 'active' if request.endpoint == 'settings' }}"
            href="{{ url_for('settings') }}"
            {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>

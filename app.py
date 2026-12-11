@@ -1746,6 +1746,7 @@ def librarian_dashboard():
         """
     ).fetchall()
 
+    shown, total = active_announcements(db)
     return render_template(
         "dashboard.html",
         stats=stats,
@@ -1754,6 +1755,8 @@ def librarian_dashboard():
         category_load=category_load,
         popular=popular_books(db, limit=5),
         recent=recent,
+        announcements=shown,
+        announcements_total=total,
     )
 
 
@@ -1789,6 +1792,7 @@ def student_dashboard():
         "books_read": totals["books_read"],
     }
 
+    shown, total = active_announcements(db)
     return render_template(
         "student_dashboard.html",
         member=member,
@@ -1796,6 +1800,8 @@ def student_dashboard():
         history=history,
         recommendations=recommendations,
         stats=stats,
+        announcements=shown,
+        announcements_total=total,
     )
 
 
@@ -1873,6 +1879,140 @@ def _renewal_availability(db: sqlite3.Connection, loan) -> dict:
     if _active_hold_by_another_member(db, loan):
         return {**base, "eligible": False, "reason": "On hold for another member"}
     return base
+
+
+# ---------------------------------------------------------------------------
+# Announcements (librarian-authored broadcast; students read-only)
+# ---------------------------------------------------------------------------
+# Boundary with PR #31 notifications: those are per-member, generated from
+# observable events, with per-user read state. Announcements are ambient
+# notices a librarian writes once for everyone: no read state, no
+# notification rows are created here. Text is plain text rendered through
+# Jinja autoescaping (no raw-HTML/markdown processing). Create/delete only:
+# there is no inline-edit pattern in this app, and a short-lived notice is
+# honestly replaced by delete + recreate rather than a new edit surface.
+# Expiry semantics: empty = no expiry; a date is active through that day
+# (expires_on >= today); a past date at creation is refused, not stored.
+
+ANNOUNCEMENT_TITLE_MAX = 120
+ANNOUNCEMENT_BODY_MAX = 2000
+ANNOUNCEMENT_DASHBOARD_MAX = 5
+
+
+def active_announcements(db: sqlite3.Connection) -> tuple[list, int]:
+    """Latest active rows newest-first, plus the honest active total."""
+    today = date.today().isoformat()
+    rows = db.execute(
+        """
+        SELECT id, title, body, created_by, created_on, expires_on
+        FROM announcements
+        WHERE expires_on IS NULL OR expires_on >= ?
+        ORDER BY created_on DESC, id DESC
+        LIMIT ?
+        """,
+        (today, ANNOUNCEMENT_DASHBOARD_MAX),
+    ).fetchall()
+    total = db.execute(
+        """
+        SELECT COUNT(*) FROM announcements
+        WHERE expires_on IS NULL OR expires_on >= ?
+        """,
+        (today,),
+    ).fetchone()[0]
+    return rows, total
+
+
+def render_announcements(db: sqlite3.Connection, form: dict | None = None):
+    rows = db.execute(
+        """
+        SELECT id, title, body, created_by, created_on, expires_on
+        FROM announcements
+        ORDER BY created_on DESC, id DESC
+        """
+    ).fetchall()
+    return render_template(
+        "announcements.html",
+        announcements=rows,
+        ann_today=date.today().isoformat(),
+        form=form or {"title": "", "body": "", "expires_on": ""},
+        csrf_token=generate_csrf_token(),
+        title_max=ANNOUNCEMENT_TITLE_MAX,
+        body_max=ANNOUNCEMENT_BODY_MAX,
+    )
+
+
+@app.get("/announcements")
+@librarian_required
+def announcements():
+    return render_announcements(get_db())
+
+
+@app.post("/announcements")
+@librarian_required
+def create_announcement():
+    db = get_db()
+    form = {
+        "title": (request.form.get("title") or "").strip(),
+        "body": (request.form.get("body") or "").strip(),
+        "expires_on": (request.form.get("expires_on") or "").strip(),
+    }
+    error = None
+    expires_on = None
+    if not form["title"]:
+        error = "Announcement not posted: a title is required."
+    elif len(form["title"]) > ANNOUNCEMENT_TITLE_MAX:
+        error = (
+            "Announcement not posted: title must be "
+            f"{ANNOUNCEMENT_TITLE_MAX} characters or fewer."
+        )
+    elif not form["body"]:
+        error = "Announcement not posted: a body is required."
+    elif len(form["body"]) > ANNOUNCEMENT_BODY_MAX:
+        error = (
+            "Announcement not posted: body must be "
+            f"{ANNOUNCEMENT_BODY_MAX} characters or fewer."
+        )
+    elif form["expires_on"]:
+        try:
+            parsed = date.fromisoformat(form["expires_on"])
+        except ValueError:
+            error = "Announcement not posted: expiry must be a date (YYYY-MM-DD)."
+        else:
+            if parsed < date.today():
+                error = "Announcement not posted: expiry date is in the past."
+            else:
+                expires_on = parsed.isoformat()
+
+    if error:
+        # PR-22-style preservation: reopen the manage page with the
+        # librarian's submitted values still in the form, no row created.
+        flash(error, "error")
+        return render_announcements(db, form)
+
+    db.execute(
+        """
+        INSERT INTO announcements (title, body, created_by, created_on, expires_on)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (form["title"], form["body"], g.user["username"],
+         date.today().isoformat(), expires_on),
+    )
+    flash("Announcement posted for students.", "success")
+    return redirect(url_for("announcements"))
+
+
+@app.post("/announcements/<int:announcement_id>/delete")
+@librarian_required
+def delete_announcement(announcement_id: int):
+    db = get_db()
+    row = db.execute(
+        "SELECT id, title FROM announcements WHERE id = ?", (announcement_id,)
+    ).fetchone()
+    if row is None:
+        abort(404)
+    db.execute("DELETE FROM announcements WHERE id = ?", (announcement_id,))
+    flash(f"Announcement '{row['title']}' deleted.", "success")
+    return redirect(url_for("announcements"))
 
 
 @app.get("/my-loans")

@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Announcements{% endblock %}
+{% block breadcrumb %}Announcements{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Library notices</p>
+    <h1>Announcements</h1>
+    <p class="page-sub">Broadcast notices shown to students on their dashboard. Plain text only.</p>
+  </div>
+</div>
+
+<div class="settings-grid">
+  <div class="stack">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Post an announcement</h2>
+          <p>Title up to {{ title_max }} characters; body up to {{ body_max }}.</p>
+        </div>
+        {{ icon("info") }}
+      </div>
+
+      <form class="stack-form" method="post" action="{{ url_for('create_announcement') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="announcement-title">Title</label>
+          <input id="announcement-title" name="title" type="text" required
+                 maxlength="{{ title_max }}" value="{{ form.title }}"
+                 placeholder="e.g. Extended hours during finals week">
+        </div>
+        <div class="field">
+          <label for="announcement-body">Body</label>
+          <textarea id="announcement-body" name="body" required rows="4"
+                    maxlength="{{ body_max }}" placeholder="What students need to know">{{ form.body }}</textarea>
+        </div>
+        <div class="field">
+          <label for="announcement-expires">Expires on (optional)</label>
+          <input id="announcement-expires" name="expires_on" type="date"
+                 value="{{ form.expires_on }}">
+          <p class="form-note">Leave empty for no expiry. Past dates are refused; an announcement stays visible through its expiry day.</p>
+        </div>
+        <div class="form-actions">
+          <button class="btn primary" type="submit">{{ icon("plus") }} Post announcement</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <aside class="stack">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>All announcements</h2>
+          <p>Newest first. Expired notices stay here until deleted.</p>
+        </div>
+        <span class="badge navy">{{ announcements|length }}</span>
+      </div>
+
+      {% if announcements %}
+        {% for item in announcements %}
+          <div class="announcement-manage-row">
+            <div>
+              <strong>{{ item.title }}</strong>
+              <p class="announcement-text">{{ item.body }}</p>
+              <div class="notice-meta">
+                <span>{{ icon("clock") }} Posted {{ item.created_on|datefmt }} by {{ item.created_by }}</span>
+                {% if item.expires_on %}
+                  <span>{{ icon("calendar") }} Expires {{ item.expires_on|datefmt }}</span>
+                {% else %}
+                  <span>{{ icon("calendar") }} No expiry</span>
+                {% endif %}
+              </div>
+            </div>
+            {% if item.expires_on and item.expires_on < ann_today %}
+              <span class="badge red">Expired</span>
+            {% else %}
+              <span class="badge green">Active</span>
+            {% endif %}
+            <form method="post" action="{{ url_for('delete_announcement', announcement_id=item.id) }}"
+                  data-confirm="Delete this announcement? It disappears for everyone.">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button class="btn small secondary" type="submit">{{ icon("trash") }} Delete</button>
+            </form>
+          </div>
+        {% endfor %}
+      {% else %}
+        <div class="mini-empty">
+          {{ icon("info") }}
+          <p>No announcements yet. Post the first one.</p>
+        </div>
+      {% endif %}
+    </section>
+  </aside>
+</div>
+{% endblock %}

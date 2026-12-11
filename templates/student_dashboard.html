@@ -129,6 +129,13 @@
   </section>
 
   <aside class="stack">
+    {% if announcements %}
+    {% set card_title = "Announcements" %}
+    {% set card_sub = "Notices from the library desk." %}
+    {% set manage_link = false %}
+    {% include "_announcements_card.html" %}
+    {% endif %}
+
     <section class="card announcement-card">
       <div class="card-head">
         <div>

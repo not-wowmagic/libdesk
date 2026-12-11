@@ -1850,6 +1850,15 @@ textarea::placeholder {
   line-height: 1.55;
 }
 
+.announcements-list { margin-bottom: 20px; }
+
+.announcement-manage-row {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 10px 0; border-top: 1px solid var(--line);
+}
+.announcement-manage-row:first-of-type { border-top: 0; }
+.announcement-manage-row > div { flex: 1; min-width: 0; }
+
 .notice-meta {
   display: flex;
   flex-direction: column;
