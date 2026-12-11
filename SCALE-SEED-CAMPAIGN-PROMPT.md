@@ -581,9 +581,10 @@ numbers live here.
   (`93746ab`, Merge PR #38).
 - Base verification (untouched tree): `python check.py` ->
   229/229 passed, 0 failed.
-- PR: link recorded in a follow-up commit on this branch after
-  opening (sol-loop: 2 rounds, session-default model, APPROVE;
-  round-1 nits S2-1..S2-4 fixed, round-2 nit S2-5 test-probe fix).
+- PR: [#39 Add admin role with migration v4 and permission
+  matrix](https://github.com/not-wowmagic/libdesk/pull/39)
+  (sol-loop: 2 rounds, session-default model, APPROVE; round-1
+  nits S2-1..S2-4 fixed, round-2 nit S2-5 test-probe fix).
   Merge commit: reported in the final answer to the lead, per the
   standing no-direct-push-to-main rule.
 - Decision D-S2-1 (bootstrap rename): `bootstrap_first_librarian`
