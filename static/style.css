@@ -1648,6 +1648,11 @@ main.content {
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 
+.field [aria-invalid="true"] {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
+}
+
 input::placeholder,
 textarea::placeholder {
   color: var(--muted);

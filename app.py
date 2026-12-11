@@ -340,6 +340,43 @@ def _csv_safe_cell(value):
     return value
 
 
+def _stash_old_form(key: str, culprit: str, record_id: str = "") -> None:
+    """Keep typed (never password) values + culprit field for one render."""
+    fields = {
+        name: value
+        for name, value in request.form.items()
+        if "password" not in name.lower() and name != "csrf_token"
+    }
+    stored = dict(session.get("old_input") or {})
+    stored[key] = {"fields": fields, "culprit": culprit, "record_id": record_id}
+    session["old_input"] = stored
+
+
+def _take_old_form(key: str) -> tuple[dict[str, str], str, str]:
+    stored = dict(session.get("old_input") or {})
+    data = stored.pop(key, None)
+    if stored:
+        session["old_input"] = stored
+    else:
+        session.pop("old_input", None)
+    if not isinstance(data, dict):
+        return {}, "", ""
+    return (
+        dict(data.get("fields") or {}),
+        str(data.get("culprit") or ""),
+        str(data.get("record_id") or ""),
+    )
+
+
+def _refuse(key: str, culprit: str, target: str, record_id: str = ""):
+    _stash_old_form(key, culprit, record_id)
+    return redirect(target)
+
+
+def _first_missing(*pairs: tuple[str, str]) -> str:
+    return next((name for name, value in pairs if not value), "")
+
+
 def get_current_member() -> sqlite3.Row | None:
     if g.get("user") is None or g.user["member_id"] is None:
         return None
@@ -1115,6 +1152,8 @@ def catalog():
         )
     ]
     total_titles = db.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+    book_add_old, book_add_field, _add_id = _take_old_form("book_add")
+    book_edit_old, book_edit_field, book_edit_id = _take_old_form("book_edit")
 
     return render_template(
         "catalog.html",
@@ -1126,6 +1165,11 @@ def catalog():
         sort=sort,
         total_titles=total_titles,
         is_librarian=g.user["role"] == "librarian",
+        book_add_old=book_add_old,
+        book_add_field=book_add_field,
+        book_edit_old=book_edit_old,
+        book_edit_field=book_edit_field,
+        book_edit_id=book_edit_id,
     )
 
 
@@ -1204,11 +1248,14 @@ def book_detail(book_id: int):
     available_copy_id = next(
         (row["id"] for row in copies if row["status"] == "available"), None
     )
+    copies_old, copies_field, _copies_id = _take_old_form("add_copies")
 
     return render_template(
         "book_detail.html",
         book=book,
         copies=copies,
+        copies_old=copies_old,
+        copies_field=copies_field,
         history=history,
         related=related_books(db, book_id, limit=4),
         owned_labels=[copy_labels[i] for i in sorted(owned)],
@@ -1229,16 +1276,21 @@ def add_book():
     category = (request.form.get("category") or "").strip()
     copies_count = request.form.get("copies", type=int) or 0
 
-    if not all([title, author, isbn, category]):
+    missing = _first_missing(
+        ("title", title), ("author", author), ("isbn", isbn), ("category", category)
+    )
+    if missing:
         flash("Add book refused: title, author, ISBN, and category are required.", "error")
-        return redirect(url_for("catalog"))
+        return _refuse("book_add", missing, f"{url_for('catalog')}#add-book")
     field_error = book_field_error(title, author, isbn, category)
     if field_error:
         flash(f"Add book refused: {field_error}", "error")
-        return redirect(url_for("catalog"))
+        # PR-9 cap converted to _refuse: culprit is the message's field word.
+        culprit = field_error.split(" ", 1)[0].lower()
+        return _refuse("book_add", culprit, f"{url_for('catalog')}#add-book")
     if not 1 <= copies_count <= 20:
         flash("Add book refused: copies must be between 1 and 20.", "error")
-        return redirect(url_for("catalog"))
+        return _refuse("book_add", "copies", f"{url_for('catalog')}#add-book")
 
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -1261,7 +1313,7 @@ def add_book():
     except sqlite3.IntegrityError:
         db.execute("ROLLBACK")
         flash("Add book refused: that ISBN already exists.", "error")
-        return redirect(url_for("catalog"))
+        return _refuse("book_add", "isbn", f"{url_for('catalog')}#add-book")
     except sqlite3.Error:
         db.execute("ROLLBACK")
         flash("Add book refused: the database rejected the record.", "error")
@@ -1284,13 +1336,17 @@ def edit_book(book_id: int):
     isbn = (request.form.get("isbn") or "").strip()
     category = (request.form.get("category") or "").strip()
 
-    if not all([title, author, isbn, category]):
+    missing = _first_missing(
+        ("title", title), ("author", author), ("isbn", isbn), ("category", category)
+    )
+    if missing:
         flash("Update refused: all book fields are required.", "error")
-        return redirect(url_for("catalog"))
+        return _refuse("book_edit", missing, url_for("catalog", edit=book_id), str(book_id))
     field_error = book_field_error(title, author, isbn, category)
     if field_error:
         flash(f"Update refused: {field_error}", "error")
-        return redirect(url_for("catalog"))
+        culprit = field_error.split(" ", 1)[0].lower()
+        return _refuse("book_edit", culprit, url_for("catalog", edit=book_id), str(book_id))
 
     try:
         db.execute(
@@ -1300,7 +1356,7 @@ def edit_book(book_id: int):
         )
     except sqlite3.IntegrityError:
         flash("Update refused: that ISBN already belongs to another title.", "error")
-        return redirect(url_for("catalog"))
+        return _refuse("book_edit", "isbn", url_for("catalog", edit=book_id), str(book_id))
 
     flash(f"Updated '{title}'.", "success")
     return redirect(url_for("book_detail", book_id=book_id))
@@ -1317,7 +1373,7 @@ def add_copies(book_id: int):
     copies_count = request.form.get("copies", type=int) or 0
     if not 1 <= copies_count <= 20:
         flash("Add copies refused: enter a number between 1 and 20.", "error")
-        return redirect(url_for("book_detail", book_id=book_id))
+        return _refuse("add_copies", "copies", url_for("book_detail", book_id=book_id))
 
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -1405,6 +1461,8 @@ def members():
         )
     ]
 
+    member_add_old, member_add_field, _member_add_id = _take_old_form("member_add")
+    member_edit_old, member_edit_field, member_edit_id = _take_old_form("member_edit")
     return render_template(
         "members.html",
         members=rows,
@@ -1414,6 +1472,11 @@ def members():
         year_level=year_level,
         status=status,
         total_members=db.execute("SELECT COUNT(*) FROM members").fetchone()[0],
+        member_add_old=member_add_old,
+        member_add_field=member_add_field,
+        member_edit_old=member_edit_old,
+        member_edit_field=member_edit_field,
+        member_edit_id=member_edit_id,
     )
 
 
@@ -1473,12 +1536,14 @@ def add_member():
     year_level = request.form.get("year_level", type=int) or 0
 
     if not name or not course or year_level not in (1, 2, 3, 4):
+        culprit = "name" if not name else "course" if not course else "year_level"
         flash("Add member refused: name, course, and year are required.", "error")
-        return redirect(url_for("members"))
+        return _refuse("member_add", culprit, f"{url_for('members')}#add-member")
     field_error = member_field_error(name, course)
     if field_error:
         flash(f"Add member refused: {field_error}", "error")
-        return redirect(url_for("members"))
+        culprit = "name" if field_error.startswith("member name") else "course"
+        return _refuse("member_add", culprit, f"{url_for('members')}#add-member")
 
     db.execute(
         "INSERT INTO members (name, course, year_level) VALUES (?, ?, ?)",
@@ -1503,12 +1568,14 @@ def edit_member(member_id: int):
     year_level = request.form.get("year_level", type=int) or 0
 
     if not name or not course or year_level not in (1, 2, 3, 4):
+        culprit = "name" if not name else "course" if not course else "year_level"
         flash("Update refused: name, course, and year are required.", "error")
-        return redirect(url_for("members"))
+        return _refuse("member_edit", culprit, url_for("members", edit=member_id), str(member_id))
     field_error = member_field_error(name, course)
     if field_error:
         flash(f"Update refused: {field_error}", "error")
-        return redirect(url_for("members"))
+        culprit = "name" if field_error.startswith("member name") else "course"
+        return _refuse("member_edit", culprit, url_for("members", edit=member_id), str(member_id))
 
     db.execute(
         "UPDATE members SET name = ?, course = ?, year_level = ? WHERE id = ?",
@@ -1577,6 +1644,17 @@ def circulation():
     selected_member = request.args.get("member", type=int)
     selected_copy = request.args.get("copy", type=int)
     requested_book = request.args.get("book", type=int)
+    borrow_old, borrow_field, _borrow_id = _take_old_form("borrow")
+    if borrow_old.get("member_id"):
+        try:
+            selected_member = int(borrow_old["member_id"])
+        except ValueError:
+            pass
+    if borrow_old.get("copy_id"):
+        try:
+            selected_copy = int(borrow_old["copy_id"])
+        except ValueError:
+            pass
 
     member_list = db.execute(
         "SELECT id, name, course, year_level FROM members ORDER BY name COLLATE NOCASE"
@@ -1633,6 +1711,8 @@ def circulation():
         stats=stats,
         query=query,
         status=status,
+        borrow_old=borrow_old,
+        borrow_field=borrow_field,
     )
 
 
@@ -1677,41 +1757,40 @@ def _borrow_impl():
     accession = (request.form.get("accession_no") or "").strip().upper()
     next_url = request.form.get("next") or ""
 
-    back = redirect(
-        safe_next(
-            next_url,
-            url_for(
-                "circulation",
-                member=member_id,
-            )
-            if member_id
-            else url_for("circulation"),
+    back_url = safe_next(
+        next_url,
+        url_for(
+            "circulation",
+            member=member_id,
         )
+        if member_id
+        else url_for("circulation"),
     )
+    back = redirect(back_url)
 
     if member_id is None:
         flash("Borrow refused: choose a valid member first.", "error")
-        return redirect(url_for("circulation"))
+        return _refuse("borrow", "member_id", url_for("circulation"))
 
     member = db.execute(
         "SELECT id, name FROM members WHERE id = ?", (member_id,)
     ).fetchone()
     if member is None:
         flash("Borrow refused: choose a valid member first.", "error")
-        return redirect(url_for("circulation"))
+        return _refuse("borrow", "member_id", url_for("circulation"))
 
     if days not in LOAN_LENGTHS:
         days = int(get_settings(db).get("default_loan_days", 14))
     if days not in LOAN_LENGTHS:
         flash("Borrow refused: loan length must be 7, 14, or 21 days.", "error")
-        return back
+        return _refuse("borrow", "days", back_url)
 
     if copy_id is None and not accession:
         flash(
             "Borrow refused: choose an available copy or enter an accession number.",
             "error",
         )
-        return back
+        return _refuse("borrow", "copy_id", back_url)
 
     copy = None
     if copy_id is not None:
@@ -1735,19 +1814,20 @@ def _borrow_impl():
             (accession,),
         ).fetchone()
 
+    copy_culprit = "copy_id" if copy_id is not None else "accession_no"
     if copy is None:
         flash(
             f"Borrow refused: copy {accession or copy_id} was not found.",
             "error",
         )
-        return back
+        return _refuse("borrow", copy_culprit, back_url)
 
     if copy["status"] != "available":
         flash(
             f"Borrow refused: copy {copy['accession_no']} is already on loan.",
             "error",
         )
-        return back
+        return _refuse("borrow", copy_culprit, back_url)
 
     already_holds = db.execute(
         """
@@ -1765,7 +1845,7 @@ def _borrow_impl():
             f"'{copy['title']}'.",
             "error",
         )
-        return back
+        return _refuse("borrow", "", back_url)
 
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -1780,7 +1860,7 @@ def _borrow_impl():
                 f"Borrow refused: copy {copy['accession_no']} is already on loan.",
                 "error",
             )
-            return back
+            return _refuse("borrow", copy_culprit, back_url)
 
         borrowed_on = date.today()
         due_on = borrowed_on + timedelta(days=days)
@@ -1799,7 +1879,7 @@ def _borrow_impl():
             "Borrow refused: this copy already has an active loan.",
             "error",
         )
-        return back
+        return _refuse("borrow", "", back_url)
     except sqlite3.Error:
         # BEGIN IMMEDIATE itself fails here when another writer holds the
         # lock past busy_timeout; no transaction is open then, so only
@@ -1810,7 +1890,7 @@ def _borrow_impl():
             "Borrow refused: the database is busy; please try again.",
             "error",
         )
-        return back
+        return _refuse("borrow", "", back_url)
 
     # The loan is committed; a failure rereading availability for the
     # success message must not be reported by the outer wrapper as a
@@ -2107,16 +2187,22 @@ def settings():
 
         if not new_values["library_name"]:
             flash("Settings not saved: library name is required.", "error")
+            return _refuse("settings_save", "library_name", url_for("settings"))
         elif len(new_values["library_name"]) > MAX_LIBRARY_NAME_LENGTH:
             flash(f"Settings not saved: library name must be at most {MAX_LIBRARY_NAME_LENGTH} characters.", "error")
+            return _refuse("settings_save", "library_name", url_for("settings"))
         elif len(new_values["academic_year"]) > MAX_ACADEMIC_YEAR_LENGTH:
             flash(f"Settings not saved: academic year must be at most {MAX_ACADEMIC_YEAR_LENGTH} characters.", "error")
+            return _refuse("settings_save", "academic_year", url_for("settings"))
         elif len(new_values["semester"]) > MAX_SEMESTER_LENGTH:
             flash(f"Settings not saved: semester must be at most {MAX_SEMESTER_LENGTH} characters.", "error")
+            return _refuse("settings_save", "semester", url_for("settings"))
         elif len(new_values["announcement"]) > MAX_ANNOUNCEMENT_LENGTH:
             flash(f"Settings not saved: announcement must be at most {MAX_ANNOUNCEMENT_LENGTH} characters.", "error")
+            return _refuse("settings_save", "announcement", url_for("settings"))
         elif new_values["default_loan_days"] not in {"7", "14", "21"}:
             flash("Settings not saved: default loan length must be 7, 14, or 21.", "error")
+            return _refuse("settings_save", "default_loan_days", url_for("settings"))
         else:
             try:
                 fine = float(new_values["fine_per_day"])
@@ -2124,6 +2210,7 @@ def settings():
                 fine = -1
             if fine < 0 or not math.isfinite(fine) or fine > MAX_FINE_PER_DAY:
                 flash(f"Settings not saved: fine per day must be between 0 and {MAX_FINE_PER_DAY:.0f}.", "error")
+                return _refuse("settings_save", "fine_per_day", url_for("settings"))
             else:
                 new_values["fine_per_day"] = f"{fine:.2f}"
                 try:
@@ -2141,7 +2228,12 @@ def settings():
                     flash("Library settings saved.", "success")
                     return redirect(url_for("settings"))
 
-        values = {**values, **new_values}
+    settings_old, settings_field, _settings_id = _take_old_form("settings_save")
+    if settings_old:
+        keys = ("library_name", "default_loan_days", "fine_per_day",
+                "academic_year", "semester", "announcement")
+        values.update({k: settings_old[k] for k in keys if k in settings_old})
+    _password_old, password_field, _password_id = _take_old_form("password_change")
 
     member = get_current_member()
     member_stats = None
@@ -2174,6 +2266,8 @@ def settings():
     return render_template(
         "settings.html",
         values=values,
+        settings_field=settings_field,
+        password_field=password_field,
         is_librarian=is_librarian,
         member=member,
         member_stats=member_stats,
@@ -2196,19 +2290,23 @@ def change_password():
 
     if user is None or not check_password_hash(user["password_hash"], current):
         flash("Password not changed: current password is incorrect.", "error")
+        return _refuse("password_change", "current_password", url_for("settings"))
     elif len(new) < MIN_PASSWORD_LENGTH:
         flash(
             f"Password not changed: use at least {MIN_PASSWORD_LENGTH} characters.",
             "error",
         )
+        return _refuse("password_change", "new_password", url_for("settings"))
     elif new != confirm:
         flash("Password not changed: the new passwords do not match.", "error")
+        return _refuse("password_change", "confirm_password", url_for("settings"))
     elif check_password_hash(user["password_hash"], new):
         flash(
             "Password not changed: the new password must differ from "
             "your current password.",
             "error",
         )
+        return _refuse("password_change", "new_password", url_for("settings"))
     else:
         db.execute(
             "UPDATE users SET password_hash = ? WHERE id = ?",

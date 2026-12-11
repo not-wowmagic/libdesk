@@ -161,32 +161,43 @@
       </button>
     </header>
     <div class="dialog-body">
+      {% if book_add_field %}<p class="form-note" id="add-book-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
       <div class="field">
         <label for="add-title">Title</label>
-        <input id="add-title" name="title" type="text" required placeholder="Book title">
+        <input id="add-title" name="title" type="text" required placeholder="Book title"
+               value="{{ book_add_old.get('title', '') }}"
+               {% if book_add_field == 'title' %}aria-invalid="true" aria-describedby="add-book-error"{% endif %}>
       </div>
       <div class="field-row">
         <div class="field">
           <label for="add-author">Author</label>
-          <input id="add-author" name="author" type="text" required placeholder="Author name">
+          <input id="add-author" name="author" type="text" required placeholder="Author name"
+                 value="{{ book_add_old.get('author', '') }}"
+                 {% if book_add_field == 'author' %}aria-invalid="true" aria-describedby="add-book-error"{% endif %}>
         </div>
         <div class="field">
           <label for="add-isbn">ISBN</label>
-          <input id="add-isbn" name="isbn" type="text" required placeholder="9780000000000">
+          <input id="add-isbn" name="isbn" type="text" required placeholder="9780000000000"
+                 value="{{ book_add_old.get('isbn', '') }}"
+                 {% if book_add_field == 'isbn' %}aria-invalid="true" aria-describedby="add-book-error"{% endif %}>
         </div>
       </div>
       <div class="field-row">
         <div class="field">
           <label for="add-category">Category</label>
           <input id="add-category" name="category" type="text" list="category-options"
-                 required placeholder="e.g. Databases">
+                 required placeholder="e.g. Databases"
+                 value="{{ book_add_old.get('category', '') }}"
+                 {% if book_add_field == 'category' %}aria-invalid="true" aria-describedby="add-book-error"{% endif %}>
           <datalist id="category-options">
             {% for item in categories %}<option value="{{ item }}">{% endfor %}
           </datalist>
         </div>
         <div class="field">
           <label for="add-copies">Copies</label>
-          <input id="add-copies" name="copies" type="number" min="1" max="20" value="2" required>
+          <input id="add-copies" name="copies" type="number" min="1" max="20"
+                 value="{{ book_add_old.get('copies', '2') }}" required
+                 {% if book_add_field == 'copies' %}aria-invalid="true" aria-describedby="add-book-error"{% endif %}>
         </div>
       </div>
       <p class="form-note">Accession numbers are generated automatically for each new copy.</p>
@@ -199,7 +210,8 @@
 </dialog>
 
 <dialog class="dialog" id="edit-book-dialog" aria-labelledby="edit-book-title">
-  <form method="post" id="edit-book-form" action="#">
+  <form method="post" id="edit-book-form" action="#"
+        {% if book_edit_old %}data-preserved-id="{{ book_edit_id }}"{% endif %}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <header class="dialog-head">
       <div>
@@ -211,24 +223,32 @@
       </button>
     </header>
     <div class="dialog-body">
+      {% if book_edit_field %}<p class="form-note" id="edit-book-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
       <div class="field">
         <label for="edit-title">Title</label>
-        <input id="edit-title" name="title" type="text" required>
+        <input id="edit-title" name="title" type="text" required
+               value="{{ book_edit_old.get('title', '') }}"
+               {% if book_edit_field == 'title' %}aria-invalid="true" aria-describedby="edit-book-error"{% endif %}>
       </div>
       <div class="field-row">
         <div class="field">
           <label for="edit-author">Author</label>
-          <input id="edit-author" name="author" type="text" required>
+          <input id="edit-author" name="author" type="text" required
+                 value="{{ book_edit_old.get('author', '') }}"
+                 {% if book_edit_field == 'author' %}aria-invalid="true" aria-describedby="edit-book-error"{% endif %}>
         </div>
         <div class="field">
           <label for="edit-isbn">ISBN</label>
-          <input id="edit-isbn" name="isbn" type="text" required>
+          <input id="edit-isbn" name="isbn" type="text" required
+                 value="{{ book_edit_old.get('isbn', '') }}"
+                 {% if book_edit_field == 'isbn' %}aria-invalid="true" aria-describedby="edit-book-error"{% endif %}>
         </div>
       </div>
       <div class="field">
         <label for="edit-category">Category</label>
         <input id="edit-category" name="category" type="text" list="category-options"
-               required>
+               required value="{{ book_edit_old.get('category', '') }}"
+               {% if book_edit_field == 'category' %}aria-invalid="true" aria-describedby="edit-book-error"{% endif %}>
       </div>
     </div>
     <footer class="dialog-foot">

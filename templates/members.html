@@ -171,26 +171,31 @@
       <button class="icon-btn" type="button" data-close-dialog aria-label="Close">{{ icon("x") }}</button>
     </header>
     <div class="dialog-body">
+      {% if member_add_field %}<p class="form-note" id="add-member-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
       <div class="field">
         <label for="add-name">Full name</label>
-        <input id="add-name" name="name" type="text" required placeholder="e.g. Maria Santos">
+        <input id="add-name" name="name" type="text" required placeholder="e.g. Maria Santos"
+               value="{{ member_add_old.get('name', '') }}"
+               {% if member_add_field == 'name' %}aria-invalid="true" aria-describedby="add-member-error"{% endif %}>
       </div>
       <div class="field-row">
         <div class="field">
           <label for="add-course">Course</label>
           <input id="add-course" name="course" type="text" list="course-options"
-                 required placeholder="e.g. BS Computer Science">
+                 required placeholder="e.g. BS Computer Science"
+                 value="{{ member_add_old.get('course', '') }}"
+                 {% if member_add_field == 'course' %}aria-invalid="true" aria-describedby="add-member-error"{% endif %}>
           <datalist id="course-options">
             {% for item in courses %}<option value="{{ item }}">{% endfor %}
           </datalist>
         </div>
         <div class="field">
           <label for="add-year">Year level</label>
-          <select id="add-year" name="year_level" required>
-            <option value="1">Year 1</option>
-            <option value="2">Year 2</option>
-            <option value="3">Year 3</option>
-            <option value="4">Year 4</option>
+          <select id="add-year" name="year_level" required
+                  {% if member_add_field == 'year_level' %}aria-invalid="true" aria-describedby="add-member-error"{% endif %}>
+            {% for level in [1, 2, 3, 4] %}
+              <option value="{{ level }}" {% if member_add_old.get('year_level') == level|string %}selected{% endif %}>Year {{ level }}</option>
+            {% endfor %}
           </select>
         </div>
       </div>
@@ -203,7 +208,8 @@
 </dialog>
 
 <dialog class="dialog" id="edit-member-dialog" aria-labelledby="edit-member-title">
-  <form method="post" id="edit-member-form" action="#">
+  <form method="post" id="edit-member-form" action="#"
+        {% if member_edit_old %}data-preserved-id="{{ member_edit_id }}"{% endif %}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <header class="dialog-head">
       <div>
@@ -213,22 +219,27 @@
       <button class="icon-btn" type="button" data-close-dialog aria-label="Close">{{ icon("x") }}</button>
     </header>
     <div class="dialog-body">
+      {% if member_edit_field %}<p class="form-note" id="edit-member-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
       <div class="field">
         <label for="edit-name">Full name</label>
-        <input id="edit-name" name="name" type="text" required>
+        <input id="edit-name" name="name" type="text" required
+               value="{{ member_edit_old.get('name', '') }}"
+               {% if member_edit_field == 'name' %}aria-invalid="true" aria-describedby="edit-member-error"{% endif %}>
       </div>
       <div class="field-row">
         <div class="field">
           <label for="edit-course">Course</label>
-          <input id="edit-course" name="course" type="text" list="course-options" required>
+          <input id="edit-course" name="course" type="text" list="course-options" required
+                 value="{{ member_edit_old.get('course', '') }}"
+                 {% if member_edit_field == 'course' %}aria-invalid="true" aria-describedby="edit-member-error"{% endif %}>
         </div>
         <div class="field">
           <label for="edit-year">Year level</label>
-          <select id="edit-year" name="year_level" required>
-            <option value="1">Year 1</option>
-            <option value="2">Year 2</option>
-            <option value="3">Year 3</option>
-            <option value="4">Year 4</option>
+          <select id="edit-year" name="year_level" required
+                  {% if member_edit_field == 'year_level' %}aria-invalid="true" aria-describedby="edit-member-error"{% endif %}>
+            {% for level in [1, 2, 3, 4] %}
+              <option value="{{ level }}" {% if member_edit_old.get('year_level') == level|string %}selected{% endif %}>Year {{ level }}</option>
+            {% endfor %}
           </select>
         </div>
       </div>

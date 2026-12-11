@@ -62,8 +62,8 @@
   };
 
   // The element that would have opened this dialog, for opens with no
-  // trigger (deep links). Catalog edit falls back to the row button named
-  // by ?edit=; member edit has no deep link, so it has no recorded opener.
+  // trigger (deep links). Catalog and member edit fall back to the row
+  // button named by ?edit=.
   const fallbackTrigger = (dialog) => {
     if (dialog.id === "add-book-dialog") {
       return (
@@ -80,15 +80,21 @@
     if (dialog.id === "add-member-dialog") {
       return document.querySelector('[data-open-dialog="add-member-dialog"]');
     }
+    if (dialog.id === "edit-member-dialog") {
+      const id = new URLSearchParams(window.location.search).get("edit");
+      return id
+        ? document.querySelector(`[data-edit-member][data-id="${id}"]`)
+        : null;
+    }
     return null;
   };
 
-  // Remove the open-on-load markers (?edit=, #add-book) without reloading
-  // or scrolling; every other part of the URL is preserved.
+  // Remove the open-on-load markers (?edit=, #add-book, #add-member)
+  // without reloading or scrolling; every other part of the URL is preserved.
   const stripDeepLinks = () => {
     const url = new URL(window.location.href);
     let changed = false;
-    if (url.hash === "#add-book") {
+    if (url.hash === "#add-book" || url.hash === "#add-member") {
       url.hash = "";
       changed = true;
     }
@@ -233,12 +239,20 @@
     }
   }
 
-  /* Deep link to a catalog edit dialog: /catalog?edit=12 */
+  /* Deep link to the add-member dialog (same mechanism as #add-book). */
+  if (window.location.hash === "#add-member") {
+    const addMemberDialog = document.getElementById("add-member-dialog");
+    if (addMemberDialog) {
+      window.setTimeout(() => openDialog(addMemberDialog), 120);
+    }
+  }
+
+  /* Deep link to an edit dialog: /catalog?edit=12 or /members?edit=12 */
   const editParam = new URLSearchParams(window.location.search).get("edit");
-  if (editParam) {
-    const editButton = document.querySelector(
-      `[data-edit-book][data-id="${editParam}"]`
-    );
+  if (editParam && /^\d+$/.test(editParam)) {
+    const editButton =
+      document.querySelector(`[data-edit-book][data-id="${editParam}"]`) ||
+      document.querySelector(`[data-edit-member][data-id="${editParam}"]`);
     if (editButton) {
       window.setTimeout(() => editButton.click(), 120);
     }
@@ -250,11 +264,22 @@
     button.addEventListener("click", () => {
       if (!editBookForm) return;
       editBookForm.action = button.dataset.action;
-      editBookForm.querySelector('[name="title"]').value = button.dataset.title || "";
-      editBookForm.querySelector('[name="author"]').value = button.dataset.author || "";
-      editBookForm.querySelector('[name="isbn"]').value = button.dataset.isbn || "";
-      editBookForm.querySelector('[name="category"]').value = button.dataset.category || "";
-      openDialog(document.getElementById("edit-book-dialog"), button);
+      /* Preserved values win only for the record they were typed for. */
+      if (editBookForm.dataset.preservedId === button.dataset.id) {
+        editBookForm.removeAttribute("data-preserved-id");
+      } else {
+        editBookForm.removeAttribute("data-preserved-id");
+        editBookForm.querySelectorAll("[aria-invalid]").forEach((field) => {
+          field.removeAttribute("aria-invalid");
+          field.removeAttribute("aria-describedby");
+        });
+        document.getElementById("edit-book-error")?.remove();
+        editBookForm.querySelector('[name="title"]').value = button.dataset.title || "";
+        editBookForm.querySelector('[name="author"]').value = button.dataset.author || "";
+        editBookForm.querySelector('[name="isbn"]').value = button.dataset.isbn || "";
+        editBookForm.querySelector('[name="category"]').value = button.dataset.category || "";
+      }
+      openDialog(document.getElementById("edit-book-dialog"));
     });
   });
 
@@ -264,10 +289,21 @@
     button.addEventListener("click", () => {
       if (!editMemberForm) return;
       editMemberForm.action = button.dataset.action;
-      editMemberForm.querySelector('[name="name"]').value = button.dataset.name || "";
-      editMemberForm.querySelector('[name="course"]').value = button.dataset.course || "";
-      editMemberForm.querySelector('[name="year_level"]').value = button.dataset.year || "1";
-      openDialog(document.getElementById("edit-member-dialog"), button);
+      /* Preserved values win only for the record they were typed for. */
+      if (editMemberForm.dataset.preservedId === button.dataset.id) {
+        editMemberForm.removeAttribute("data-preserved-id");
+      } else {
+        editMemberForm.removeAttribute("data-preserved-id");
+        editMemberForm.querySelectorAll("[aria-invalid]").forEach((field) => {
+          field.removeAttribute("aria-invalid");
+          field.removeAttribute("aria-describedby");
+        });
+        document.getElementById("edit-member-error")?.remove();
+        editMemberForm.querySelector('[name="name"]').value = button.dataset.name || "";
+        editMemberForm.querySelector('[name="course"]').value = button.dataset.course || "";
+        editMemberForm.querySelector('[name="year_level"]').value = button.dataset.year || "1";
+      }
+      openDialog(document.getElementById("edit-member-dialog"));
     });
   });
 
