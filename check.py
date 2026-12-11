@@ -841,6 +841,29 @@ def main() -> int:
                         "csrf_token": token,
                     },
                 )
+                # Locked DB: BEGIN IMMEDIATE fails after the busy timeout;
+                # the refusal must stay graceful (200), never a 500 from an
+                # unguarded ROLLBACK with no transaction active.
+                lock_conn = sqlite3.connect(db_path, isolation_level=None)
+                try:
+                    lock_conn.execute("BEGIN IMMEDIATE")
+                    locked = lib.post(
+                        "/members/3/portal/create",
+                        data={
+                            "username": "carla.d",
+                            "password": "valid-fixture-12",
+                            "confirm_password": "valid-fixture-12",
+                            "csrf_token": token,
+                        },
+                    )
+                finally:
+                    if lock_conn.in_transaction:
+                        lock_conn.execute("ROLLBACK")
+                    lock_conn.close()
+                locked_ok = (
+                    locked.status_code == 200
+                    and "database rejected" in locked.get_data(as_text=True)
+                )
                 ok = (
                     "already taken" in dup_text
                     and 'value="BENJIE.CRUZ"' in dup_text
@@ -854,13 +877,14 @@ def main() -> int:
                     and "username is required" in bad_name.get_data(as_text=True)
                     and "cannot contain spaces" in spaced.get_data(as_text=True)
                     and "at most 64" in long_name.get_data(as_text=True)
+                    and locked_ok
                     and _portal_row(3) is None
                 )
                 return ok, (
                     "duplicate (case-insensitive), already-linked (attempted "
                     "username named in refusal), empty/spaced/over-64 username, "
-                    "short and mismatched creates refused; username preserved, "
-                    "typed passwords absent from refusal pages, none created"
+                    "short, mismatched and locked-DB creates refused gracefully; "
+                    "username preserved, typed passwords absent, none created"
                 )
             finally:
                 app_module.app.config["TESTING"] = True

@@ -1323,6 +1323,8 @@ def create_portal_account(member_id: int):
     if password != confirm:
         return _portal_refused(member_id, "Create refused: the passwords do not match.", "confirm_password", username)
 
+    # Hash before BEGIN IMMEDIATE so pbkdf2 time holds no write lock.
+    password_hash = generate_password_hash(password, method="pbkdf2:sha256")
     try:
         # Re-check inside the write transaction (add_book pattern):
         # users.member_id has no uniqueness, so without this two
@@ -1340,19 +1342,18 @@ def create_portal_account(member_id: int):
         db.execute(
             "INSERT INTO users (username, password_hash, role, member_id, "
             "display_name) VALUES (?, ?, 'student', ?, ?)",
-            (
-                username,
-                generate_password_hash(password, method="pbkdf2:sha256"),
-                member_id,
-                member["name"],
-            ),
+            (username, password_hash, member_id, member["name"]),
         )
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         return _portal_refused(member_id, "Create refused: that username is already taken.", "username", username)
     except sqlite3.Error:
-        db.execute("ROLLBACK")
+        # BEGIN IMMEDIATE itself may have failed (locked DB): no
+        # transaction to roll back, still refuse gracefully, never 500.
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         return _portal_refused(member_id, "Create refused: the database rejected the record.", "username", username)
 
     flash(f"Portal account created for {member['name']} ({username}). They can sign in with the temporary password now.", "success")
