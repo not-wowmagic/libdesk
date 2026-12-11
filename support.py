@@ -156,6 +156,21 @@ CREATE TABLE IF NOT EXISTS announcements (
 
 CREATE INDEX IF NOT EXISTS idx_announcements_active
     ON announcements(created_on DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id             INTEGER PRIMARY KEY,
+    actor_id       INTEGER,
+    actor_username TEXT NOT NULL DEFAULT '',
+    actor_role     TEXT NOT NULL DEFAULT '',
+    action         TEXT NOT NULL,
+    target_type    TEXT NOT NULL DEFAULT '',
+    target_id      INTEGER,
+    details        TEXT NOT NULL DEFAULT '{}',
+    created_at     TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_created
+    ON audit_events (created_at DESC, id DESC);
 """
 
 # Canonical core schema: seed.py's SCHEMA_SQL with IF NOT EXISTS added.

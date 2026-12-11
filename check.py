@@ -184,6 +184,14 @@ def main() -> int:
             seed_counts == expected_seed_counts,
             f"actual={seed_counts}",
         )
+        # Captured before any HTTP action: a seeded database must hold
+        # zero audit rows (the table exists only via the support schema).
+        try:
+            seeded_audit_count = conn.execute(
+                "SELECT COUNT(*) FROM audit_events"
+            ).fetchone()[0]
+        except sqlite3.Error:
+            seeded_audit_count = None
         print()
 
         member_ids = [row[0] for row in conn.execute("SELECT id FROM members ORDER BY id")]
@@ -9056,6 +9064,266 @@ def main() -> int:
             return ok, "student refused, anon to login, tokenless/wrong-token 400, no mutation"
 
         # ------------------------------------------------------------------
+        # Audit log: login, mutations, refusals, secrets, authorization
+        # ------------------------------------------------------------------
+        def audit_count(action=None):
+            if action is None:
+                return conn.execute(
+                    "SELECT COUNT(*) FROM audit_events"
+                ).fetchone()[0]
+            return conn.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE action = ?", (action,)
+            ).fetchone()[0]
+
+        def latest_audit(action):
+            return conn.execute(
+                """
+                SELECT * FROM audit_events WHERE action = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (action,),
+            ).fetchone()
+
+        def test_audit_log():
+            problems = []
+
+            def expect(ok, label):
+                if not ok:
+                    problems.append(label)
+
+            expect(seeded_audit_count == 0,
+                   f"seeded audit rows={seeded_audit_count}, expected 0")
+
+            wrong_password = "WRONGPASSZZ-typed-secret"
+            app_module.app.config["TESTING"] = False
+            try:
+                auth_client = app_module.app.test_client()
+                before = audit_count()
+                auth_client.post(
+                    "/login",
+                    data={
+                        "username": "librarian",
+                        "password": wrong_password,
+                        "csrf_token": fetch_csrf_token(auth_client, "/login"),
+                    },
+                    follow_redirects=True,
+                )
+                expect(audit_count() == before + 1,
+                       "failed login did not append exactly one row")
+                row = latest_audit("auth.login_failed")
+                expect(row is not None and row["actor_username"] == "librarian"
+                       and row["actor_id"] is None,
+                       "login_failed row actor snapshot wrong")
+                joined = " ".join(
+                    str(row[key]) for key in row.keys()
+                ) if row is not None else ""
+                expect(wrong_password not in joined,
+                       "typed password leaked into login_failed row")
+
+                auth_client.post(
+                    "/login",
+                    data={
+                        "username": "librarian",
+                        "password": "library123",
+                        "csrf_token": fetch_csrf_token(auth_client, "/login"),
+                    },
+                    follow_redirects=True,
+                )
+                row = latest_audit("auth.login")
+                expect(row is not None and row["actor_username"] == "librarian"
+                       and row["actor_id"] is not None
+                       and row["actor_role"] == "librarian",
+                       "successful login row wrong")
+
+                anon = app_module.app.test_client()
+                anon_resp = anon.get("/audit-log")
+                expect(anon_resp.status_code == 302
+                       and "/login" in anon_resp.headers.get("Location", ""),
+                       "anon was not redirected to login from audit page")
+
+                student_client = app_module.app.test_client()
+                student_client.post(
+                    "/login",
+                    data={
+                        "username": "student",
+                        "password": "student123",
+                        "csrf_token": fetch_csrf_token(student_client, "/login"),
+                    },
+                    follow_redirects=True,
+                )
+                student_resp = student_client.get("/audit-log")
+                expect(student_resp.status_code == 302,
+                       "student was not refused the audit page")
+            finally:
+                app_module.app.config["TESTING"] = True
+
+            # Main client may have been logged out by earlier authz
+            # records in campaign order; re-login as librarian.
+            client.post(
+                "/login",
+                data={
+                    "username": "librarian",
+                    "password": "library123",
+                    "csrf_token": fetch_csrf_token(client, "/login"),
+                },
+                follow_redirects=True,
+            )
+
+            # Book create appends exactly one book.created row.
+            before = audit_count("book.created")
+            csrf_post(
+                client, "/catalog/add",
+                {
+                    "title": "Audit Probe Book", "author": "Probe Author",
+                    "isbn": "9789990000071", "category": "Fiction",
+                    "copies": 2,
+                },
+            )
+            row = latest_audit("book.created")
+            expect(audit_count("book.created") == before + 1
+                   and row is not None and row["target_type"] == "book"
+                   and row["actor_username"] == "librarian"
+                   and "Audit Probe Book" in row["details"],
+                   "book.created row wrong")
+
+            # Member create appends exactly one member.created row.
+            before = audit_count("member.created")
+            csrf_post(
+                client, "/members/add",
+                {"name": "Audit Probe Member", "course": "BSIT",
+                 "year_level": 2},
+            )
+            row = latest_audit("member.created")
+            expect(audit_count("member.created") == before + 1
+                   and row is not None and row["target_type"] == "member"
+                   and "Audit Probe Member" in row["details"],
+                   "member.created row wrong")
+
+            # Settings save appends exactly one settings.updated row.
+            before = audit_count("settings.updated")
+            csrf_post(
+                client, "/settings",
+                {
+                    "library_name": "LibDesk Library",
+                    "default_loan_days": "14", "fine_per_day": "5.00",
+                    "academic_year": "2025-2026",
+                    "semester": "Second Semester",
+                    "announcement": "Welcome back!",
+                },
+            )
+            row = latest_audit("settings.updated")
+            expect(audit_count("settings.updated") == before + 1
+                   and row is not None
+                   and row["actor_username"] == "librarian",
+                   "settings.updated row wrong")
+
+            # Borrow appends one loan.borrowed; a refused borrow none;
+            # returning that loan appends one loan.returned.
+            candidate = conn.execute(
+                """
+                SELECT c.id AS copy_id, m.id AS member_id
+                FROM copies c CROSS JOIN members m
+                WHERE c.status = 'available'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM loans l
+                      JOIN copies c2 ON c2.id = l.copy_id
+                      WHERE l.member_id = m.id AND c2.book_id = c.book_id
+                        AND l.returned_on IS NULL
+                  )
+                  -- Loan-limit eligibility (merged ahead of this PR).
+                  AND NOT EXISTS (
+                      SELECT 1 FROM loans lo
+                      WHERE lo.member_id = m.id AND lo.returned_on IS NULL
+                        AND lo.due_on < date('now', 'localtime')
+                  )
+                  AND (SELECT COUNT(*) FROM loans la
+                       WHERE la.member_id = m.id AND la.returned_on IS NULL) < 5
+                  AND NOT EXISTS (
+                      SELECT 1 FROM fines f
+                      WHERE f.member_id = m.id
+                        AND f.assessed_cents > COALESCE((
+                            SELECT SUM(t.amount_cents) FROM fine_transactions t
+                            WHERE t.fine_id = f.id), 0)
+                  )
+                ORDER BY c.id, m.id LIMIT 1
+                """
+            ).fetchone()
+            expect(candidate is not None, "no borrow candidate for audit test")
+            loan_id = None
+            if candidate is not None:
+                before = audit_count("loan.borrowed")
+                csrf_post(
+                    client, "/borrow",
+                    {"member_id": candidate["member_id"],
+                     "copy_id": candidate["copy_id"], "days": 14},
+                )
+                loan_row = conn.execute(
+                    "SELECT id FROM loans WHERE copy_id = ? AND member_id = ? "
+                    "AND returned_on IS NULL",
+                    (candidate["copy_id"], candidate["member_id"]),
+                ).fetchone()
+                loan_id = loan_row["id"] if loan_row else None
+                row = latest_audit("loan.borrowed")
+                expect(audit_count("loan.borrowed") == before + 1
+                       and row is not None and row["target_id"] == loan_id,
+                       "loan.borrowed row wrong")
+
+                before = audit_count()
+                busy = conn.execute(
+                    "SELECT copy_id, member_id FROM loans "
+                    "WHERE returned_on IS NULL LIMIT 1"
+                ).fetchone()
+                csrf_post(
+                    client, "/borrow",
+                    {"member_id": busy["member_id"],
+                     "copy_id": busy["copy_id"], "days": 14},
+                )
+                expect(audit_count() == before,
+                       "refused borrow appended an audit row")
+
+                before = audit_count("loan.returned")
+                csrf_post(client, "/return", {"loan_id": loan_id})
+                row = latest_audit("loan.returned")
+                expect(audit_count("loan.returned") == before + 1
+                       and row is not None and row["target_id"] == loan_id,
+                       "loan.returned row wrong")
+
+            # No secret material anywhere in the log.
+            leaked = [
+                r["id"] for r in conn.execute("SELECT * FROM audit_events")
+                if wrong_password in " ".join(
+                    str(r[k]) for k in r.keys()
+                )
+                or "library123" in " ".join(str(r[k]) for k in r.keys())
+                or "password" in (r["details"] or "").lower()
+            ]
+            expect(not leaked, f"secret material in audit rows {leaked}")
+
+            # Page renders newest first (same order as id DESC).
+            page = client.get("/audit-log")
+            text = page.get_data(as_text=True)
+            expect(page.status_code == 200, "librarian audit page not 200")
+            db_order = [
+                r[0] for r in conn.execute(
+                    "SELECT action FROM audit_events "
+                    "ORDER BY created_at DESC, id DESC LIMIT 50"
+                )
+            ]
+            import re
+
+            page_order = re.findall(r"<td>([a-z_]+\.[a-z_]+)</td>", text)
+            expect(page_order == db_order,
+                   "audit page order is not newest first")
+
+            if problems:
+                return False, "; ".join(problems)
+            return True, (
+                f"login/login_failed/book/member/settings/borrow/return rows, "
+                f"refusal silent, no secrets, student+anon refused, "
+                f"newest-first verified ({audit_count()} rows total)"
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -9968,6 +10236,7 @@ def main() -> int:
             "announcement authz: student/anon/tokenless refused",
             test_ann_authz,
         )
+        run_test("audit log records actions without secrets", test_audit_log)
 
         conn.close()
 

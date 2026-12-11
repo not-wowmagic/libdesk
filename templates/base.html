@@ -68,6 +68,11 @@
            {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>
           {{ icon("settings") }}<span>Settings</span>
         </a>
+        <a class="nav-link {{ 'active' if request.endpoint == 'audit_log' }}"
+           href="{{ url_for('audit_log') }}"
+           {% if request.endpoint == 'audit_log' %}aria-current="page"{% endif %}>
+          {{ icon("report") }}<span>Audit log</span>
+        </a>
       {% else %}
         <a class="nav-link {{ 'active' if request.endpoint == 'my_loans' }}"
            href="{{ url_for('my_loans') }}"
