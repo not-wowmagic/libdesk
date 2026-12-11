@@ -2228,10 +2228,13 @@ def main() -> int:
                 f"original password={idempotent_ok}",
             )
 
-        def test_startup_refuses_nondeven_seeding():
-            # Throwaway subprocesses: every seeding entrypoint must refuse
-            # loudly in non-dev mode without a bootstrap password, rather
-            # than silently producing a demo-seeded or locked-out DB.
+        def test_local_startup_refuses_nondeven_seeding():
+            # Throwaway subprocesses: the local entrypoints must refuse
+            # loudly in non-dev mode without a bootstrap password. The
+            # Vercel entrypoint is the exception: it must import and seed
+            # its ephemeral /tmp database (raising at import 500s every
+            # route), and the seed must create no user accounts -- demo
+            # accounts are dev-only, the bootstrap librarian env-only.
             # LIBDESK_TESTING is deliberately left inherited if present:
             # it is only an import seam after PR #2, never a seeding gate.
             repo = Path(__file__).resolve().parent
@@ -2256,21 +2259,41 @@ def main() -> int:
             api_run = subprocess.run(
                 [sys.executable, "-c", "import api.index"],
                 cwd=repo,
-                env={**base_env, "TMP": str(api_tmp), "TEMP": str(api_tmp)},
+                env={
+                    **base_env,
+                    "TMP": str(api_tmp),
+                    "TEMP": str(api_tmp),
+                    "TMPDIR": str(api_tmp),
+                },
                 capture_output=True, text=True, timeout=30,
             )
 
             app_out = app_run.stdout + app_run.stderr
             seed_out = seed_run.stdout + seed_run.stderr
             api_out = api_run.stdout + api_run.stderr
+            api_db = api_tmp / "libdesk.db"
+            api_users = None
+            api_books = None
+            if api_db.exists():
+                probe = sqlite3.connect(api_db)
+                try:
+                    api_users = probe.execute(
+                        "SELECT COUNT(*) FROM users"
+                    ).fetchone()[0]
+                    api_books = probe.execute(
+                        "SELECT COUNT(*) FROM books"
+                    ).fetchone()[0]
+                finally:
+                    probe.close()
             ok = (
                 app_run.returncode != 0
                 and "Refusing to start" in app_out
                 and not app_db.exists()
                 and seed_run.returncode != 0
                 and "Refusing to seed" in seed_out
-                and api_run.returncode != 0
-                and "Refusing to seed a non-dev database" in api_out
+                and api_run.returncode == 0
+                and api_users == 0
+                and bool(api_books)
             )
             return (
                 ok,
@@ -2278,8 +2301,8 @@ def main() -> int:
                 f"{'Refusing to start' in app_out} db_created={app_db.exists()}; "
                 f"seed.py rc={seed_run.returncode} refused="
                 f"{'Refusing to seed' in seed_out}; api import rc="
-                f"{api_run.returncode} refused="
-                f"{'Refusing to seed a non-dev database' in api_out}",
+                f"{api_run.returncode} users={api_users} books={api_books} "
+                f"out={api_out.strip()[-200:] if api_run.returncode else ''}",
             )
 
         # ------------------------------------------------------------------
@@ -9438,8 +9461,8 @@ def main() -> int:
             test_bootstrap_first_librarian,
         )
         run_test(
-            "startup entrypoints refuse non-dev demo seeding without bootstrap",
-            test_startup_refuses_nondeven_seeding,
+            "local startup refuses non-dev demo seeding; Vercel entrypoint seeds no accounts",
+            test_local_startup_refuses_nondeven_seeding,
         )
         run_test(
             "login throttles an unknown user after the failure limit",
