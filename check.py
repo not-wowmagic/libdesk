@@ -10,6 +10,8 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import re
 import sqlite3
@@ -2358,6 +2360,174 @@ def main() -> int:
             return True, "nan/inf/-inf/negative/over-cap refused unchanged; 0, cap 1000 and 7.5 saved"
 
         # ------------------------------------------------------------------
+        # PR-10 hardening: LIKE wildcards in search terms are literal,
+        # CSV formula-leading text cells are quoted, and safe_next
+        # rejects backslashes. PR-10 fixtures are inserted only by the
+        # PR-10 records below (which run last), so the seed-count and
+        # report records above still see the untouched deterministic seed.
+        # MERGE NOTE (campaign order #1..#6 -> #8 -> #9 -> PR-10): keep
+        # both this block and the predecessors'. The safe_next record
+        # calls the helper directly because on this base the TESTING
+        # auto-librarian short-circuits POST /login; once PR #3
+        # (real_login), PR #4 (dev seeding), PR #5 (throttle-safe
+        # pr6_login) and PR #6 (csrf_post) have merged, repoint the
+        # login probe at a real_login(...) client posting to
+        # /login?next=... as well. The CSV export record already goes
+        # through HTTP and needs a librarian session (csrf_post) after
+        # PR #6 merges.
+        # ------------------------------------------------------------------
+        pr10_state: dict = {}
+
+        def pr10_seed() -> None:
+            if pr10_state:
+                return
+            books = [
+                ("percent", "PR10 100% Certain", "9780000000101", "on_loan"),
+                ("under", "PR10 Under_score Title", "9780000000102", "available"),
+                ("underx", "PR10 UnderXscore Title", "9780000000103", "available"),
+                ("backslash", "PR10 Back\\Slash Title", "9780000000104", "available"),
+                ("formula", "=PR10 Formula Title", "9780000000105", "on_loan"),
+                ("space_formula", "  +PR10 Space Formula", "9780000000106", "on_loan"),
+                ("dash", "-PR10 Dash Title", "9780000000107", "on_loan"),
+                ("at", "@PR10 At Title", "9780000000108", "on_loan"),
+            ]
+            book_ids_by_key = {}
+            for index, (key, title, isbn, copy_status) in enumerate(books, start=1):
+                cursor = conn.execute(
+                    "INSERT INTO books (title, author, isbn, category)"
+                    " VALUES (?, 'Pr10 Author', ?, 'Fiction')",
+                    (title, isbn),
+                )
+                book_ids_by_key[key] = cursor.lastrowid
+                conn.execute(
+                    "INSERT INTO copies (book_id, accession_no, status)"
+                    " VALUES (?, ?, ?)",
+                    (cursor.lastrowid, f"PR10ACC{index:02d}", copy_status),
+                )
+            member_cursor = conn.execute(
+                "INSERT INTO members (name, course, year_level)"
+                " VALUES ('PR10 %_ Member', 'BS Computer Science', 2)"
+            )
+            pr10_member_id = member_cursor.lastrowid
+            conn.execute(
+                "INSERT INTO members (name, course, year_level)"
+                " VALUES ('PR10 Ordinary Member', 'BS Computer Science', 3)"
+            )
+            percent_copy = conn.execute(
+                "SELECT id FROM copies WHERE book_id = ?", (book_ids_by_key["percent"],)
+            ).fetchone()[0]
+            loan_cursor = conn.execute(
+                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on)"
+                " VALUES (?, ?, '2026-01-01', '2026-01-15', NULL)",
+                (percent_copy, pr10_member_id),
+            )
+            pr10_state["books"] = {key: title for key, title, _isbn, _s in books}
+            pr10_state["loan_id"] = loan_cursor.lastrowid
+
+        def test_pr10_like_wildcards_are_literal():
+            pr10_seed()
+            books = pr10_state["books"]
+
+            def titles(query):
+                return sorted(
+                    row["title"] for row in app_module.catalog_rows(conn, query=query)
+                )
+
+            def member_names(query):
+                return sorted(
+                    row["name"] for row in app_module.member_rows(conn, query=query)
+                )
+
+            def loan_ids(query):
+                return sorted(
+                    row["id"] for row in app_module.loan_rows(conn, query=query)
+                )
+
+            checks = [
+                titles("%") == [books["percent"]],
+                titles("_") == [books["under"]],
+                titles("Under_score") == [books["under"]],
+                titles("100%") == [books["percent"]],
+                titles("Back\\Slash") == [books["backslash"]],
+                # Ordinary terms without wildcards behave exactly as before.
+                titles("PR10") == sorted(books.values()),
+                member_names("%") == ["PR10 %_ Member"],
+                member_names("_") == ["PR10 %_ Member"],
+                member_names("PR10 Ordinary") == ["PR10 Ordinary Member"],
+                loan_ids("%") == [pr10_state["loan_id"]],
+                loan_ids("_") == [pr10_state["loan_id"]],
+                loan_ids("PR10") == [pr10_state["loan_id"]],
+            ]
+            return all(checks), (
+                "catalog/members/circulation: '%' and '_' match only literal"
+                " records, 'Under_score' excludes 'UnderXscore', ordinary"
+                " 'PR10' searches unchanged; checks="
+                f"{sum(checks)}/{len(checks)}"
+            )
+
+        def test_pr10_csv_formula_cells_prefixed():
+            pr10_seed()
+            response = client.get("/reports/01/export")
+            rows = list(
+                csv.reader(io.StringIO(response.get_data(as_text=True).lstrip("\ufeff")))
+            )
+            by_title = {row[1]: row for row in rows[1:]}
+            books = pr10_state["books"]
+            ok = (
+                response.status_code == 200
+                # Formula-leading text cells (incl. after leading spaces)
+                # are single-quote prefixed.
+                and by_title.get("'=PR10 Formula Title") is not None
+                # The exported title cell for the space-prefixed record:
+                # _csv_safe_cell prefixes the original text, spaces kept.
+                and any(
+                    row[1] == "'  +PR10 Space Formula" for row in rows[1:]
+                )
+                and by_title.get("'-PR10 Dash Title") is not None
+                and by_title.get("'@PR10 At Title") is not None
+                # Ordinary text cell unchanged byte-for-byte.
+                and by_title.get(books["percent"]) is not None
+            )
+            if ok:
+                # Numeric report cells arrive as int and stay numeric
+                # text: the percent book has owned=1, available=0.
+                percent_row = by_title[books["percent"]]
+                ok = percent_row[2] == "1" and percent_row[3] == "0"
+            # Cell-typing seam directly: a genuine negative int stays
+            # numeric, while the text '-5' is prefixed per the literal
+            # leading-character rule.
+            ok = ok and (
+                app_module._csv_safe_cell(-5) == -5
+                and app_module._csv_safe_cell("-5") == "'-5"
+            )
+            return ok, (
+                "report 01 export: '=PR10', '  +PR10', '-PR10', '@PR10' titles"
+                " prefixed with \"'\", ordinary 'PR10 100% Certain' unchanged,"
+                " owned/available numeric cells '1'/'0' untouched"
+            )
+
+        def test_pr10_safe_next_rejects_backslash():
+            cases = [
+                ("/catalog", "/catalog"),
+                ("/catalog?q=PR10", "/catalog?q=PR10"),
+                ("/\\evil.example", "/"),
+                ("/\\/evil.example", "/"),
+                ("/catalog\\evil", "/"),
+                ("//evil.example", "/"),
+                ("https://evil.example", "/"),
+                ("catalog", "/"),
+                ("", "/"),
+                (None, "/"),
+            ]
+            ok = all(app_module.safe_next(target, "/") == expected
+                     for target, expected in cases)
+            return ok, (
+                "safe_next: '/catalog' kept; '/\\evil', '/\\/evil',"
+                " '/catalog\\evil', '//evil', absolute and relative URLs"
+                " fall back to '/'"
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -2506,6 +2676,18 @@ def main() -> int:
         run_test("PR-9 book edit refusal then valid edit", test_book_edit_refusal_then_valid_edit)
         run_test("PR-9 member oversized refused, boundary accepted", test_member_validation)
         run_test("PR-9 settings fine nan/inf/over-cap refused", test_settings_fine_validation)
+        run_test(
+            "PR-10 search terms treat % and _ literally on all search routes",
+            test_pr10_like_wildcards_are_literal,
+        )
+        run_test(
+            "PR-10 CSV export prefixes formula-leading text cells only",
+            test_pr10_csv_formula_cells_prefixed,
+        )
+        run_test(
+            "PR-10 safe_next rejects backslash URLs",
+            test_pr10_safe_next_rejects_backslash,
+        )
 
         conn.close()
 

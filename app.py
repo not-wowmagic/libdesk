@@ -210,7 +210,12 @@ def initials(value) -> str:
 
 
 def safe_next(target: str | None, fallback: str) -> str:
-    if target and target.startswith("/") and not target.startswith("//"):
+    if (
+        target
+        and target.startswith("/")
+        and not target.startswith("//")
+        and "\\" not in target
+    ):
         return target
     return fallback
 
@@ -254,6 +259,27 @@ def member_field_error(name: str, course: str) -> str | None:
     if len(course) > MAX_MEMBER_COURSE_LENGTH:
         return f"course must be at most {MAX_MEMBER_COURSE_LENGTH} characters."
     return None
+
+
+def _like_pattern(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _csv_safe_cell(value):
+    # Spreadsheet formula injection: a text cell whose first non-whitespace
+    # character is =, +, -, or @ can be executed as a formula when the CSV
+    # is opened. Prefix such text cells with a single quote so the
+    # spreadsheet renders them as text. Non-text values (the numeric
+    # columns in the reports arrive as int) pass through untouched, so a
+    # genuine negative number stays numeric; a text cell such as "-5"
+    # (not a number typed by the database) is prefixed per the literal
+    # leading-character rule.
+    if not isinstance(value, str):
+        return "" if value is None else value
+    if value.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
 
 
 def get_current_member() -> sqlite3.Row | None:
@@ -537,9 +563,10 @@ def loan_rows(
         params.append(member_id)
 
     if query:
-        like = f"%{query}%"
+        like = _like_pattern(query)
         clauses.append(
-            "(m.name LIKE ? OR b.title LIKE ? OR b.author LIKE ? OR c.accession_no LIKE ?)"
+            "(m.name LIKE ? ESCAPE '\\' OR b.title LIKE ? ESCAPE '\\' "
+            "OR b.author LIKE ? ESCAPE '\\' OR c.accession_no LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like, like])
 
@@ -754,9 +781,10 @@ def catalog_rows(
     params: list[object] = []
 
     if query:
-        like = f"%{query}%"
+        like = _like_pattern(query)
         where.append(
-            "(b.title LIKE ? OR b.author LIKE ? OR b.isbn LIKE ?)"
+            "(b.title LIKE ? ESCAPE '\\' OR b.author LIKE ? ESCAPE '\\' "
+            "OR b.isbn LIKE ? ESCAPE '\\')"
         )
         params.extend([like, like, like])
     if category:
@@ -805,8 +833,8 @@ def member_rows(
     params: list[object] = []
 
     if query:
-        like = f"%{query}%"
-        where.append("(m.name LIKE ? OR m.course LIKE ?)")
+        like = _like_pattern(query)
+        where.append("(m.name LIKE ? ESCAPE '\\' OR m.course LIKE ? ESCAPE '\\')")
         params.extend([like, like])
     if course:
         where.append("m.course = ?")
@@ -1897,9 +1925,9 @@ def export_report(number: str):
 
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    writer.writerow(columns)
+    writer.writerow([_csv_safe_cell(column) for column in columns])
     for row in rows:
-        writer.writerow(["" if value is None else value for value in row])
+        writer.writerow([_csv_safe_cell(value) for value in row])
 
     payload = "\ufeff" + buffer.getvalue()
     response = Response(payload, mimetype="text/csv; charset=utf-8")
