@@ -127,7 +127,20 @@
   });
 
   /* Toasts ---------------------------------------------------------------- */
+  // Error toasts (role="alert") stay until dismissed by the user; other
+  // toasts auto-dismiss but pause while hovered or focused.
+  const TOAST_AUTO_DISMISS_MS = 6500;
+  const toastTimers = new Map();
+
   const dismissToast = (toast) => {
+    if (!toast || toast.dataset.dismissing === "true") return;
+    toast.dataset.dismissing = "true";
+    const state = toastTimers.get(toast);
+    if (state) {
+      if (state.timer !== null) window.clearTimeout(state.timer);
+      state.timer = null;
+      toastTimers.delete(toast);
+    }
     toast.style.opacity = "0";
     toast.style.transform = "translateY(-4px)";
     window.setTimeout(() => toast.remove(), 160);
@@ -138,7 +151,97 @@
   });
 
   document.querySelectorAll(".toast").forEach((toast) => {
-    window.setTimeout(() => dismissToast(toast), 6500);
+    if (toast.classList.contains("error") || toast.getAttribute("role") === "alert") {
+      return;
+    }
+    const state = {
+      timer: null,
+      remaining: TOAST_AUTO_DISMISS_MS,
+      startedAt: 0,
+      hover: false,
+      focus: false,
+    };
+    toastTimers.set(toast, state);
+
+    const start = () => {
+      if (toast.dataset.dismissing === "true") return;
+      if (state.timer !== null || state.hover || state.focus) {
+        return;
+      }
+      if (state.remaining <= 0) {
+        dismissToast(toast);
+        return;
+      }
+      state.startedAt = Date.now();
+      state.timer = window.setTimeout(() => dismissToast(toast), state.remaining);
+    };
+    const pause = (kind) => {
+      state[kind] = true;
+      if (state.timer !== null) {
+        window.clearTimeout(state.timer);
+        state.timer = null;
+        state.remaining = Math.max(0, state.remaining - (Date.now() - state.startedAt));
+      }
+    };
+    const resume = (kind) => {
+      state[kind] = false;
+      start();
+    };
+
+    toast.addEventListener("mouseenter", () => pause("hover"));
+    toast.addEventListener("mouseleave", () => resume("hover"));
+    toast.addEventListener("focusin", () => pause("focus"));
+    toast.addEventListener("focusout", (event) => {
+      if (!toast.contains(event.relatedTarget)) resume("focus");
+    });
+    start();
+  });
+
+  /* Submit pending -------------------------------------------------------- */
+  // One delegated handler for POST forms: mark the submitter as pending so
+  // a slow response cannot take a second submission. GET forms are excluded.
+  // Runs in the bubble phase at document level (after per-form handlers such
+  // as data-confirm), so a cancelled confirmation never enters pending.
+  const pendingSubmitters = new Set();
+
+  const restoreSubmitter = (submitter) => {
+    if (!submitter || submitter.dataset.pendingLabel === undefined) return;
+    submitter.innerHTML = submitter.dataset.pendingLabel;
+    delete submitter.dataset.pendingLabel;
+    submitter.disabled = false;
+    if (submitter.form) delete submitter.form.dataset.pending;
+  };
+
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    if ((form.getAttribute("method") || "get").toLowerCase() !== "post") return;
+    if (event.defaultPrevented) return;
+    if (form.dataset.pending === "true") {
+      event.preventDefault();
+      return;
+    }
+    form.dataset.pending = "true";
+    const submitter =
+      event.submitter || form.querySelector('button[type="submit"]');
+    if (!submitter) return;
+    submitter.dataset.pendingLabel = submitter.innerHTML;
+    submitter.disabled = true;
+    // Icon-only submitters (e.g. row actions) keep their icon; the disabled
+    // state alone signals pending. Text buttons swap to a Working... label.
+    if (submitter.textContent.trim()) {
+      submitter.textContent = "Working...";
+    }
+    pendingSubmitters.add(submitter);
+  });
+
+  // Back/forward cache: a restored page must not keep a pending button.
+  window.addEventListener("pageshow", () => {
+    pendingSubmitters.forEach(restoreSubmitter);
+    pendingSubmitters.clear();
+    document
+      .querySelectorAll('form[data-pending="true"]')
+      .forEach((form) => delete form.dataset.pending);
   });
 
   /* Login helpers --------------------------------------------------------- */

@@ -4167,6 +4167,93 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Toast semantics and submit-pending wiring (PR-18). Fast records
+        # only: rendered markup + served JS. Timer/pending behaviour is
+        # proven separately in a real browser (see the PR body).
+        # ------------------------------------------------------------------
+        def test_toast_markup_semantics():
+            candidate = conn.execute(
+                """
+                SELECT c.id AS copy_id, m.id AS member_id
+                FROM copies c
+                CROSS JOIN members m
+                WHERE c.status = 'on_loan'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM loans l
+                      JOIN copies c2 ON c2.id = l.copy_id
+                      WHERE l.member_id = m.id
+                        AND l.returned_on IS NULL
+                        AND c2.book_id = c.book_id
+                  )
+                ORDER BY c.id, m.id
+                LIMIT 1
+                """
+            ).fetchone()
+            if candidate is None:
+                return False, "no on-loan copy and eligible member found"
+
+            error_page = csrf_post(
+                client, "/borrow",
+                {
+                    "member_id": candidate["member_id"],
+                    "copy_id": candidate["copy_id"],
+                    "days": 14,
+                },
+            )
+            error_html = error_page.get_data(as_text=True)
+            error_ok = bool(
+                re.search(r'class="toast error"[^>]*role="alert"', error_html)
+                and "refused" in error_html.lower()
+            )
+
+            settings_values = app_module.get_settings(conn)
+            success_page = csrf_post(
+                client, "/settings",
+                {
+                    "library_name": settings_values["library_name"],
+                    "default_loan_days": settings_values["default_loan_days"],
+                    "fine_per_day": settings_values["fine_per_day"],
+                    "academic_year": settings_values["academic_year"],
+                    "semester": settings_values["semester"],
+                    "announcement": settings_values.get("announcement", ""),
+                },
+            )
+            success_html = success_page.get_data(as_text=True)
+            success_ok = bool(
+                re.search(r'class="toast success"[^>]*role="status"', success_html)
+                and "Library settings saved." in success_html
+            )
+            return (
+                error_ok and success_ok,
+                f"error toast role=alert render: {error_ok}; "
+                f"success toast role=status render: {success_ok}",
+            )
+
+        def test_served_js_toast_and_submit_pending():
+            response = client.get("/static/app.js")
+            js = response.get_data(as_text=True)
+            checks = {
+                "error toasts excluded from auto-dismiss": (
+                    'classList.contains("error")' in js
+                    and '"alert"' in js
+                ),
+                "auto-dismiss pauses on hover": 'addEventListener("mouseenter"' in js,
+                "auto-dismiss pauses on focus": 'addEventListener("focusin"' in js,
+                "delegated POST submit handler": (
+                    'addEventListener("submit"' in js and '"post"' in js
+                ),
+                "pending label": '"Working..."' in js,
+                "pageshow restore": 'addEventListener("pageshow"' in js,
+            }
+            missing = [name for name, ok in checks.items() if not ok]
+            detail = (
+                f"missing served-JS hooks: {missing}"
+                if missing else "all served-JS hooks present"
+            )
+            return response.status_code == 200 and not missing, detail
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -4379,6 +4466,14 @@ def main() -> int:
         run_test(
             "skip link precedes main; footer outside main; toggle disclosure",
             test_skip_link_disclosure,
+        )
+        run_test(
+            "error flash renders role=alert, success renders role=status",
+            test_toast_markup_semantics,
+        )
+        run_test(
+            "served JS: error toasts persist, success pauses, POST pending",
+            test_served_js_toast_and_submit_pending,
         )
 
         conn.close()

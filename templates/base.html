@@ -137,7 +137,7 @@
       <div class="toasts" id="toasts" aria-live="polite" aria-atomic="false">
         {% with messages = get_flashed_messages(with_categories=true) %}
           {% for category, message in messages %}
-            <div class="toast {{ category }}">
+            <div class="toast {{ category }}" role="{{ 'alert' if category == 'error' else 'status' }}">
               <span class="toast-icon">
                 {{ icon("check" if category == "success" else "alert") }}
               </span>
