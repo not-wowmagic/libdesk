@@ -70,6 +70,12 @@
         </a>
 
         <p class="nav-section">Account</p>
+        <a class="nav-link {{ 'active' if request.endpoint == 'notifications' }}"
+           href="{{ url_for('notifications') }}"
+           {% if request.endpoint == 'notifications' %}aria-current="page"{% endif %}>
+          {{ icon("bell") }}<span>Notifications</span>
+          {% if notification_badge %}<span class="nav-badge" aria-label="{{ notification_badge }} unread">{{ notification_badge }}</span>{% endif %}
+        </a>
         <a class="nav-link {{ 'active' if request.endpoint == 'settings' }}"
            href="{{ url_for('settings') }}"
            {% if request.endpoint == 'settings' %}aria-current="page"{% endif %}>

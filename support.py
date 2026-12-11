@@ -41,6 +41,33 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- In-app notifications (per member; no email by design). One row per member
+-- event; dedupe_key is the idempotency guard for lazy generation
+-- (INSERT OR IGNORE). Loan/hold/fine ids are plain references with no FK:
+-- the holds and fines tables land in earlier chain PRs and may not exist on
+-- this base, while the dedupe key carries the integrity rule either way.
+-- Starts empty on every seeded database: rows appear only when a member
+-- loads their portal after the event is observable.
+CREATE TABLE IF NOT EXISTS notifications (
+    id         INTEGER PRIMARY KEY,
+    member_id  INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('due_soon', 'overdue', 'hold_ready', 'hold_expired', 'fine_assessed')),
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    loan_id    INTEGER,
+    hold_id    INTEGER,
+    fine_id    INTEGER,
+    due_on     TEXT,
+    dedupe_key TEXT NOT NULL UNIQUE,
+    created_on TEXT NOT NULL,
+    read_on    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_member
+    ON notifications(member_id, created_on DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_unread
+    ON notifications(member_id) WHERE read_on IS NULL;
 """
 
 

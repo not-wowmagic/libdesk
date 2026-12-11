@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Notifications{% endblock %}
+{% block breadcrumb %}Notifications{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">Student portal</p>
+    <h1>Notifications</h1>
+    <p class="page-sub">{{ member.name }} · {{ member.id|mid }} · {{ notifications|length }} total</p>
+  </div>
+  <div class="page-actions">
+    {% if notifications %}
+    <form method="post" action="{{ url_for('mark_all_notifications_read') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn secondary" type="submit">{{ icon("check") }} Mark all read</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+{% if notifications %}
+<section class="card notifications-card">
+  <ul class="notification-list">
+    {% for note in notifications %}
+      <li class="notification-item {{ 'unread' if not note.read_on else 'read' }}">
+        <div class="notification-main">
+          <p class="notification-title">{{ note.title }}</p>
+          <p class="notification-body">{{ note.body }}</p>
+          <p class="notification-meta">
+            <span class="badge {{ 'red' if note.kind == 'overdue' else 'amber' if note.kind in ('due_soon', 'hold_expired') else 'navy' }}">{{ note.kind|replace('_', ' ') }}</span>
+            <span>{{ note.created_on|datefmt }}</span>
+            {% if note.read_on %}
+              <span>Read {{ note.read_on|datefmt }}</span>
+            {% else %}
+              <span>Unread</span>
+            {% endif %}
+          </p>
+        </div>
+        {% if not note.read_on %}
+          <form method="post" action="{{ url_for('mark_notification_read', notification_id=note.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="btn small secondary" type="submit">Mark read</button>
+          </form>
+        {% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+</section>
+{% else %}
+<div class="card empty-state tall">
+  {{ icon("bell") }}
+  <h3>No notifications yet</h3>
+  <p>Due dates, ready holds, and fines for your loans will appear here.</p>
+  <a class="btn secondary" href="{{ url_for('my_loans') }}">View my loans</a>
+</div>
+{% endif %}
+{% endblock %}

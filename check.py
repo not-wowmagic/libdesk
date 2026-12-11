@@ -10,9 +10,11 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 import app as app_module
@@ -631,6 +633,411 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Notifications (lazy, per-member, in-app only)
+        # ------------------------------------------------------------------
+        # No cron/worker exists in this offline app: rows are generated when
+        # the member loads portal pages. due_soon boundary is inclusive:
+        # today <= due_on <= today+3 fires, due-in-4 does not. The
+        # due_soon/overdue dedupe key embeds due_on, so a renewal that moves
+        # due_on re-arms a fresh notice (simulated below by updating due_on,
+        # since this base has no renew endpoint yet; the renewals chain PR
+        # changes due_on the same way). holds/fines generators are guarded
+        # on those tables existing and are proven at the end with fixture
+        # rows matching the predecessor schemas; end-to-end proof lands at
+        # chain merge.
+        notif = {}
+
+        def actor_for(username):
+            actor = app_module.app.test_client()
+            row = conn.execute(
+                "SELECT id FROM users WHERE username = ?", (username,)
+            ).fetchone()
+            with actor.session_transaction() as sess:
+                sess.clear()
+                sess["user_id"] = row[0]
+                sess["permanent"] = True
+            return actor
+
+        def csrf_from(html):
+            match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+            return match.group(1) if match else ""
+
+        def notif_rows(member_id, loan_id=None, kind=None):
+            sql = "SELECT * FROM notifications WHERE member_id = ?"
+            params = [member_id]
+            if loan_id is not None:
+                sql += " AND loan_id = ?"
+                params.append(loan_id)
+            if kind is not None:
+                sql += " AND kind = ?"
+                params.append(kind)
+            return conn.execute(sql, params).fetchall()
+
+        def test_notif_seeded_zero():
+            # Runs after the librarian-only tests above, before any student
+            # portal load: the seeded database starts with zero rows.
+            count = conn.execute(
+                "SELECT COUNT(*) FROM notifications"
+            ).fetchone()[0]
+            return count == 0, f"notifications at first student load: {count}"
+
+        def test_notif_boundary_and_once():
+            today = date.today()
+            conn.execute(
+                """
+                INSERT INTO users
+                    (username, password_hash, role, member_id, display_name)
+                SELECT 'student2', ?, 'student', 2, 'Benjie Cruz'
+                WHERE NOT EXISTS
+                    (SELECT 1 FROM users WHERE username = 'student2')
+                """,
+                (app_module.generate_password_hash("student123"),),
+            )
+            loan_a, loan_b = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM loans WHERE member_id = 2 "
+                    "AND returned_on IS NULL ORDER BY id LIMIT 2"
+                )
+            ]
+            notif.update(loan_a=loan_a, loan_b=loan_b)
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                ((today + timedelta(days=3)).isoformat(), loan_a),
+            )
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                ((today + timedelta(days=4)).isoformat(), loan_b),
+            )
+            actor = actor_for("student2")
+            notif["student2"] = actor
+            for _ in range(2):
+                page = actor.get("/my-loans")
+                if page.status_code != 200:
+                    return False, f"my-loans status {page.status_code}"
+            due3 = notif_rows(2, loan_a, "due_soon")
+            due4 = notif_rows(2, loan_b)
+            ok = len(due3) == 1 and len(due4) == 0
+            return ok, (
+                f"due-in-3 rows={len(due3)} (loaded twice, still once), "
+                f"due-in-4 rows={len(due4)}"
+            )
+
+        def test_notif_overdue_once_returned_none():
+            today = date.today()
+            loan_m1 = conn.execute(
+                "SELECT id FROM loans WHERE member_id = 1 "
+                "AND returned_on IS NULL ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            returned_m1 = conn.execute(
+                "SELECT id FROM loans WHERE member_id = 1 "
+                "AND returned_on IS NOT NULL ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            notif.update(loan_m1=loan_m1, returned_m1=returned_m1)
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                ((today - timedelta(days=1)).isoformat(), loan_m1),
+            )
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                ((today + timedelta(days=1)).isoformat(), returned_m1),
+            )
+            actor = actor_for("student")
+            notif["student"] = actor
+            for _ in range(2):
+                actor.get("/")
+            overdue = notif_rows(1, loan_m1, "overdue")
+            returned_rows = notif_rows(1, returned_m1)
+            ok = len(overdue) == 1 and len(returned_rows) == 0
+            return ok, (
+                f"overdue rows={len(overdue)} (loaded twice), "
+                f"returned-loan rows={len(returned_rows)}"
+            )
+
+        def test_notif_renewal_rearm():
+            today = date.today()
+            # Simulated renewal: the renewals chain PR extends due_on and
+            # bumps renewal_count; our key embeds due_on, so the moved date
+            # re-arms. Same-due-date loads above stayed at one row.
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                ((today + timedelta(days=2)).isoformat(), notif["loan_a"]),
+            )
+            notif["student2"].get("/my-loans")
+            rows = notif_rows(2, notif["loan_a"], "due_soon")
+            keys = {row["dedupe_key"] for row in rows}
+            ok = len(rows) == 2 and len(keys) == 2
+            return ok, (
+                f"due_soon rows for renewed loan={len(rows)}, "
+                f"distinct keys={len(keys)}"
+            )
+
+        def test_notif_returned_generates_nothing():
+            today = date.today()
+            conn.execute(
+                "UPDATE loans SET due_on = ?, returned_on = ? WHERE id = ?",
+                (
+                    (today + timedelta(days=1)).isoformat(),
+                    today.isoformat(),
+                    notif["loan_b"],
+                ),
+            )
+            notif["student2"].get("/my-loans")
+            rows = notif_rows(2, notif["loan_b"])
+            return len(rows) == 0, (
+                f"rows for loan returned inside the window: {len(rows)}"
+            )
+
+        def test_notif_mark_read_own_idempotent_badge():
+            actor = notif["student2"]
+            page = actor.get("/notifications")
+            html = page.get_data(as_text=True)
+            token = csrf_from(html)
+            target = notif_rows(2, notif["loan_a"], "due_soon")[-1]
+            post = actor.post(
+                f"/notifications/{target['id']}/read",
+                data={"csrf_token": token},
+            )
+            first = conn.execute(
+                "SELECT read_on FROM notifications WHERE id = ?",
+                (target["id"],),
+            ).fetchone()[0]
+            actor.post(
+                f"/notifications/{target['id']}/read",
+                data={"csrf_token": token},
+            )
+            again = conn.execute(
+                "SELECT read_on FROM notifications WHERE id = ?",
+                (target["id"],),
+            ).fetchone()[0]
+            unread = conn.execute(
+                "SELECT COUNT(*) FROM notifications "
+                "WHERE member_id = 2 AND read_on IS NULL"
+            ).fetchone()[0]
+            dash = actor.get("/").get_data(as_text=True)
+            match = re.search(r'nav-badge"[^>]*>(\d+)<', dash)
+            badge = int(match.group(1)) if match else 0
+            ok = (
+                post.status_code in (301, 302)
+                and first is not None
+                and again == first
+                and badge == unread
+            )
+            return ok, (
+                f"read_on set={first is not None}, repeat-mark kept "
+                f"{first}=={again}, badge={badge} unread={unread}"
+            )
+
+        def test_notif_mark_all_read_clears_badge():
+            today = date.today()
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                ((today + timedelta(days=1)).isoformat(), notif["loan_a"]),
+            )
+            actor = notif["student2"]
+            actor.get("/my-loans")
+            before = conn.execute(
+                "SELECT COUNT(*) FROM notifications "
+                "WHERE member_id = 2 AND read_on IS NULL"
+            ).fetchone()[0]
+            html = actor.get("/notifications").get_data(as_text=True)
+            actor.post(
+                "/notifications/read-all",
+                data={"csrf_token": csrf_from(html)},
+                follow_redirects=True,
+            )
+            after = conn.execute(
+                "SELECT COUNT(*) FROM notifications "
+                "WHERE member_id = 2 AND read_on IS NULL"
+            ).fetchone()[0]
+            dash = actor.get("/").get_data(as_text=True)
+            ok = before >= 1 and after == 0 and 'nav-badge"' not in dash
+            return ok, f"unread {before} -> {after}, badge cleared"
+
+        def test_notif_other_student_refused():
+            today = date.today()
+            conn.execute(
+                "UPDATE loans SET due_on = ? WHERE id = ?",
+                (today.isoformat(), notif["loan_a"]),
+            )
+            notif["student2"].get("/my-loans")
+            other = conn.execute(
+                "SELECT * FROM notifications WHERE member_id = 2 "
+                "AND read_on IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            notif["other_id"] = other["id"]
+            title = conn.execute(
+                """
+                SELECT b.title FROM loans l
+                JOIN copies c ON c.id = l.copy_id
+                JOIN books b ON b.id = c.book_id WHERE l.id = ?
+                """,
+                (notif["loan_a"],),
+            ).fetchone()[0]
+            notif["loan_a_title"] = title
+            actor = notif["student"]
+            html = actor.get("/notifications").get_data(as_text=True)
+            # Both members can hold the same title, so leak-check the other
+            # student's exact notification text, not the bare book title.
+            leaked_title = (
+                f"Due soon: {title}" in html or other["body"] in html
+            )
+            leaked_form = f"/notifications/{other['id']}/read" in html
+            actor.post(
+                f"/notifications/{other['id']}/read",
+                data={"csrf_token": csrf_from(html)},
+                follow_redirects=True,
+            )
+            still_unread = conn.execute(
+                "SELECT read_on FROM notifications WHERE id = ?",
+                (other["id"],),
+            ).fetchone()[0] is None
+            ok = still_unread and not leaked_title and not leaked_form
+            return ok, (
+                f"other row still unread={still_unread}, "
+                f"title leaked={leaked_title}, form leaked={leaked_form}"
+            )
+
+        def test_notif_tokenless_400():
+            actor = notif["student2"]
+            before = conn.execute(
+                "SELECT read_on FROM notifications WHERE id = ?",
+                (notif["other_id"],),
+            ).fetchone()[0]
+            missing = actor.post(
+                f"/notifications/{notif['other_id']}/read", data={}
+            )
+            wrong = actor.post(
+                f"/notifications/{notif['other_id']}/read",
+                data={"csrf_token": "not-the-token"},
+            )
+            after = conn.execute(
+                "SELECT read_on FROM notifications WHERE id = ?",
+                (notif["other_id"],),
+            ).fetchone()[0]
+            ok = (
+                missing.status_code == 400
+                and wrong.status_code == 400
+                and before is None
+                and after is None
+            )
+            return ok, (
+                f"missing token={missing.status_code}, "
+                f"wrong token={wrong.status_code}, row unchanged={after is None}"
+            )
+
+        def test_notif_anon_redirect_librarian_no_feed():
+            anon = app_module.app.test_client()
+            app_module.app.config["TESTING"] = False
+            try:
+                page = anon.get("/notifications")
+                location = page.headers.get("Location", "")
+                anon_ok = (
+                    page.status_code == 302 and "/login" in location
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+            librarian = actor_for("librarian")
+            feed = librarian.get("/notifications")
+            dash = librarian.get("/").get_data(as_text=True)
+            lib_ok = (
+                feed.status_code == 302
+                and 'href="/notifications"' not in dash
+            )
+            ok = anon_ok and lib_ok
+            return ok, (
+                f"anon status={page.status_code} -> login={anon_ok}, "
+                f"librarian feed status={feed.status_code}, "
+                f"librarian nav link absent={'/notifications' not in dash}"
+            )
+
+        def test_notif_merged_holds_fines_generators():
+            today = date.today()
+            # Fixture tables copied from the holds/fines predecessor schemas.
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS holds (
+                    id INTEGER PRIMARY KEY,
+                    member_id INTEGER NOT NULL REFERENCES members(id),
+                    book_id INTEGER NOT NULL REFERENCES books(id),
+                    copy_id INTEGER REFERENCES copies(id),
+                    status TEXT NOT NULL CHECK (status IN
+                        ('queued', 'ready', 'fulfilled', 'expired', 'cancelled')),
+                    placed_on TEXT NOT NULL, ready_on TEXT, expires_on TEXT
+                );
+                CREATE TABLE IF NOT EXISTS fines (
+                    id INTEGER PRIMARY KEY,
+                    loan_id INTEGER NOT NULL UNIQUE REFERENCES loans(id),
+                    member_id INTEGER NOT NULL REFERENCES members(id),
+                    assessed_cents INTEGER NOT NULL,
+                    rate_cents INTEGER NOT NULL,
+                    billable_days INTEGER NOT NULL,
+                    assessed_on TEXT NOT NULL
+                );
+                """
+            )
+            book_a = conn.execute(
+                "SELECT c.book_id FROM loans l JOIN copies c "
+                "ON c.id = l.copy_id WHERE l.id = ?",
+                (notif["loan_a"],),
+            ).fetchone()[0]
+            book_b = conn.execute(
+                "SELECT c.book_id FROM loans l JOIN copies c "
+                "ON c.id = l.copy_id WHERE l.id = ?",
+                (notif["loan_b"],),
+            ).fetchone()[0]
+            # loan_b was returned above, matching fines-at-return timing.
+            ready_id = conn.execute(
+                "INSERT INTO holds (member_id, book_id, copy_id, status, "
+                "placed_on, ready_on, expires_on) VALUES "
+                "(2, ?, NULL, 'ready', ?, ?, ?)",
+                (
+                    book_a,
+                    (today - timedelta(days=2)).isoformat(),
+                    (today - timedelta(days=1)).isoformat(),
+                    (today + timedelta(days=6)).isoformat(),
+                ),
+            ).lastrowid
+            expired_id = conn.execute(
+                "INSERT INTO holds (member_id, book_id, copy_id, status, "
+                "placed_on, ready_on, expires_on) VALUES "
+                "(2, ?, NULL, 'expired', ?, ?, ?)",
+                (
+                    book_b,
+                    (today - timedelta(days=12)).isoformat(),
+                    (today - timedelta(days=10)).isoformat(),
+                    (today - timedelta(days=3)).isoformat(),
+                ),
+            ).lastrowid
+            fine_id = conn.execute(
+                "INSERT INTO fines (loan_id, member_id, assessed_cents, "
+                "rate_cents, billable_days, assessed_on) "
+                "VALUES (?, 2, 1500, 500, 3, ?)",
+                (notif["loan_b"], (today - timedelta(days=1)).isoformat()),
+            ).lastrowid
+            for _ in range(2):
+                notif["student2"].get("/notifications")
+            counts = {
+                kind: conn.execute(
+                    "SELECT COUNT(*) FROM notifications "
+                    "WHERE member_id = 2 AND kind = ?",
+                    (kind,),
+                ).fetchone()[0]
+                for kind in ("hold_ready", "hold_expired", "fine_assessed")
+            }
+            refs = conn.execute(
+                "SELECT COUNT(*) FROM notifications WHERE member_id = 2 "
+                "AND ((kind = 'hold_ready' AND hold_id = ?) "
+                "OR (kind = 'hold_expired' AND hold_id = ?) "
+                "OR (kind = 'fine_assessed' AND fine_id = ?))",
+                (ready_id, expired_id, fine_id),
+            ).fetchone()[0]
+            ok = counts == {
+                "hold_ready": 1, "hold_expired": 1, "fine_assessed": 1,
+            } and refs == 3
+            return ok, f"fixture kinds={counts}, linked rows={refs} (loaded twice)"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +1060,47 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("seeded DB starts with zero notifications", test_notif_seeded_zero)
+        run_test(
+            "due-in-3 fires once, due-in-4 does not (boundary, loaded twice)",
+            test_notif_boundary_and_once,
+        )
+        run_test(
+            "overdue fires once; seeded returned loan generates nothing",
+            test_notif_overdue_once_returned_none,
+        )
+        run_test(
+            "renewal (due_on move) re-arms due_soon with a new key",
+            test_notif_renewal_rearm,
+        )
+        run_test(
+            "loan returned inside the window generates nothing",
+            test_notif_returned_generates_nothing,
+        )
+        run_test(
+            "mark-read own works, repeat is idempotent, badge equals unread",
+            test_notif_mark_read_own_idempotent_badge,
+        )
+        run_test(
+            "mark-all-read clears unread and the nav badge",
+            test_notif_mark_all_read_clears_badge,
+        )
+        run_test(
+            "other student's notification: no leak, no mutation",
+            test_notif_other_student_refused,
+        )
+        run_test(
+            "tokenless and wrong-token mark-read refused with 400",
+            test_notif_tokenless_400,
+        )
+        run_test(
+            "anon redirected to login; librarian has no student feed",
+            test_notif_anon_redirect_librarian_no_feed,
+        )
+        run_test(
+            "guarded holds/fines generators fire once on fixture rows",
+            test_notif_merged_holds_fines_generators,
+        )
 
         conn.close()
 
