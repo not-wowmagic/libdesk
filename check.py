@@ -11165,7 +11165,7 @@ def main() -> int:
                     samples = {
                         "book_id": 1, "member_id": 1, "copy_id": 1,
                         "announcement_id": 1, "fine_id": 1, "tx_id": 1,
-                        "notification_id": 1,
+                        "notification_id": 1, "user_id": 999999,
                         "number": min(app_module.REPORT_BY_NUMBER),
                     }
                     post_overrides = {
@@ -11175,6 +11175,8 @@ def main() -> int:
                         "remove_portal_account": {"member_id": 999999},
                         "reset_portal_password": {"member_id": 999999},
                         "create_portal_account": {"member_id": 999999},
+                        "reset_staff_password": {"user_id": 999999},
+                        "remove_staff": {"user_id": 999999},
                         "pay_fine": {"fine_id": 999999},
                         "waive_fine": {"fine_id": 999999},
                         "cancel_hold": {"hold_id": 999999},
@@ -11242,11 +11244,34 @@ def main() -> int:
                         status != 500
                         for status, _loc in outcomes.values()
                     )
+                    admin_only_eps = {
+                        "staff", "create_staff",
+                        "reset_staff_password", "remove_staff",
+                    }
                     parity = all(
                         outcomes[(ep, m, "admin")]
                         == outcomes[(ep, m, "librarian")]
                         for (ep, m, _role) in outcomes
-                        if _role == "admin"
+                        if _role == "admin" and ep not in admin_only_eps
+                    )
+                    def _gone(ep, m, role):
+                        return outcomes.get((ep, m, role), (0, ""))
+                    admin_only_ok = (
+                        _gone("staff", "GET", "admin")[0] == 200
+                        and _gone("staff", "GET", "librarian") == (302, "/")
+                        and _gone("staff", "GET", "student") == (302, "/")
+                        and _gone("staff", "GET", "anon")[0] == 302
+                        and _gone("staff", "GET", "anon")[1] == "/login"
+                        and all(
+                            _gone(ep, "POST", "admin") == (302, "/staff")
+                            and _gone(ep, "POST", "librarian") == (302, "/")
+                            and _gone(ep, "POST", "student") == (302, "/")
+                            and _gone(ep, "POST", "anon") == (302, "/login")
+                            for ep in (
+                                "create_staff", "reset_staff_password",
+                                "remove_staff",
+                            )
+                        )
                     )
                     staff_only_gets = sorted(
                         ep for (ep, m, role), (status, loc) in
@@ -11347,6 +11372,7 @@ def main() -> int:
                         decorator_ok
                         and no_500
                         and parity
+                        and admin_only_ok
                         and set(staff_only_gets) == expected_staff_only
                         and student_never_worse
                         and anon_login_redirects
@@ -11358,7 +11384,8 @@ def main() -> int:
                         f"{len(rules)} rules / {len(jobs)} method jobs "
                         f"x 4 roles from url_map (excluded "
                         f"{sorted(excluded)}); no500={no_500} "
-                        f"admin==librarian={parity}; staff-only GETs "
+                        f"admin==librarian={parity} "
+                        f"admin_only_staff={admin_only_ok}; staff-only GETs "
                         f"({len(staff_only_gets)})={staff_only_gets}; "
                         f"shared GETs={sorted(shared_gets)}; "
                         f"anon_to_login={anon_login_redirects}; "
@@ -11378,6 +11405,626 @@ def main() -> int:
             "PR-S2 route x role matrix from url_map (admin superset)",
             test_role_route_matrix,
         )
+
+        # ------------------------------------------------------------------
+        # PR-S3: admin-only staff page (create/reset/remove + guards).
+        # Throwaway seeded DB; the admin actor is inserted directly (setup
+        # only) and every staff action after that goes through the routes
+        # with CSRF. All passwords here are throwaway test values.
+        # ------------------------------------------------------------------
+        _staff = {}
+        _STAFF_ADMIN_PW = "StaffAdmin-Pass-8642"
+        _STAFF_CREATED_PW = "Created-Staff-Pass-7319"
+        _STAFF_RESET_PW = "Reset-Staff-Pass-5190"
+        _STAFF_WRONG_PW = "Wrong-Staff-Pass-0000"
+
+        def _staff_setup():
+            if _staff:
+                return _staff
+            staff_db = Path(temp_dir) / "staff.db"
+            os.environ["LIBDESK_DEV"] = "1"
+            seed.seed_database(
+                staff_db, verbose=False, scale=seed_data.SMALL
+            )
+            conn_s = sqlite3.connect(staff_db, isolation_level=None)
+            conn_s.row_factory = sqlite3.Row
+            conn_s.execute(
+                "INSERT INTO users (username, password_hash, role, "
+                "member_id, display_name) VALUES ('staffadmin', ?, "
+                "'admin', NULL, 'Staff Admin')",
+                (generate_password_hash(
+                    _STAFF_ADMIN_PW, method="pbkdf2:sha256"),),
+            )
+            saved_path = app_module.app.config.get("DB_PATH")
+            app_module.app.config["DB_PATH"] = str(staff_db)
+            admin_client = app_module.app.test_client()
+            login_resp = login_with_csrf(
+                admin_client, "staffadmin", _STAFF_ADMIN_PW
+            )
+            assert login_resp.status_code in (301, 302), (
+                login_resp.status_code,
+            )
+            admin_row = conn_s.execute(
+                "SELECT id FROM users WHERE username = 'staffadmin'"
+            ).fetchone()
+            _staff.update(
+                conn=conn_s, db_path=staff_db, saved_path=saved_path,
+                admin=admin_client, admin_id=admin_row[0],
+            )
+            return _staff
+
+        def _staff_post(c, path, data):
+            return csrf_post(c, path, data, token_page="/settings")
+
+        def _staff_row(conn_s, username):
+            return conn_s.execute(
+                "SELECT id, username, role, member_id, display_name, "
+                "password_hash FROM users WHERE username = ? COLLATE NOCASE",
+                (username,),
+            ).fetchone()
+
+        def _audit_rows(conn_s, action):
+            return conn_s.execute(
+                "SELECT actor_id, actor_username, actor_role, target_type, "
+                "target_id, details FROM audit_events WHERE action = ? "
+                "ORDER BY id",
+                (action,),
+            ).fetchall()
+
+        def test_staff_create():
+            import json as _json
+
+            s = _staff_setup()
+            conn_s, admin_c = s["conn"], s["admin"]
+            r1 = _staff_post(admin_c, "/staff/create", {
+                "username": "newlib", "display_name": "New Librarian",
+                "role": "librarian", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            r2 = _staff_post(admin_c, "/staff/create", {
+                "username": "secondadmin", "display_name": "Second Admin",
+                "role": "admin", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            lib = _staff_row(conn_s, "newlib")
+            adm2 = _staff_row(conn_s, "secondadmin")
+            if lib is not None:
+                s["lib_id"] = lib["id"]
+            if adm2 is not None:
+                s["admin2_id"] = adm2["id"]
+            audit = _audit_rows(conn_s, "staff.created")
+            audit_ok = len(audit) == 2 and all(
+                row["actor_id"] == s["admin_id"]
+                and row["actor_username"] == "staffadmin"
+                and row["actor_role"] == "admin"
+                and row["target_type"] == "user"
+                and _STAFF_CREATED_PW not in row["details"]
+                and _STAFF_CREATED_PW not in str(tuple(row))
+                for row in audit
+            )
+            details_ok = False
+            if len(audit) == 2:
+                d0 = _json.loads(audit[0]["details"] or "{}")
+                d1 = _json.loads(audit[1]["details"] or "{}")
+                details_ok = (
+                    d0 == {"username": "newlib", "role": "librarian"}
+                    and d1 == {"username": "secondadmin", "role": "admin"}
+                    and audit[0]["target_id"] == (lib["id"] if lib else -1)
+                    and audit[1]["target_id"] == (adm2["id"] if adm2 else -1)
+                    and (lib is None or lib["password_hash"] not in audit[0]["details"])
+                    and (adm2 is None or adm2["password_hash"] not in audit[1]["details"])
+                )
+            probe = app_module.app.test_client()
+            wrong_status = login_with_csrf(
+                probe, "newlib", _STAFF_WRONG_PW
+            ).status_code
+            good_status = login_with_csrf(
+                probe, "newlib", _STAFF_CREATED_PW
+            ).status_code
+            probe2 = app_module.app.test_client()
+            adm2_status = login_with_csrf(
+                probe2, "secondadmin", _STAFF_CREATED_PW
+            ).status_code
+            ok = (
+                "Created librarian account newlib" in r1.get_data(as_text=True)
+                and "Created admin account secondadmin" in r2.get_data(as_text=True)
+                and lib is not None and adm2 is not None
+                and lib["role"] == "librarian" and lib["member_id"] is None
+                and lib["display_name"] == "New Librarian"
+                and adm2["role"] == "admin" and adm2["member_id"] is None
+                and check_password_hash(lib["password_hash"], _STAFF_CREATED_PW)
+                and check_password_hash(adm2["password_hash"], _STAFF_CREATED_PW)
+                and not check_password_hash(lib["password_hash"], _STAFF_WRONG_PW)
+                and lib["password_hash"] != adm2["password_hash"]
+                and audit_ok and details_ok
+                and wrong_status == 200
+                and good_status in (301, 302)
+                and adm2_status in (301, 302)
+            )
+            return ok, (
+                f"lib_role={lib['role'] if lib else None} "
+                f"adm2_role={adm2['role'] if adm2 else None} "
+                f"member_null={lib['member_id'] is None if lib else False}/"
+                f"{adm2['member_id'] is None if adm2 else False} "
+                f"fresh_hashes_differ="
+                f"{lib['password_hash'] != adm2['password_hash'] if lib and adm2 else False} "
+                f"audit={audit_ok}/{details_ok} wrong_login={wrong_status}"
+            )
+
+        def test_staff_password_reset():
+            import json as _json
+
+            s = _staff_setup()
+            conn_s, admin_c = s["conn"], s["admin"]
+            lib_id = s.get("lib_id")
+            before = _staff_row(conn_s, "newlib")
+            hash_before = before["password_hash"] if before else ""
+            resp = _staff_post(
+                admin_c, f"/staff/{lib_id}/password-reset",
+                {"password": _STAFF_RESET_PW,
+                 "confirm_password": _STAFF_RESET_PW},
+            ) if lib_id else None
+            after = _staff_row(conn_s, "newlib")
+            audit = _audit_rows(conn_s, "staff.password_reset")
+            audit_ok = len(audit) == 1 and (
+                audit[0]["actor_id"] == s["admin_id"]
+                and audit[0]["actor_username"] == "staffadmin"
+                and audit[0]["actor_role"] == "admin"
+                and audit[0]["target_id"] == lib_id
+                and _json.loads(audit[0]["details"] or "{}")
+                == {"username": "newlib", "role": "librarian"}
+                and _STAFF_RESET_PW not in audit[0]["details"]
+                and _STAFF_RESET_PW not in str(tuple(audit[0]))
+                and _STAFF_CREATED_PW not in audit[0]["details"]
+            )
+            probe = app_module.app.test_client()
+            old_status = login_with_csrf(
+                probe, "newlib", _STAFF_CREATED_PW
+            ).status_code
+            new_status = login_with_csrf(
+                probe, "newlib", _STAFF_RESET_PW
+            ).status_code
+            ok = (
+                resp is not None
+                and "Password reset for newlib" in resp.get_data(as_text=True)
+                and after is not None
+                and after["password_hash"] != hash_before
+                and check_password_hash(after["password_hash"], _STAFF_RESET_PW)
+                and not check_password_hash(after["password_hash"], _STAFF_CREATED_PW)
+                and audit_ok
+                and old_status == 200 and new_status in (301, 302)
+            )
+            return ok, (
+                f"audit={audit_ok} old_login={old_status} "
+                f"new_login={new_status}"
+            )
+
+        def test_staff_remove():
+            import json as _json
+
+            s = _staff_setup()
+            conn_s, admin_c = s["conn"], s["admin"]
+            lib_id = s.get("lib_id")
+            resp = _staff_post(
+                admin_c, f"/staff/{lib_id}/remove", {}
+            ) if lib_id else None
+            gone = _staff_row(conn_s, "newlib") is None
+            audit = _audit_rows(conn_s, "staff.deleted")
+            audit_ok = len(audit) == 1 and (
+                audit[0]["actor_id"] == s["admin_id"]
+                and audit[0]["actor_username"] == "staffadmin"
+                and audit[0]["actor_role"] == "admin"
+                and audit[0]["target_id"] == lib_id
+                and _json.loads(audit[0]["details"] or "{}")
+                == {"username": "newlib", "role": "librarian"}
+                and _STAFF_RESET_PW not in audit[0]["details"]
+                and _STAFF_CREATED_PW not in audit[0]["details"]
+            )
+            probe = app_module.app.test_client()
+            login_status = login_with_csrf(
+                probe, "newlib", _STAFF_RESET_PW
+            ).status_code
+            listing_ok = "newlib" not in admin_c.get(
+                "/staff").get_data(as_text=True)
+            ok = (
+                resp is not None
+                and "Removed staff account newlib" in resp.get_data(as_text=True)
+                and gone and audit_ok and listing_ok
+                and login_status == 200
+            )
+            return ok, (
+                f"gone={gone} audit={audit_ok} listing_gone={listing_ok} "
+                f"login_after_remove={login_status}"
+            )
+
+        def test_staff_guards():
+            s = _staff_setup()
+            conn_s, admin_c = s["conn"], s["admin"]
+            admin_id, admin2_id = s["admin_id"], s.get("admin2_id")
+            student = _staff_row(conn_s, "student")
+            student_id = student["id"] if student else -1
+
+            def _hash(uid):
+                row = conn_s.execute(
+                    "SELECT password_hash FROM users WHERE id = ?", (uid,)
+                ).fetchone()
+                return row[0] if row else None
+
+            def _count():
+                return conn_s.execute(
+                    "SELECT COUNT(*) FROM users").fetchone()[0]
+
+            def _text(resp):
+                return resp.get_data(as_text=True) if resp else ""
+
+            checks = {}
+            count0 = _count()
+            # Self-remove (two admins exist here, so the self guard fires).
+            r = _staff_post(admin_c, f"/staff/{admin_id}/remove", {})
+            checks["self_remove"] = (
+                "cannot remove yourself" in _text(r) and _hash(admin_id) is not None
+            )
+            # Self-reset via the staff route: hash untouched.
+            hash_before = _hash(admin_id)
+            r = _staff_post(admin_c, f"/staff/{admin_id}/password-reset", {
+                "password": _STAFF_RESET_PW,
+                "confirm_password": _STAFF_RESET_PW,
+            })
+            checks["self_reset"] = (
+                "cannot reset your own password" in _text(r)
+                and _hash(admin_id) == hash_before
+            )
+            # Student target (member-linked): reset and remove refused.
+            stu_hash = _hash(student_id)
+            r = _staff_post(admin_c, f"/staff/{student_id}/password-reset", {
+                "password": _STAFF_RESET_PW,
+                "confirm_password": _STAFF_RESET_PW,
+            })
+            checks["student_reset"] = (
+                "staff accounts only" in _text(r) and _hash(student_id) == stu_hash
+            )
+            r = _staff_post(admin_c, f"/staff/{student_id}/remove", {})
+            checks["student_remove"] = (
+                "staff accounts only" in _text(r) and _hash(student_id) == stu_hash
+            )
+            # Nonexistent id.
+            r = _staff_post(admin_c, "/staff/999999/password-reset", {
+                "password": _STAFF_RESET_PW,
+                "confirm_password": _STAFF_RESET_PW,
+            })
+            checks["nonexistent_reset"] = "no such staff account" in _text(r)
+            r = _staff_post(admin_c, "/staff/999999/remove", {})
+            checks["nonexistent_remove"] = "no such staff account" in _text(r)
+            # Duplicate username under a different case.
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "SecondAdmin", "display_name": "Dup",
+                "role": "librarian", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            checks["duplicate_case"] = (
+                "already taken" in _text(r) and _count() == count0
+                and conn_s.execute(
+                    "SELECT COUNT(*) FROM users WHERE username = "
+                    "'secondadmin' COLLATE NOCASE"
+                ).fetchone()[0] == 1
+            )
+            # Whitespace and over-cap usernames.
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "bad name", "display_name": "Bad",
+                "role": "librarian", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            checks["whitespace"] = (
+                "cannot contain spaces" in _text(r) and _count() == count0
+            )
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "x" * 65, "display_name": "Long",
+                "role": "librarian", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            checks["over_cap"] = (
+                "at most 64" in _text(r) and _count() == count0
+            )
+            # Invalid roles (student and free-text alike) never create rows.
+            bad_role_ok = True
+            for bad_role in ("student", "superuser"):
+                r = _staff_post(admin_c, "/staff/create", {
+                    "username": "validname1", "display_name": "V",
+                    "role": bad_role, "password": _STAFF_CREATED_PW,
+                    "confirm_password": _STAFF_CREATED_PW,
+                })
+                bad_role_ok = bad_role_ok and (
+                    "role must be librarian or admin" in _text(r)
+                    and _count() == count0
+                )
+            checks["invalid_role"] = bad_role_ok
+            # Over-cap display name.
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "longdisplay", "display_name": "y" * 121,
+                "role": "librarian", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            checks["display_over_cap"] = (
+                "display name must be at most 120" in _text(r)
+                and _count() == count0
+            )
+            # Password rules mirror portal creation.
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "shortpwuser", "display_name": "S",
+                "role": "librarian", "password": "Short1",
+                "confirm_password": "Short1",
+            })
+            checks["short_password"] = (
+                "at least 12" in _text(r) and _count() == count0
+            )
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "mismatchuser", "display_name": "M",
+                "role": "admin", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_RESET_PW,
+            })
+            checks["confirm_mismatch"] = (
+                "do not match" in _text(r) and _count() == count0
+            )
+            if admin2_id:
+                adm2_hash = _hash(admin2_id)
+                r = _staff_post(
+                    admin_c, f"/staff/{admin2_id}/password-reset",
+                    {"password": "Short1", "confirm_password": "Short1"},
+                )
+                checks["reset_short"] = (
+                    "at least 12" in _text(r) and _hash(admin2_id) == adm2_hash
+                )
+            else:
+                checks["reset_short"] = False
+            if admin2_id:
+                adm2_hash = _hash(admin2_id)
+                r = _staff_post(
+                    admin_c, f"/staff/{admin2_id}/password-reset",
+                    {"password": _STAFF_RESET_PW,
+                     "confirm_password": _STAFF_CREATED_PW},
+                )
+                checks["reset_mismatch"] = (
+                    "do not match" in _text(r) and _hash(admin2_id) == adm2_hash
+                )
+                r = _staff_post(
+                    admin_c, f"/staff/{admin2_id}/password-reset",
+                    {"password": _STAFF_CREATED_PW,
+                     "confirm_password": _STAFF_CREATED_PW},
+                )
+                checks["reset_same_password"] = (
+                    "must differ" in _text(r) and _hash(admin2_id) == adm2_hash
+                )
+            else:
+                checks["reset_mismatch"] = False
+                checks["reset_same_password"] = False
+
+            # Last-admin guard on a sole-admin DB: the sole admin is the
+            # actor, and the distinct last-admin refusal is what fires.
+            sole_ok = False
+            sole_db = Path(temp_dir) / "staff-sole.db"
+            seed.seed_database(
+                sole_db, verbose=False, scale=seed_data.SMALL
+            )
+            conn_sole = sqlite3.connect(sole_db, isolation_level=None)
+            conn_sole.row_factory = sqlite3.Row
+            conn_sole.execute(
+                "INSERT INTO users (username, password_hash, role, "
+                "member_id, display_name) VALUES ('soleadmin', ?, "
+                "'admin', NULL, 'Sole Admin')",
+                (generate_password_hash(
+                    _STAFF_ADMIN_PW, method="pbkdf2:sha256"),),
+            )
+            sole_id = conn_sole.execute(
+                "SELECT id FROM users WHERE username = 'soleadmin'"
+            ).fetchone()[0]
+            try:
+                app_module.app.config["DB_PATH"] = str(sole_db)
+                sole_client = app_module.app.test_client()
+                sole_login = login_with_csrf(
+                    sole_client, "soleadmin", _STAFF_ADMIN_PW
+                )
+                r = _staff_post(sole_client, f"/staff/{sole_id}/remove", {})
+                sole_ok = (
+                    sole_login.status_code in (301, 302)
+                    and "last admin" in _text(r)
+                    and conn_sole.execute(
+                        "SELECT COUNT(*) FROM users WHERE role = 'admin'"
+                    ).fetchone()[0] == 1
+                    and conn_sole.execute(
+                        "SELECT COUNT(*) FROM users WHERE id = ?", (sole_id,)
+                    ).fetchone()[0] == 1
+                )
+            finally:
+                app_module.app.config["DB_PATH"] = str(s["db_path"])
+                conn_sole.close()
+            checks["sole_last_admin"] = sole_ok
+
+            # Regression gap: an admin's OWN password still changes in
+            # Settings (the staff route refuses it; Settings allows it).
+            settings_ok = False
+            if admin2_id:
+                adm2_client = app_module.app.test_client()
+                adm2_login = login_with_csrf(
+                    adm2_client, "secondadmin", _STAFF_CREATED_PW
+                )
+                hash_before = _hash(admin2_id)
+                r = _staff_post(adm2_client, "/settings/password", {
+                    "current_password": _STAFF_CREATED_PW,
+                    "new_password": "Admin2-New-Pass-2468",
+                    "confirm_password": "Admin2-New-Pass-2468",
+                })
+                probe = app_module.app.test_client()
+                relogin = login_with_csrf(
+                    probe, "secondadmin", "Admin2-New-Pass-2468"
+                )
+                settings_ok = (
+                    adm2_login.status_code in (301, 302)
+                    and "Password changed." in _text(r)
+                    and _hash(admin2_id) != hash_before
+                    and check_password_hash(
+                        _hash(admin2_id), "Admin2-New-Pass-2468")
+                    and relogin.status_code in (301, 302)
+                )
+            checks["settings_own_password_admin"] = settings_ok
+
+            # Blank display name defaults to the username; a second
+            # admin can be removed successfully (user-count baselines
+            # above are done by now, so these may change the count).
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "blankdisplay", "display_name": "",
+                "role": "librarian", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            blank_row = _staff_row(conn_s, "blankdisplay")
+            checks["blank_display_default"] = (
+                "Created librarian account blankdisplay" in _text(r)
+                and blank_row is not None
+                and blank_row["display_name"] == "blankdisplay"
+            )
+            r = _staff_post(admin_c, "/staff/create", {
+                "username": "tempadmin", "display_name": "Temp Admin",
+                "role": "admin", "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            })
+            temp_row = _staff_row(conn_s, "tempadmin")
+            temp_id = temp_row["id"] if temp_row else -1
+            r = _staff_post(admin_c, f"/staff/{temp_id}/remove", {}) \
+                if temp_row else None
+            temp_audit = [
+                row for row in _audit_rows(conn_s, "staff.deleted")
+                if row["target_id"] == temp_id
+            ]
+            checks["second_admin_removal"] = (
+                "Removed staff account tempadmin" in _text(r)
+                and temp_row is not None and temp_row["role"] == "admin"
+                and _staff_row(conn_s, "tempadmin") is None
+                and len(temp_audit) == 1
+                and _STAFF_CREATED_PW not in temp_audit[0]["details"]
+            )
+
+            return all(checks.values()), (
+                "; ".join(f"{k}={v}" for k, v in checks.items())
+            )
+
+        def test_staff_refusals_and_nav():
+            s = _staff_setup()
+            conn_s, admin_c = s["conn"], s["admin"]
+            admin2_id = s.get("admin2_id")
+
+            def _hash(uid):
+                row = conn_s.execute(
+                    "SELECT password_hash FROM users WHERE id = ?", (uid,)
+                ).fetchone()
+                return row[0] if row else None
+
+            def _snapshot():
+                return (
+                    conn_s.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+                    _hash(s["admin_id"]),
+                    _hash(admin2_id),
+                    _staff_row(conn_s, "student")["password_hash"],
+                    _staff_row(conn_s, "librarian")["password_hash"],
+                )
+
+            lib_c = app_module.app.test_client()
+            lib_login = login_with_csrf(lib_c, "librarian", "library123")
+            stu_c = app_module.app.test_client()
+            stu_login = login_with_csrf(stu_c, "student", "student123")
+            anon_c = app_module.app.test_client()
+            before = _snapshot()
+            checks = {}
+            checks["logins_ok"] = (
+                lib_login.status_code in (301, 302)
+                and stu_login.status_code in (301, 302)
+            )
+            admin_page = admin_c.get("/staff")
+            checks["admin_nav_and_page"] = (
+                admin_page.status_code == 200
+                and 'href="/staff"' in admin_page.get_data(as_text=True)
+            )
+            checks["librarian_no_nav"] = 'href="/staff"' not in lib_c.get(
+                "/settings").get_data(as_text=True)
+            checks["student_no_nav"] = 'href="/staff"' not in stu_c.get(
+                "/settings").get_data(as_text=True)
+            for label, c in (("librarian", lib_c), ("student", stu_c)):
+                r = c.get("/staff", follow_redirects=False)
+                checks[f"{label}_get_refused"] = (
+                    r.status_code == 302
+                    and r.headers.get("Location", "") == "/"
+                )
+            r = anon_c.get("/staff", follow_redirects=False)
+            checks["anon_get_refused"] = (
+                r.status_code == 302
+                and r.headers.get("Location", "").startswith("/login")
+            )
+            valid_create = {
+                "display_name": "Sneaky", "role": "librarian",
+                "password": _STAFF_CREATED_PW,
+                "confirm_password": _STAFF_CREATED_PW,
+            }
+            for label, c, uname in (
+                ("librarian", lib_c, "libcreated"),
+                ("student", stu_c, "stucreated"),
+            ):
+                r = _staff_post(c, "/staff/create", dict(
+                    valid_create, username=uname))
+                checks[f"{label}_create_refused"] = (
+                    "administrator" in r.get_data(as_text=True)
+                    and _staff_row(conn_s, uname) is None
+                )
+                if admin2_id:
+                    _staff_post(c, f"/staff/{admin2_id}/password-reset", {
+                        "password": _STAFF_RESET_PW,
+                        "confirm_password": _STAFF_RESET_PW,
+                    })
+                    checks[f"{label}_reset_refused"] = (
+                        _hash(admin2_id) == before[2]
+                    )
+                    _staff_post(c, f"/staff/{admin2_id}/remove", {})
+                    checks[f"{label}_remove_refused"] = (
+                        _hash(admin2_id) == before[2]
+                        and _staff_row(conn_s, "secondadmin") is not None
+                    )
+                else:
+                    checks[f"{label}_reset_refused"] = False
+                    checks[f"{label}_remove_refused"] = False
+            token = fetch_csrf_token(anon_c, "/login")
+            r = anon_c.post("/staff/create", data=dict(
+                valid_create, username="anoncreated", csrf_token=token,
+            ), follow_redirects=False)
+            checks["anon_post_refused"] = (
+                r.status_code == 302
+                and r.headers.get("Location", "").startswith("/login")
+                and _staff_row(conn_s, "anoncreated") is None
+            )
+            checks["no_db_change"] = _snapshot() == before
+            return all(checks.values()), (
+                "; ".join(f"{k}={v}" for k, v in checks.items())
+            )
+
+        run_test(
+            "PR-S3 admin creates staff accounts with audit + fresh hashes",
+            test_staff_create,
+        )
+        run_test(
+            "PR-S3 staff password reset, audit without secrets",
+            test_staff_password_reset,
+        )
+        run_test(
+            "PR-S3 staff removal, audit without secrets",
+            test_staff_remove,
+        )
+        run_test(
+            "PR-S3 staff guards: self/last-admin/student/nonexistent/username/role",
+            test_staff_guards,
+        )
+        run_test(
+            "PR-S3 librarian/student/anon refused, admin-only nav",
+            test_staff_refusals_and_nav,
+        )
+        if _staff:
+            app_module.app.config["DB_PATH"] = _staff["saved_path"]
+            _staff["conn"].close()
 
         conn.close()
 

@@ -511,7 +511,7 @@ numbers live here.
 
 - [x] PR-S1 Generator core + scale profiles (no visible change)
 - [x] PR-S2 Admin role + migration v4 + permission matrix
-- [ ] PR-S3 Staff page (admin)
+- [x] PR-S3 Staff page (admin)
 - [ ] PR-S4a Real book dataset
 - [ ] PR-S4b Wire the catalog
 - [ ] PR-S5 Members, students, staff at scale
@@ -629,3 +629,79 @@ numbers live here.
   `screenshots/upgrade/scale-s2-before-librarian-settings.png`
   and `scale-s2-after-admin-settings.png`. Behavior lines: 226
   changed (155 insertions) across runtime files.
+
+### PR-S3
+
+- Branch: `scale-s3-staff-page`, based on clean `origin/main`
+  (`ad5df18`, Merge PR #39).
+- Base verification (untouched tree): `python check.py` ->
+  231/231 passed, 0 failed.
+- PR: link recorded in the log-update commit on the PR branch before
+  merge (sol-loop on the behavior diff first; see PR body).
+  Merge commit: reported in the final answer to the lead, per the
+  standing no-direct-push-to-main rule.
+- Decision D-S3-1 (display name): create takes an optional display
+  name, trimmed, capped at `MAX_MEMBER_NAME_LENGTH`, defaulting to
+  the username when blank (portal creation has no such field; staff
+  rows need a non-NULL display name).
+- Decision D-S3-2 (refusal UX): create refusals flash + redirect to
+  `/staff` preserving non-password old input and the culprit field
+  (the settings `_refuse` pattern); reset/remove refusals flash +
+  redirect. A nonexistent staff id is refused by flash, not 404, so
+  the route-matrix POST jobs stay 302 with no DB change.
+- Decision D-S3-3 (remove guard order): inside one `BEGIN IMMEDIATE`
+  the checks run nonexistent -> student/member-linked -> last-admin
+  count -> self. A sole admin removing itself therefore gets the
+  last-admin refusal (the count guard provably fires); with 2+
+  admins self-removal gets the self refusal. Both guards remain
+  transactional either way.
+- Decision D-S3-4 (reset mirrors portal): new password must differ
+  from the current one, hash is computed before `BEGIN IMMEDIATE`,
+  target guards are re-checked inside the transaction, and the
+  audit row is written inside the same transaction so mutation +
+  audit commit or roll back together (create/reset/remove alike).
+- Decision D-S3-5 (own row in the UI): the staff list hides
+  reset/remove forms on the actor's own row ("You" badge, pointer
+  to Settings); the server guards stay authoritative and are tested
+  by direct POSTs.
+- Decision D-S3-6 (matrix divergence): admin == librarian parity in
+  the route matrix now excludes the four admin-only staff endpoints,
+  which get explicit assertions instead (admin 200/302-to-/staff,
+  librarian+student 302-to-/, anon 302-to-/login). Rules 49 -> 53,
+  method jobs 51 -> 55.
+- Measured numbers (Python 3.12.10, this worktree): base
+  `check.py` 231/231; after PR-S3 `check.py` 236/236 in 302s on the
+  frozen tree (matrix updated in place + 5 new PR-S3 records). With behavior files stashed
+  (`app.py`, `templates/base.html`, `templates/staff.html`) and
+  tests kept: 230/236, failing exactly the matrix record
+  (`admin_only_staff=False`) and the 5 PR-S3 records -- so each new
+  record fails without this change. Guards record: self-remove,
+  self-reset, student reset/remove, nonexistent reset/remove,
+  duplicate-case username, whitespace username, over-cap username,
+  invalid role (student + free-text), over-cap display name, short
+  password, confirm mismatch, short/mismatched/same-password reset
+  refusals, sole-admin last-admin refusal (admin count stays 1),
+  Settings own-password change for an admin, blank display name
+  defaulting to the username, and successful removal of a second
+  admin -- all True. Audit: `staff.created` x2 in the create record
+  (same throwaway password, different fresh hashes -- never the dev
+  hash-once cache), `staff.password_reset`, `staff.deleted`; actor
+  id/username/role snapshots asserted, details exactly
+  `{username, role}`, chosen passwords absent from details and from
+  the whole audit row. Live probes on throwaway LIBDESK_DBs (dev
+  server port 5193; non-dev bootstrap server port 5194 with
+  throwaway env secret/password): bootstrap DB started with only
+  the env admin; admin created librarian `probelib` through the
+  real create form (CSRF included), `probelib` signed in, librarian
+  and student `/staff` refused with the administrators toast, new
+  librarian `/staff` refused; browser console 0 errors on login,
+  settings, staff, and refusal pages. Screenshots:
+  `screenshots/upgrade/scale-s3-before-librarian-settings.png`,
+  `scale-s3-after-admin-staff.png`,
+  `scale-s3-librarian-refused.png`,
+  `scale-s3-student-refused.png`. Logic lines: 176 non-blank
+  insertions across `app.py` + `templates/base.html` (202 including
+  blanks/comments; `app.py` alone is 199); `templates/staff.html`
+  is 112 lines of presentation markup following
+  `member_detail.html` -- logic count under the ~250 gate by either
+  reading that excludes markup.

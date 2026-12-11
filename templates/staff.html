@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Staff{% endblock %}
+{% block breadcrumb %}Staff{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <p class="eyebrow">System</p>
+    <h1>Staff accounts</h1>
+    <p class="page-sub">Librarian and admin sign-ins. Administrators only — students keep their portal accounts on the member page.</p>
+  </div>
+  <span class="badge navy">{{ staff_accounts|length }} staff</span>
+</div>
+
+<section class="card">
+  <div class="card-head">
+    <div>
+      <h2>Create a staff account</h2>
+      <p>Username up to {{ max_username_length }} characters, no spaces. Password at least {{ min_password_length }} characters.</p>
+    </div>
+    {{ icon("plus") }}
+  </div>
+  {% if staff_field %}<p class="form-note" id="staff-error" role="alert">Correct the highlighted field, then try again.</p>{% endif %}
+  <form class="stack-form" method="post" action="{{ url_for('create_staff') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field-row">
+      <div class="field">
+        <label for="staff_username">Username</label>
+        <input id="staff_username" name="username" type="text" required maxlength="{{ max_username_length }}"
+               value="{{ staff_old.get('username', '') }}"
+               {% if staff_field == "username" %}aria-invalid="true" aria-describedby="staff-error"{% endif %}>
+      </div>
+      <div class="field">
+        <label for="staff_display_name">Display name (optional)</label>
+        <input id="staff_display_name" name="display_name" type="text"
+               value="{{ staff_old.get('display_name', '') }}" placeholder="Defaults to the username"
+               {% if staff_field == "display_name" %}aria-invalid="true" aria-describedby="staff-error"{% endif %}>
+      </div>
+      <div class="field">
+        <label for="staff_role">Role</label>
+        <select id="staff_role" name="role" {% if staff_field == "role" %}aria-invalid="true" aria-describedby="staff-error"{% endif %}>
+          <option value="librarian" {% if staff_old.get('role', 'librarian') == 'librarian' %}selected{% endif %}>Librarian</option>
+          <option value="admin" {% if staff_old.get('role') == 'admin' %}selected{% endif %}>Admin</option>
+        </select>
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="staff_new_password">Password</label>
+        <input id="staff_new_password" name="password" type="password" required minlength="{{ min_password_length }}"
+               autocomplete="new-password" {% if staff_field == "password" %}aria-invalid="true" aria-describedby="staff-error"{% endif %}>
+      </div>
+      <div class="field">
+        <label for="staff_confirm_password">Confirm password</label>
+        <input id="staff_confirm_password" name="confirm_password" type="password" required minlength="{{ min_password_length }}"
+               autocomplete="new-password" {% if staff_field == "confirm_password" %}aria-invalid="true" aria-describedby="staff-error"{% endif %}>
+      </div>
+    </div>
+    <div class="form-actions">
+      <button class="btn primary" type="submit">{{ icon("plus") }} Create staff account</button>
+    </div>
+  </form>
+</section>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div><h2>Current staff</h2><p>Reset a password or remove an account. Your own password lives in Settings.</p></div>
+    <span class="count-pill">{{ staff_accounts|length }}</span>
+  </header>
+  {% if staff_accounts %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead><tr><th>Username</th><th>Display name</th><th>Role</th><th>Manage</th></tr></thead>
+        <tbody>
+          {% for account in staff_accounts %}
+            <tr>
+              <td><span class="mono">{{ account.username }}</span>
+                {% if account.id == current_user.id %} <span class="badge grey">You</span>{% endif %}</td>
+              <td>{{ account.display_name }}</td>
+              <td><span class="badge {{ 'navy' if account.role == 'admin' else 'green' }}">{{ "Admin" if account.role == "admin" else "Librarian" }}</span></td>
+              <td>
+                {% if account.id == current_user.id %}
+                  <span class="form-note">Use <a href="{{ url_for('settings') }}">Settings</a> for your own password.</span>
+                {% else %}
+                  <form method="post" action="{{ url_for('reset_staff_password', user_id=account.id) }}" style="display:inline-flex;gap:.25rem;flex-wrap:wrap;align-items:end">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <div class="field">
+                      <label for="reset-password-{{ account.id }}">New password</label>
+                      <input id="reset-password-{{ account.id }}" name="password" type="password" required minlength="{{ min_password_length }}" autocomplete="new-password" style="width:9rem">
+                    </div>
+                    <div class="field">
+                      <label for="reset-confirm-{{ account.id }}">Confirm</label>
+                      <input id="reset-confirm-{{ account.id }}" name="confirm_password" type="password" required minlength="{{ min_password_length }}" autocomplete="new-password" style="width:9rem">
+                    </div>
+                    <button class="btn small secondary" type="submit">{{ icon("settings") }} Reset password</button>
+                  </form>
+                  <form method="post" action="{{ url_for('remove_staff', user_id=account.id) }}" data-confirm="Remove the {{ account.role }} account {{ account.username }}? They will no longer be able to sign in." style="display:inline-flex;margin-left:.25rem">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button class="btn small secondary" type="submit">{{ icon("trash") }} Remove</button>
+                  </form>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">{{ icon("users") }}<h3>No staff accounts</h3><p>Create the first one above.</p></div>
+  {% endif %}
+</section>
+{% endblock %}
