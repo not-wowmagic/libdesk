@@ -1398,7 +1398,7 @@ numbers live here.
   (`b8b254c`, Merge PR #45).
 - Base verification (untouched worktree): `python check.py` ->
   262/262 passed, 0 failed, 516.3s (Python 3.12.10, machine "Gab").
-- PR: [#— PENDING](https://github.com/not-wowmagic/libdesk) (sol-loop:
+- PR: [#46 Paginate member borrowing suggestions with SQL-side policy filters](https://github.com/not-wowmagic/libdesk/pull/46) (sol-loop:
   session-default model, NO override; verdict below). Merge commit:
   reported in the final answer to the lead, per the standing
   no-direct-push-to-main rule.
