@@ -1992,6 +1992,7 @@ def book_detail(book_id: int):
         copies = db.execute(
             """
             SELECT c.id, c.accession_no, c.status,
+                   c.status_changed_on, c.status_changed_by,
                    l.id AS loan_id, l.borrowed_on, l.due_on,
                    m.name AS borrower,
                    held_hold.id AS held_hold_id,
@@ -2107,6 +2108,9 @@ def book_detail(book_id: int):
             copy_labels[i] for i in sorted(available) if i not in held_ids
         ],
         held_labels=[copy_labels[i] for i in sorted(held_ids)],
+        unavailable_labels=[
+            copy_labels[i] for i in sorted(owned - on_loan - available)
+        ],
         available_copy_id=available_copy_id,
         is_librarian=is_librarian,
     )
@@ -2289,6 +2293,103 @@ def delete_book(book_id: int):
 
     flash(f"Removed '{book['title']}' from the catalog.", "success")
     return redirect(url_for("catalog"))
+
+
+# Copy lifecycle: lost/withdrawn are terminal (no restore; a found copy
+# re-enters via Add copies). Marking a loaned copy lost is out of scope:
+# an on-loan copy must be returned first.
+COPY_LIFECYCLE_ACTIONS = {
+    "damage": ({"available"}, "damaged", "marked damaged and taken out of circulation"),
+    "repair": ({"damaged"}, "available", "repaired and back on the shelf"),
+    "lose": ({"available", "damaged"}, "lost", "marked lost; this copy cannot be restored here"),
+    "withdraw": ({"available", "damaged"}, "withdrawn", "withdrawn from the collection; this cannot be undone here"),
+}
+COPY_STATUS_LABELS = {
+    "available": "available",
+    "on_loan": "on loan",
+    "held": "held for pickup",
+    "damaged": "damaged",
+    "lost": "lost",
+    "withdrawn": "withdrawn",
+}
+
+
+@app.post("/catalog/<int:book_id>/copies/<int:copy_id>/lifecycle")
+@librarian_required
+def copy_lifecycle(book_id: int, copy_id: int):
+    db = get_db()
+    copy = db.execute(
+        """
+        SELECT c.id, c.book_id, c.accession_no, c.status,
+               m.name AS borrower
+        FROM copies c
+        LEFT JOIN loans l ON l.copy_id = c.id AND l.returned_on IS NULL
+        LEFT JOIN members m ON m.id = l.member_id
+        WHERE c.id = ? AND c.book_id = ?
+        """,
+        (copy_id, book_id),
+    ).fetchone()
+    if copy is None:
+        abort(404)
+
+    back = redirect(url_for("book_detail", book_id=book_id))
+    action = (request.form.get("action") or "").strip()
+    spec = COPY_LIFECYCLE_ACTIONS.get(action)
+    if spec is None:
+        flash("Lifecycle refused: unknown copy action.", "error")
+        return back
+    allowed_from, target, done_text = spec
+    accession = copy["accession_no"]
+    current = copy["status"]
+
+    if current == "on_loan":
+        who = f" to {copy['borrower']}" if copy["borrower"] else ""
+        flash(f"Lifecycle refused: copy {accession} is on loan{who}. "
+              "Return it first; a loaned copy cannot be marked damaged, lost, or withdrawn.", "error")
+        return back
+    if current == "held":
+        flash(f"Lifecycle refused: copy {accession} is held for pickup. "
+              "The holds desk path (collect or expire) owns this copy.", "error")
+        return back
+    if current in ("lost", "withdrawn"):
+        flash(f"Lifecycle refused: copy {accession} is {current} and out of "
+              "circulation. Lifecycle changes are closed for it.", "error")
+        return back
+    if current not in allowed_from:
+        flash(
+            f"Lifecycle refused: copy {accession} is already "
+            f"{COPY_STATUS_LABELS.get(current, current)}, so this action "
+            "does not apply.",
+            "error",
+        )
+        return back
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        changed = db.execute(
+            "UPDATE copies SET status = ?, status_changed_on = ?, "
+            "status_changed_by = ? WHERE id = ? AND status IN (%s)"
+            % ", ".join("?" for _ in allowed_from),
+            (target, date.today().isoformat(), g.user["username"], copy_id,
+             *sorted(allowed_from)),
+        )
+        if changed.rowcount != 1:
+            db.execute("ROLLBACK")
+            flash(
+                f"Lifecycle refused: copy {accession} changed just now; "
+                "reload the page and try again.",
+                "error",
+            )
+            return back
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        flash("Lifecycle refused: the database rejected the change.", "error")
+        return back
+
+    flash(f"Copy {accession} {done_text}.", "success")
+    return back
 
 
 # ---------------------------------------------------------------------------
@@ -3595,8 +3696,15 @@ def _borrow_impl():
         return back
 
     if copy["status"] not in ("available", "held"):
+        if copy["status"] == "on_loan":
+            reason = "is already on loan"
+        else:
+            reason = (
+                f"is {COPY_STATUS_LABELS.get(copy['status'], copy['status'])} "
+                "and out of circulation"
+            )
         flash(
-            f"Borrow refused: copy {copy['accession_no']} is already on loan.",
+            f"Borrow refused: copy {copy['accession_no']} {reason}.",
             "error",
         )
         return _refuse("borrow", copy_culprit, back_url)
@@ -3686,7 +3794,7 @@ def _borrow_impl():
         if changed.rowcount != 1:
             db.execute("ROLLBACK")
             flash(
-                f"Borrow refused: copy {copy['accession_no']} is already on loan.",
+                f"Borrow refused: copy {copy['accession_no']} is no longer available.",
                 "error",
             )
             return _refuse("borrow", copy_culprit, back_url)

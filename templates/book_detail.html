@@ -71,6 +71,8 @@
           <span class="set-op">−</span>
           <span>{{ held_labels|length }} held</span>
         {% endif %}
+        <span class="set-op">−</span>
+        <span>{{ unavailable_labels|length }} not available</span>
         <span class="set-op">=</span>
         <strong>{{ available_labels|length }} available</strong>
       </div>
@@ -88,7 +90,7 @@
           <h3 class="minor-title">On loan</h3>
           <div class="chip-row">
             {% for label in on_loan_labels %}<span class="chip amber mono">{{ label }}</span>{% else %}
-              <span class="muted small">All copies are on the shelf</span>
+              <span class="muted small">No copies on loan</span>
             {% endfor %}
           </div>
         </div>
@@ -99,6 +101,14 @@
               {% for label in held_labels %}<span class="chip mono">{{ label }}</span>{% endfor %}
             </div>
           </div>
+        {% endif %}
+        {% if unavailable_labels %}
+        <div>
+          <h3 class="minor-title">Not available</h3>
+          <div class="chip-row">
+            {% for label in unavailable_labels %}<span class="chip red mono">{{ label }}</span>{% endfor %}
+          </div>
+        </div>
         {% endif %}
       </div>
     </section>
@@ -230,8 +240,19 @@
                 <span class="badge green">Available</span>
               {% elif copy.status == "held" %}
                 <span class="badge navy">Held at desk</span>
-              {% else %}
+              {% elif copy.status == "on_loan" %}
                 <span class="badge amber">On loan</span>
+              {% elif copy.status == "damaged" %}
+                <span class="badge red">Damaged</span>
+              {% elif copy.status == "lost" %}
+                <span class="badge red">Lost</span>
+              {% elif copy.status == "withdrawn" %}
+                <span class="badge navy">Withdrawn</span>
+              {% else %}
+                <span class="badge navy">{{ copy.status }}</span>
+              {% endif %}
+              {% if copy.status_changed_on and copy.status in ("damaged", "lost", "withdrawn") %}
+                <small class="muted">since {{ copy.status_changed_on|datefmt }}</small>
               {% endif %}
             </td>
             {% if is_librarian %}
@@ -250,6 +271,19 @@
               {% if is_librarian and copy.status == "available" %}
                 <a class="btn small secondary"
                    href="{{ url_for('circulation', copy=copy.id) }}">Issue</a>
+              {% endif %}
+              {% if is_librarian and copy.status in ("available", "damaged", "on_loan") %}
+                <form class="inline-form" method="post"
+                      action="{{ url_for('copy_lifecycle', book_id=book.id, copy_id=copy.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  {% if copy.status == "damaged" %}
+                    <button class="btn small secondary" type="submit" name="action" value="repair" aria-label="Mark copy {{ copy.accession_no }} repaired">Mark repaired</button>
+                  {% else %}
+                    <button class="btn small secondary" type="submit" name="action" value="damage" aria-label="Mark copy {{ copy.accession_no }} damaged">Mark damaged</button>
+                  {% endif %}
+                  <button class="btn small secondary" type="submit" name="action" value="lose" aria-label="Mark copy {{ copy.accession_no }} lost">Mark lost</button>
+                  <button class="btn small secondary" type="submit" name="action" value="withdraw" aria-label="Withdraw copy {{ copy.accession_no }}">Withdraw</button>
+                </form>
               {% endif %}
             </td>
           </tr>

@@ -84,7 +84,7 @@ REPORTS = [
         "number": "01",
         "title": "Titles with no free copy",
         "requirement": "GROUP BY book_id · HAVING COUNT(available) = 0",
-        "note": "Every copy of these titles is currently checked out.",
+        "note": "No copy of these titles is currently available to borrow.",
         "sql": ZERO_AVAILABLE_SQL,
         "badge": None,
         "summary_sql": None,

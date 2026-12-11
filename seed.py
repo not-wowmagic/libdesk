@@ -41,7 +41,9 @@ CREATE TABLE copies (
     id           INTEGER PRIMARY KEY,
     book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     accession_no TEXT NOT NULL UNIQUE,
-    status       TEXT NOT NULL CHECK (status IN ('available', 'on_loan', 'held', 'damaged', 'lost', 'withdrawn'))
+    status       TEXT NOT NULL CHECK (status IN ('available', 'on_loan', 'held', 'damaged', 'lost', 'withdrawn')),
+    status_changed_on TEXT,
+    status_changed_by TEXT
 );
 
 CREATE TABLE members (

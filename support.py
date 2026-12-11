@@ -163,51 +163,81 @@ CORE_SCHEMA_STATEMENTS = (
     "CHECK (returned_on IS NULL OR returned_on >= borrowed_on))",
 )
 
-def dev_mode_enabled() -> bool:
-    """True only when LIBDESK_DEV is exactly ``1`` (demo mode)."""
-    return os.environ.get(DEV_ENV, "") == "1"
+# Full copies.status vocabulary once predecessors merge: base pair, 'held'
+# from #27, plus lifecycle states. Targeting the superset composes either
+# order (after #27 keeps 'held' rows; before it, #27's check no-ops).
+COPY_STATUSES = ("available", "on_loan", "held", "damaged", "lost", "withdrawn")
+COPY_LIFECYCLE_COLUMNS = ("status_changed_on", "status_changed_by")
 
 
-def _ensure_held_copy_status(conn: sqlite3.Connection) -> None:
-    """Let copies carry the full status superset, incl. 'held'.
+def _ensure_copy_lifecycle_statuses(conn: sqlite3.Connection) -> None:
+    """Widen copies.status and add lifecycle stamps, preserving every row.
 
-    Older databases were seeded with a CHECK that only allows 'available'
-    and 'on_loan', which SQLite cannot alter in place, so rebuild the
-    copies table once with the wider CHECK (the superset later lifecycle
-    statuses must survive in). Idempotent: a database whose copies CHECK
-    already mentions 'damaged' is left untouched.
+    SQLite cannot alter a CHECK in place, so rebuild once with the full
+    vocabulary. Idempotent: a complete CHECK + both stamp columns no-ops
+    (fresh seeded databases take this path).
     """
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'copies'"
     ).fetchone()
-    if row is None or "'damaged'" in (row[0] or ""):
+    if row is None:
         return
-    # FK toggling requires being outside a transaction, and an
-    # executescript here would commit a caller's open transaction
-    # (seed.py / SAVEPOINT callers rely on theirs staying open). Inside
-    # a caller transaction, defer: the next autocommit ensure rebuilds.
-    if conn.in_transaction:
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(copies)")}
+    sql_text = row[0] or ""
+    if all(f"'{s}'" in sql_text for s in COPY_STATUSES) and all(
+        c in columns for c in COPY_LIFECYCLE_COLUMNS
+    ):
         return
-    fk_was_on = conn.execute("PRAGMA foreign_keys").fetchone()[0]
-    conn.executescript(
-        f"""
-        PRAGMA foreign_keys = OFF;
-        BEGIN;
-        CREATE TABLE copies_new (
-            id           INTEGER PRIMARY KEY,
-            book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-            accession_no TEXT NOT NULL UNIQUE,
-            status       TEXT NOT NULL CHECK (status IN ('available', 'on_loan', 'held', 'damaged', 'lost', 'withdrawn'))
-        );
-        INSERT INTO copies_new (id, book_id, accession_no, status)
-            SELECT id, book_id, accession_no, status FROM copies;
-        DROP TABLE copies;
-        ALTER TABLE copies_new RENAME TO copies;
-        CREATE INDEX IF NOT EXISTS idx_copies_book_id ON copies(book_id);
-        COMMIT;
-        PRAGMA foreign_keys = {'ON' if fk_was_on else 'OFF'};
-        """
+    stamp_select = ", ".join(
+        f"{c}" if c in columns else "NULL" for c in COPY_LIFECYCLE_COLUMNS
     )
+    status_list = ", ".join(f"'{s}'" for s in COPY_STATUSES)
+    statements = (
+        "CREATE TABLE copies_new (id INTEGER PRIMARY KEY, "
+        "book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, "
+        "accession_no TEXT NOT NULL UNIQUE, "
+        f"status TEXT NOT NULL CHECK (status IN ({status_list})), "
+        "status_changed_on TEXT, status_changed_by TEXT)",
+        "INSERT INTO copies_new (id, book_id, accession_no, status, "
+        f"status_changed_on, status_changed_by) SELECT id, book_id, "
+        f"accession_no, status, {stamp_select} FROM copies",
+        "DROP TABLE copies",
+        "ALTER TABLE copies_new RENAME TO copies",
+        "CREATE INDEX IF NOT EXISTS idx_copies_book_id ON copies(book_id)",
+    )
+    # Per-statement, never executescript(): that implicitly COMMITs a
+    # caller-owned transaction (seed.py / PR #12's savepoint contract).
+    # Inside a caller transaction, rebuild under a savepoint instead; FK
+    # toggling is a no-op there, so a referencing-rows failure rolls back
+    # to the savepoint and leaves the caller's transaction intact.
+    if conn.in_transaction:
+        conn.execute("SAVEPOINT libdesk_copy_lifecycle")
+        try:
+            for statement in statements:
+                conn.execute(statement)
+        except BaseException:
+            conn.execute("ROLLBACK TO libdesk_copy_lifecycle")
+            conn.execute("RELEASE libdesk_copy_lifecycle")
+            raise
+        conn.execute("RELEASE libdesk_copy_lifecycle")
+        return
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in statements:
+                conn.execute(statement)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
+
+def dev_mode_enabled() -> bool:
+    """True only when LIBDESK_DEV is exactly ``1`` (demo mode)."""
+    return os.environ.get(DEV_ENV, "") == "1"
 
 
 def bootstrap_credentials() -> tuple[str, str, str] | None:
@@ -505,4 +535,4 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
     """
     _run_migrations(conn)
     _ensure_support_defaults(conn)
-    _ensure_held_copy_status(conn)
+    _ensure_copy_lifecycle_statuses(conn)

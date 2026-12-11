@@ -34,6 +34,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import app as app_module
 import libdesk_math as dm
 import seed
+import support
 from support import ensure_support_schema
 from reports import (
     BONUS_JOIN_SQL,
@@ -212,7 +213,7 @@ def main() -> int:
                 ).fetchone()[0]
                 if not (
                     on_loan <= owned
-                    and available == owned - on_loan
+                    and available.isdisjoint(on_loan)
                     and available == sql_available
                     and len(available) == sql_count
                 ):
@@ -7837,7 +7838,8 @@ def main() -> int:
                          f"978NASTY{offset + 2}", "Nasty"),
                     )
                 conn.execute(
-                    "INSERT INTO copies VALUES (9001, 9001, 'A9001', 'available')"
+                    "INSERT INTO copies (id, book_id, accession_no, status) "
+                    "VALUES (9001, 9001, 'A9001', 'available')"
                 )
                 conn.execute(
                     "INSERT INTO members VALUES (9001, ?, ?, ?)",
@@ -7851,7 +7853,8 @@ def main() -> int:
                 # Report 01 (titles with no free copy) must also neutralize
                 # the formula-led title of book 9002.
                 conn.execute(
-                    "INSERT INTO copies VALUES (9002, 9002, 'A9002', 'on_loan')"
+                    "INSERT INTO copies (id, book_id, accession_no, status) "
+                    "VALUES (9002, 9002, 'A9002', 'on_loan')"
                 )
                 conn.execute(
                     "INSERT INTO loans (id, copy_id, member_id, borrowed_on,"
@@ -8412,6 +8415,380 @@ def main() -> int:
                 not problems,
                 "; ".join(problems[:3]) or "anon->login, student refused, librarian tokenless/wrong-token 400 on both kinds, zero delta",
             )
+
+        # ------------------------------------------------------------------
+        # Copy lifecycle: damage / repair / lose / withdraw
+        #
+        # Semantics under test: lost and withdrawn are terminal (no restore
+        # action exists); double-marking the same state is refused, not a
+        # no-op; an on-loan copy refuses every lifecycle action (return it
+        # first). Fixture book FX is built once, lazily, on this seeded DB.
+        # ------------------------------------------------------------------
+        fx = {}
+
+        def _lifecycle_fixture():
+            if "error" in fx:
+                raise fx["error"]
+            if fx:
+                return fx
+            try:
+                return _build_lifecycle_fixture()
+            except Exception as exc:  # every lifecycle record fails the same way
+                fx["error"] = exc
+                raise
+
+        def _build_lifecycle_fixture():
+            book_id = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM books"
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO books (id, title, author, isbn, category) "
+                "VALUES (?, 'Lifecycle Fixture', 'Check Fixture', "
+                "'9780000099999', 'Fixtures')",
+                (book_id,),
+            )
+            copies = {}
+            for n in range(1, 9):
+                status = {6: "on_loan", 7: "held", 8: "damaged"}.get(n, "available")
+                conn.execute(
+                    "INSERT INTO copies (id, book_id, accession_no, status) "
+                    "VALUES (?, ?, ?, ?)",
+                    (9000 + n, book_id, f"A900{n}", status),
+                )
+                copies[n] = 9000 + n
+            # Member 25 holds copy 6; members 23/24 returned copies 2/3 in
+            # the past, so shortage demand for this title is exactly 3.
+            conn.execute(
+                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+                "VALUES (?, 25, date('now', '-14 days'), date('now'), NULL)",
+                (copies[6],),
+            )
+            for n, member_id in ((2, 23), (3, 24)):
+                conn.execute(
+                    "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+                    "VALUES (?, ?, date('now', '-90 days'), date('now', '-76 days'), "
+                    "date('now', '-80 days'))",
+                    (copies[n], member_id),
+                )
+            fx.update(book_id=book_id, copies=copies)
+            return fx
+
+        def _copy_status(copy_id):
+            return conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()[0]
+
+        def _lifecycle_token(book_id):
+            text = client.get(f"/catalog/{book_id}").get_data(as_text=True)
+            marker = 'name="csrf_token" value="'
+            start = text.find(marker)
+            if start < 0:
+                return ""
+            return text[start + len(marker):].split('"', 1)[0]
+
+        def _lifecycle(book_id, copy_id, action, token="__get__", follow=True):
+            if token == "__get__":
+                token = _lifecycle_token(book_id)
+            data = {"action": action}
+            if token is not None:
+                data["csrf_token"] = token
+            return client.post(
+                f"/catalog/{book_id}/copies/{copy_id}/lifecycle",
+                data=data,
+                follow_redirects=follow,
+            )
+
+        def test_lifecycle_damage_repair():
+            f = _lifecycle_fixture()
+            copy_id = f["copies"][1]
+            page = _lifecycle(f["book_id"], copy_id, "damage")
+            text = page.get_data(as_text=True)
+            stamps = conn.execute(
+                "SELECT status_changed_on = date('now', 'localtime'), "
+                "status_changed_by FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()
+            ok = (
+                page.status_code == 200
+                and _copy_status(copy_id) == "damaged"
+                and "marked damaged" in text
+                and stamps[0] == 1 and stamps[1] == "librarian"
+            )
+            # Double-marking is refused, not a silent no-op.
+            page2 = _lifecycle(f["book_id"], copy_id, "damage")
+            ok = ok and _copy_status(copy_id) == "damaged" \
+                and "refused" in page2.get_data(as_text=True).lower()
+            page3 = _lifecycle(f["book_id"], copy_id, "repair")
+            ok = ok and _copy_status(copy_id) == "available" \
+                and "repaired" in page3.get_data(as_text=True)
+            page4 = _lifecycle(f["book_id"], copy_id, "repair")
+            ok = ok and _copy_status(copy_id) == "available" \
+                and "refused" in page4.get_data(as_text=True).lower()
+            return ok, "available->damaged (stamped by librarian) ->repair->available; repeats refused"
+
+        def test_lifecycle_lose_withdraw():
+            f = _lifecycle_fixture()
+            c = f["copies"]
+            _lifecycle(f["book_id"], c[2], "damage")
+            page = _lifecycle(f["book_id"], c[2], "lose")
+            ok = _copy_status(c[2]) == "lost" and "marked lost" in page.get_data(as_text=True)
+            page = _lifecycle(f["book_id"], c[3], "lose")
+            ok = ok and _copy_status(c[3]) == "lost" \
+                and "marked lost" in page.get_data(as_text=True)
+            page = _lifecycle(f["book_id"], c[4], "withdraw")
+            ok = ok and _copy_status(c[4]) == "withdrawn" \
+                and "withdrawn from the collection" in page.get_data(as_text=True)
+            _lifecycle(f["book_id"], c[5], "damage")
+            page = _lifecycle(f["book_id"], c[5], "withdraw")
+            ok = ok and _copy_status(c[5]) == "withdrawn" \
+                and "withdrawn from the collection" in page.get_data(as_text=True)
+            return ok, "lose from available/damaged, withdraw from available/damaged"
+
+        def test_lifecycle_on_loan_refusals():
+            f = _lifecycle_fixture()
+            copy_id = f["copies"][6]
+            ok = True
+            for action in ("damage", "repair", "lose", "withdraw"):
+                page = _lifecycle(f["book_id"], copy_id, action)
+                text = page.get_data(as_text=True).lower()
+                ok = ok and _copy_status(copy_id) == "on_loan" \
+                    and "refused" in text and "on loan" in text \
+                    and "return it first" in text
+            return ok, "every lifecycle action on an on-loan copy refused, no mutation"
+
+        def test_lifecycle_terminal_and_held():
+            f = _lifecycle_fixture()
+            c = f["copies"]
+            ok = True
+            for copy_id, action in (
+                (c[3], "damage"), (c[3], "repair"), (c[3], "restore"),
+                (c[4], "lose"), (c[4], "repair"),
+            ):
+                page = _lifecycle(f["book_id"], copy_id, action)
+                ok = ok and "refused" in page.get_data(as_text=True).lower()
+            ok = ok and _copy_status(c[3]) == "lost" \
+                and _copy_status(c[4]) == "withdrawn"
+            page = _lifecycle(f["book_id"], c[7], "damage")
+            text = page.get_data(as_text=True).lower()
+            ok = ok and _copy_status(c[7]) == "held" and "refused" in text \
+                and "held" in text
+            return ok, "lost/withdrawn terminal (incl. bogus restore), held refused"
+
+        def test_lifecycle_borrow_refused():
+            f = _lifecycle_fixture()
+            c = f["copies"]
+            member_id = conn.execute(
+                "SELECT id FROM members WHERE id NOT IN "
+                "(SELECT member_id FROM loans WHERE copy_id IN "
+                f"({c[2]}, {c[4]}, {c[8]})) "
+                # Loan-limit eligible only, else a limit refusal (merged
+                # ahead) would mask the copy-status refusal asserted here.
+                "AND NOT EXISTS (SELECT 1 FROM loans lo WHERE lo.member_id = members.id "
+                "AND lo.returned_on IS NULL AND lo.due_on < date('now', 'localtime')) "
+                "AND (SELECT COUNT(*) FROM loans la WHERE la.member_id = members.id "
+                "AND la.returned_on IS NULL) < 5 "
+                "AND NOT EXISTS (SELECT 1 FROM fines f WHERE f.member_id = members.id "
+                "AND f.assessed_cents > COALESCE((SELECT SUM(t.amount_cents) "
+                "FROM fine_transactions t WHERE t.fine_id = f.id), 0)) "
+                "ORDER BY id LIMIT 1"
+            ).fetchone()[0]
+            ok = True
+            for copy_id, word in ((c[8], "damaged"), (c[2], "lost"), (c[4], "withdrawn")):
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE copy_id = ? "
+                    "AND returned_on IS NULL", (copy_id,),
+                ).fetchone()[0]
+                page = csrf_post(
+                    client, "/borrow",
+                    {"member_id": member_id, "copy_id": copy_id, "days": 14},
+                )
+                text = page.get_data(as_text=True).lower()
+                after = conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE copy_id = ? "
+                    "AND returned_on IS NULL", (copy_id,),
+                ).fetchone()[0]
+                ok = ok and "refused" in text and word in text and after == before
+            return ok, "borrowing damaged/lost/withdrawn fixture copies refused"
+
+        def test_lifecycle_counts_honest():
+            f = _lifecycle_fixture()
+            c = f["copies"]
+            sql_available = conn.execute(
+                "SELECT COUNT(*) FROM copies WHERE book_id = ? AND status = 'available'",
+                (f["book_id"],),
+            ).fetchone()[0]
+            _, _, dm_available = dm.available_copies(conn, f["book_id"])
+            catalog_row = [
+                r for r in app_module.catalog_rows(conn, "9780000099999")
+                if r["id"] == f["book_id"]
+            ][0]
+            detail = client.get(f"/catalog/{f['book_id']}").get_data(as_text=True)
+            shortage = [
+                case for case in dm.shortage_cases(conn)["cases"]
+                if case["book_id"] == f["book_id"]
+            ]
+            ok = (
+                sql_available == 1
+                and len(dm_available) == 1 and dm_available == {c[1]}
+                and catalog_row["available"] == 1 and catalog_row["owned"] == 8
+                and "1 available" in detail
+                and ">Damaged<" in detail and ">Lost<" in detail
+                and ">Withdrawn<" in detail
+                and len(shortage) == 1
+                and shortage[0]["demand"] == 3
+                and shortage[0]["available"] == 1
+                and shortage[0]["shortfall"] == 2
+            )
+            # Dashboard spot-check: damaging the last free copy drops the
+            # global available count by one; copies total is unchanged.
+            before = app_module.dashboard_stats(conn)
+            _lifecycle(f["book_id"], c[1], "damage")
+            mid = app_module.dashboard_stats(conn)
+            _lifecycle(f["book_id"], c[1], "repair")
+            after = app_module.dashboard_stats(conn)
+            ok = ok and mid["available"] == before["available"] - 1 \
+                and mid["copies"] == before["copies"] \
+                and after["available"] == before["available"]
+            return ok, "book detail/catalog/dashboard/shortage counts exclude lifecycle copies"
+
+        def test_lifecycle_authz():
+            f = _lifecycle_fixture()
+            copy_id = f["copies"][1]
+            ok = True
+            try:
+                app_module.app.config["TESTING"] = False
+                csrf_post(client, "/logout", {})
+                client.post(
+                    "/login",
+                    data={
+                        "username": "student",
+                        "password": "student123",
+                        "csrf_token": fetch_csrf_token(client, "/login"),
+                    },
+                    follow_redirects=True,
+                )
+                client.get(f"/catalog/{f['book_id']}")
+                with client.session_transaction() as sess:
+                    token = sess.get("_csrf_token", "")
+                page = _lifecycle(f["book_id"], copy_id, "damage", token=token, follow=False)
+                # librarian_required bounces students to the dashboard ("/").
+                ok = ok and page.status_code == 302 \
+                    and (page.headers.get("Location") or "").split("?")[0] in ("", "/") \
+                    and _copy_status(copy_id) == "available"
+                csrf_post(client, "/logout", {})
+                page = _lifecycle(
+                    f["book_id"], copy_id, "damage",
+                    token=fetch_csrf_token(client, "/login"), follow=False,
+                )
+                ok = ok and page.status_code == 302 \
+                    and "login" in (page.headers.get("Location") or "") \
+                    and _copy_status(copy_id) == "available"
+            finally:
+                app_module.app.config["TESTING"] = True
+            # Tokenless librarian POST: 400, no mutation.
+            _lifecycle_token(f["book_id"])
+            page = _lifecycle(f["book_id"], copy_id, "damage", token=None, follow=False)
+            ok = page.status_code == 400 and _copy_status(copy_id) == "available"
+            return ok, "student refused, anon redirected, tokenless POST is 400"
+
+        def test_lifecycle_migration():
+            # Distinct filename: PR-12's legacy-DB record owns "legacy.db".
+            legacy_path = Path(temp_dir) / "legacy-lifecycle.db"
+            lconn = sqlite3.connect(legacy_path)
+            lconn.executescript(
+                """
+                CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                    author TEXT NOT NULL, isbn TEXT NOT NULL UNIQUE, category TEXT NOT NULL);
+                CREATE TABLE copies (id INTEGER PRIMARY KEY,
+                    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                    accession_no TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL CHECK (status IN ('available', 'on_loan')));
+                CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                    course TEXT NOT NULL,
+                    year_level INTEGER NOT NULL CHECK (year_level BETWEEN 1 AND 4));
+                CREATE TABLE loans (id INTEGER PRIMARY KEY,
+                    copy_id INTEGER NOT NULL REFERENCES copies(id),
+                    member_id INTEGER NOT NULL REFERENCES members(id),
+                    borrowed_on TEXT NOT NULL, due_on TEXT NOT NULL, returned_on TEXT,
+                    CHECK (due_on >= borrowed_on),
+                    CHECK (returned_on IS NULL OR returned_on >= borrowed_on));
+                INSERT INTO books VALUES (1, 'Legacy Title', 'Legacy Author', '9780000000001', 'Legacy');
+                INSERT INTO copies VALUES (1, 1, 'L0001', 'available');
+                INSERT INTO copies VALUES (2, 1, 'L0002', 'on_loan');
+                INSERT INTO copies VALUES (3, 1, 'L0003', 'available');
+                INSERT INTO members VALUES (1, 'Legacy Member', 'BS CS', 2);
+                INSERT INTO loans VALUES (1, 2, 1, '2026-01-01', '2026-01-15', NULL);
+                INSERT INTO loans VALUES (2, 1, 1, '2025-01-01', '2025-01-15', '2025-01-10');
+                """
+            )
+            lconn.commit()
+            lconn.close()
+            mconn = sqlite3.connect(legacy_path, isolation_level=None)
+            try:
+                mconn.row_factory = sqlite3.Row
+                mconn.execute("PRAGMA foreign_keys = ON")
+                support.ensure_support_schema(mconn)
+                sql_text = mconn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='copies'"
+                ).fetchone()[0].lower()
+                preserved = (
+                    mconn.execute("SELECT COUNT(*) FROM copies").fetchone()[0] == 3
+                    and mconn.execute("SELECT COUNT(*) FROM loans").fetchone()[0] == 2
+                    and mconn.execute("SELECT status FROM copies WHERE id = 2").fetchone()[0] == "on_loan"
+                    and mconn.execute("PRAGMA foreign_key_check").fetchone() is None
+                )
+                mconn.execute("UPDATE copies SET status = 'damaged' WHERE id = 1")
+                widened = all(
+                    f"'{s}'" in sql_text
+                    for s in ("available", "on_loan", "held", "damaged", "lost", "withdrawn")
+                )
+                support.ensure_support_schema(mconn)  # idempotent second pass
+                still = mconn.execute("SELECT COUNT(*) FROM copies").fetchone()[0] == 3
+            finally:
+                mconn.close()
+            fresh_path = Path(temp_dir) / "fresh.db"
+            seed.seed_database(fresh_path, verbose=False)
+            fconn = sqlite3.connect(fresh_path, isolation_level=None)
+            try:
+                status_counts = dict(fconn.execute(
+                    "SELECT status, COUNT(*) FROM copies GROUP BY status"
+                ).fetchall())
+            finally:
+                fconn.close()
+            # Nested-transaction contract (sol-loop S1): the rebuild must
+            # never commit a caller's open transaction out from under them.
+            nested_path = Path(temp_dir) / "legacy-nested.db"
+            nconn = sqlite3.connect(nested_path)
+            try:
+                nconn.executescript(
+                    """
+                    CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                        author TEXT NOT NULL, isbn TEXT NOT NULL UNIQUE, category TEXT NOT NULL);
+                    CREATE TABLE copies (id INTEGER PRIMARY KEY,
+                        book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                        accession_no TEXT NOT NULL UNIQUE,
+                        status TEXT NOT NULL CHECK (status IN ('available', 'on_loan')));
+                    INSERT INTO books VALUES (1, 'Nested', 'N', '9780000000002', 'N');
+                    INSERT INTO copies VALUES (1, 1, 'N0001', 'available');
+                    """
+                )
+                nconn.commit()
+                nconn.execute(
+                    "INSERT INTO books VALUES (2, 'Caller Row', 'C', '9780000000003', 'C')"
+                )
+                nested_ok = nconn.in_transaction
+                support._ensure_copy_lifecycle_statuses(nconn)
+                nested_ok = nested_ok and nconn.in_transaction
+                nconn.rollback()
+                nested_sql = nconn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='copies'"
+                ).fetchone()[0].lower()
+                nested_ok = nested_ok and "'damaged'" not in nested_sql \
+                    and nconn.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 1
+            finally:
+                nconn.close()
+            ok = preserved and widened and still and nested_ok \
+                and status_counts == {"available": 62, "on_loan": 28}
+            return ok, "legacy CHECK rebuilt preserving copies/loans; seeded status counts unchanged; caller txn intact"
 
         # ------------------------------------------------------------------
         # Run the checks
@@ -9296,6 +9673,14 @@ def main() -> int:
         run_test("CSV import: blank lines skipped", test_import_blank_lines_skipped)
         run_test("CSV import: export-format files re-import (round-trip)", test_import_export_format_round_trip)
         run_test("CSV import: anon/student/tokenless authz on both kinds", test_import_authz)
+        run_test("lifecycle: damage and repair round-trip", test_lifecycle_damage_repair)
+        run_test("lifecycle: lose and withdraw from allowed states", test_lifecycle_lose_withdraw)
+        run_test("lifecycle: on-loan refusals", test_lifecycle_on_loan_refusals)
+        run_test("lifecycle: lost/withdrawn terminal, held refused", test_lifecycle_terminal_and_held)
+        run_test("lifecycle: borrowing damaged/lost/withdrawn refused", test_lifecycle_borrow_refused)
+        run_test("lifecycle: availability counts honest", test_lifecycle_counts_honest)
+        run_test("lifecycle: student/anon/tokenless refused", test_lifecycle_authz)
+        run_test("lifecycle: legacy migration preserves rows", test_lifecycle_migration)
 
         conn.close()
 
