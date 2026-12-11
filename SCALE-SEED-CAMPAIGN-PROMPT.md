@@ -525,8 +525,11 @@ numbers live here.
   (`d2dff3c`, Merge PR #37).
 - Base verification (untouched tree): `python check.py` ->
   224/224 passed, 0 failed.
-- PR: pending (number/link filled when opened; merge commit reported
-  in the final answer to the lead, per S1 brief -- no post-merge push).
+- PR: [#38 Add seed generator core and scale profiles](https://github.com/not-wowmagic/libdesk/pull/38)
+  (sol-loop: 3 rounds, session-default model, APPROVE; round-1 blocker
+  surname-key mismatch and all shoulds/nits fixed with regression
+  assertions). Merge commit: reported in the final answer to the lead,
+  per S1 brief -- no post-merge push to main outside a PR.
 - Decision D-S1-0 (campaign file): prompt text retrieved verbatim via
   session messages (`ses_d9ac6a84effeTaRvSAqQxZFDUy`, first user
   message); the trailing execution instruction ("Execute PR-S1
