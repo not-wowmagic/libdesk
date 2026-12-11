@@ -2137,7 +2137,10 @@ def main() -> int:
                 f"{'Invalid username or password.' in text}",
             )
 
-        def test_bootstrap_first_librarian():
+        def test_bootstrap_first_admin():
+            # Decision 7 case table: zero admins (librarians may exist)
+            # plus a usable password creates one admin; every no-op case
+            # asserts exact rows/hashes, never a weaker claim.
             absent_rows = _fresh_user_rows(
                 "boot-absent.db",
                 {
@@ -2160,21 +2163,19 @@ def main() -> int:
                     "LIBDESK_DEV": None,
                     "LIBDESK_BOOTSTRAP_PASSWORD": "bootstrap-check-pass-1",
                     "LIBDESK_BOOTSTRAP_USERNAME": "chief",
-                    "LIBDESK_BOOTSTRAP_DISPLAY_NAME": "Chief Librarian",
+                    "LIBDESK_BOOTSTRAP_DISPLAY_NAME": "Chief Admin",
                 },
             )
-            # Idempotency: re-running ensure on the same DB with a
-            # DIFFERENT bootstrap password must not overwrite the hash.
-            from support import ensure_support_schema
-
+            # Admin-exists no-op: rerunning with a DIFFERENT password
+            # and username must keep exactly the chief admin row/hash.
             saved = _save_gate_env()
             try:
                 os.environ.pop("LIBDESK_DEV", None)
                 os.environ["LIBDESK_BOOTSTRAP_PASSWORD"] = (
                     "bootstrap-check-pass-2"
                 )
-                os.environ["LIBDESK_BOOTSTRAP_USERNAME"] = "chief"
-                os.environ["LIBDESK_BOOTSTRAP_DISPLAY_NAME"] = "Chief Librarian"
+                os.environ["LIBDESK_BOOTSTRAP_USERNAME"] = "other-admin"
+                os.environ["LIBDESK_BOOTSTRAP_DISPLAY_NAME"] = "Other Admin"
                 conn_boot = sqlite3.connect(Path(temp_dir) / "boot-created.db")
                 try:
                     ensure_support_schema(conn_boot)
@@ -2188,11 +2189,85 @@ def main() -> int:
             finally:
                 _restore_gate_env(saved)
 
+            def _boot_steps(filename, steps):
+                """User rows after each env step on one throwaway DB."""
+                snapshots = []
+                for env in steps:
+                    step_saved = _save_gate_env()
+                    try:
+                        for key, value in env.items():
+                            if value is None:
+                                os.environ.pop(key, None)
+                            else:
+                                os.environ[key] = value
+                        conn_b = sqlite3.connect(Path(temp_dir) / filename)
+                        try:
+                            ensure_support_schema(conn_b)
+                            conn_b.commit()
+                            snapshots.append(
+                                conn_b.execute(
+                                    "SELECT username, role, password_hash, "
+                                    "display_name FROM users ORDER BY id"
+                                ).fetchall()
+                            )
+                        finally:
+                            conn_b.close()
+                    finally:
+                        _restore_gate_env(step_saved)
+                return snapshots
+
+            dev_step = {
+                "LIBDESK_DEV": "1",
+                "LIBDESK_BOOTSTRAP_PASSWORD": None,
+                "LIBDESK_BOOTSTRAP_USERNAME": None,
+                "LIBDESK_BOOTSTRAP_DISPLAY_NAME": None,
+            }
+            # Librarians exist, zero admins: valid password creates the
+            # admin and leaves the dev rows byte-identical.
+            lib_steps = _boot_steps(
+                "boot-lib.db",
+                [
+                    dev_step,
+                    {
+                        "LIBDESK_DEV": None,
+                        "LIBDESK_BOOTSTRAP_PASSWORD": "bootstrap-check-pass-3",
+                        "LIBDESK_BOOTSTRAP_USERNAME": "chief",
+                        "LIBDESK_BOOTSTRAP_DISPLAY_NAME": "Chief Admin",
+                    },
+                ],
+            )
+            # Username collisions (default "librarian", then "student"):
+            # nothing created, no existing hash overwritten.
+            collide_default = _boot_steps(
+                "boot-collide.db",
+                [
+                    dev_step,
+                    {
+                        "LIBDESK_DEV": None,
+                        "LIBDESK_BOOTSTRAP_PASSWORD": "bootstrap-check-pass-3",
+                        "LIBDESK_BOOTSTRAP_USERNAME": None,
+                        "LIBDESK_BOOTSTRAP_DISPLAY_NAME": None,
+                    },
+                ],
+            )
+            collide_custom = _boot_steps(
+                "boot-collide2.db",
+                [
+                    dev_step,
+                    {
+                        "LIBDESK_DEV": None,
+                        "LIBDESK_BOOTSTRAP_PASSWORD": "bootstrap-check-pass-3",
+                        "LIBDESK_BOOTSTRAP_USERNAME": "student",
+                        "LIBDESK_BOOTSTRAP_DISPLAY_NAME": "Chief Admin",
+                    },
+                ],
+            )
+
             created_ok = (
                 len(created) == 1
                 and created[0][0] == "chief"
-                and created[0][1] == "librarian"
-                and created[0][3] == "Chief Librarian"
+                and created[0][1] == "admin"
+                and created[0][3] == "Chief Admin"
                 and check_password_hash(
                     created[0][2], "bootstrap-check-pass-1"
                 )
@@ -2200,25 +2275,53 @@ def main() -> int:
                     created[0][2], "wrong-password-xyz"
                 )
             )
-            idempotent_ok = (
+            admin_noop_ok = (
                 len(rerun_rows) == 1
+                and rerun_rows[0][0] == "chief"
+                and rerun_rows[0][1] == "admin"
                 and rerun_rows[0][2] == created[0][2]
                 and not check_password_hash(
                     rerun_rows[0][2], "bootstrap-check-pass-2"
                 )
             ) if created and rerun_rows else False
+            lib_ok = (
+                len(lib_steps) == 2
+                and len(lib_steps[0]) == 2
+                and lib_steps[1][:2] == lib_steps[0]
+                and len(lib_steps[1]) == 3
+                and lib_steps[1][2][0] == "chief"
+                and lib_steps[1][2][1] == "admin"
+                and lib_steps[1][2][3] == "Chief Admin"
+                and check_password_hash(
+                    lib_steps[1][2][2], "bootstrap-check-pass-3"
+                )
+            )
+            collide_ok = (
+                len(collide_default) == 2
+                and collide_default[1] == collide_default[0]
+                and len(collide_custom) == 2
+                and collide_custom[1] == collide_custom[0]
+                and not any(
+                    row[1] == "admin"
+                    for rows in collide_default + collide_custom
+                    for row in rows
+                )
+            )
             ok = (
                 absent_rows == []
                 and short_rows == []
                 and created_ok
-                and idempotent_ok
+                and admin_noop_ok
+                and lib_ok
+                and collide_ok
             )
             return (
                 ok,
-                f"absent password users={[r[0] for r in absent_rows]}; "
-                f"short password users={[r[0] for r in short_rows]}; "
-                f"bootstrap users={[r[0] for r in created]}; rerun keeps "
-                f"original password={idempotent_ok}",
+                f"absent={[r[0] for r in absent_rows]} short="
+                f"{[r[0] for r in short_rows]} created="
+                f"{[(r[0], r[1]) for r in created]} admin_noop="
+                f"{admin_noop_ok} librarians_exist_admin_created={lib_ok} "
+                f"collisions_noop={collide_ok}",
             )
 
         def test_local_startup_refuses_nondeven_seeding():
@@ -5566,7 +5669,7 @@ def main() -> int:
                     },
                 )
                 librarian_ok = (
-                    "librarian accounts are not removed"
+                    "staff accounts are not removed"
                     in librarian_try.get_data(as_text=True)
                     and "student portal accounts only"
                     in librarian_reset.get_data(as_text=True)
@@ -9803,8 +9906,8 @@ def main() -> int:
             test_demo_credentials_rejected_nondeven,
         )
         run_test(
-            "first-librarian env bootstrap is idempotent and opt-in",
-            test_bootstrap_first_librarian,
+            "bootstrap env creates first admin iff zero admins (Decision 7)",
+            test_bootstrap_first_admin,
         )
         run_test(
             "local startup refuses non-dev demo seeding; Vercel entrypoint seeds no accounts",
@@ -10611,6 +10714,670 @@ def main() -> int:
         run_test("PR-S1 seed_books loader/validator fixtures", test_s1_seed_books_validator)
         run_test("PR-S1 profile selection + non-dev zero demo users", test_s1_profile_selection)
         run_test("PR-S1 name pools, generators, taxonomy, FULL constants", test_s1_pools_generators_constants)
+
+        # ------------------------------------------------------------------
+        # PR-S2: migration v4 round-trip + rollback, route x role matrix
+        # ------------------------------------------------------------------
+        _V3_TABLES = (
+            "books", "copies", "members", "loans", "users", "settings",
+            "holds", "fines", "fine_transactions", "notifications",
+            "announcements", "audit_events",
+        )
+
+        def _make_v3_fixture(filename, *, malformed_users=False):
+            """Hand-built v3 DB (two-role CHECK), all support tables full."""
+            from support import MigrationError as _MigErr  # noqa: F401
+
+            path = Path(temp_dir) / filename
+            conn_v = sqlite3.connect(path, isolation_level=None)
+            conn_v.execute("PRAGMA foreign_keys = ON")
+            if malformed_users:
+                users_ddl = (
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, "
+                    "username TEXT NOT NULL, "
+                    "role TEXT NOT NULL CHECK (role IN "
+                    "('librarian', 'student')), "
+                    "member_id INTEGER REFERENCES members(id) "
+                    "ON DELETE SET NULL, display_name TEXT NOT NULL);"
+                )
+            else:
+                users_ddl = (
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, "
+                    "username TEXT NOT NULL UNIQUE, "
+                    "password_hash TEXT NOT NULL, "
+                    "role TEXT NOT NULL CHECK (role IN "
+                    "('librarian', 'student')), "
+                    "member_id INTEGER REFERENCES members(id) "
+                    "ON DELETE SET NULL, display_name TEXT NOT NULL);"
+                )
+            conn_v.executescript(
+                """
+                CREATE TABLE books (id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL, author TEXT NOT NULL,
+                    isbn TEXT NOT NULL UNIQUE, category TEXT NOT NULL);
+                CREATE TABLE copies (id INTEGER PRIMARY KEY,
+                    book_id INTEGER NOT NULL REFERENCES books(id)
+                        ON DELETE CASCADE,
+                    accession_no TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL CHECK (status IN ('available',
+                        'on_loan', 'held', 'damaged', 'lost', 'withdrawn')),
+                    status_changed_on TEXT, status_changed_by TEXT);
+                CREATE TABLE members (id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL, course TEXT NOT NULL,
+                    year_level INTEGER NOT NULL
+                        CHECK (year_level BETWEEN 1 AND 4));
+                CREATE TABLE loans (id INTEGER PRIMARY KEY,
+                    copy_id INTEGER NOT NULL REFERENCES copies(id),
+                    member_id INTEGER NOT NULL REFERENCES members(id),
+                    borrowed_on TEXT NOT NULL, due_on TEXT NOT NULL,
+                    returned_on TEXT,
+                    renewal_count INTEGER NOT NULL DEFAULT 0,
+                    CHECK (due_on >= borrowed_on),
+                    CHECK (returned_on IS NULL
+                        OR returned_on >= borrowed_on));
+                CREATE TABLE settings (key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL);
+                CREATE TABLE holds (id INTEGER PRIMARY KEY,
+                    member_id INTEGER NOT NULL REFERENCES members(id),
+                    book_id INTEGER NOT NULL REFERENCES books(id),
+                    copy_id INTEGER REFERENCES copies(id),
+                    status TEXT NOT NULL CHECK (status IN ('queued',
+                        'ready', 'fulfilled', 'expired', 'cancelled')),
+                    placed_on TEXT NOT NULL, ready_on TEXT,
+                    expires_on TEXT);
+                CREATE TABLE fines (id INTEGER PRIMARY KEY,
+                    loan_id INTEGER NOT NULL UNIQUE REFERENCES loans(id)
+                        ON DELETE CASCADE,
+                    member_id INTEGER NOT NULL REFERENCES members(id)
+                        ON DELETE CASCADE,
+                    assessed_cents INTEGER NOT NULL
+                        CHECK (assessed_cents > 0),
+                    rate_cents INTEGER NOT NULL CHECK (rate_cents > 0),
+                    billable_days INTEGER NOT NULL
+                        CHECK (billable_days > 0),
+                    assessed_on TEXT NOT NULL);
+                CREATE TABLE fine_transactions (id INTEGER PRIMARY KEY,
+                    fine_id INTEGER NOT NULL REFERENCES fines(id)
+                        ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK (kind IN ('payment', 'waiver')),
+                    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+                    created_on TEXT NOT NULL);
+                CREATE TABLE notifications (id INTEGER PRIMARY KEY,
+                    member_id INTEGER NOT NULL REFERENCES members(id)
+                        ON DELETE CASCADE,
+                    kind TEXT NOT NULL CHECK (kind IN ('due_soon',
+                        'overdue', 'hold_ready', 'hold_expired',
+                        'fine_assessed')),
+                    title TEXT NOT NULL, body TEXT NOT NULL,
+                    loan_id INTEGER, hold_id INTEGER, fine_id INTEGER,
+                    due_on TEXT, dedupe_key TEXT NOT NULL UNIQUE,
+                    created_on TEXT NOT NULL, read_on TEXT);
+                CREATE TABLE announcements (id INTEGER PRIMARY KEY,
+                    title TEXT NOT NULL, body TEXT NOT NULL,
+                    created_by TEXT NOT NULL, created_on TEXT NOT NULL,
+                    expires_on TEXT);
+                CREATE TABLE audit_events (id INTEGER PRIMARY KEY,
+                    actor_id INTEGER, actor_username TEXT NOT NULL DEFAULT '',
+                    actor_role TEXT NOT NULL DEFAULT '', action TEXT NOT NULL,
+                    target_type TEXT NOT NULL DEFAULT '', target_id INTEGER,
+                    details TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                        DEFAULT (datetime('now', 'localtime')));
+                """
+                + users_ddl
+            )
+            conn_v.execute("PRAGMA user_version = 3")
+            conn_v.execute(
+                "INSERT INTO books VALUES (1, 'Sentinel Title', "
+                "'Sentinel Author', '978-sentinel', 'SentinelCat')"
+            )
+            conn_v.execute(
+                "INSERT INTO copies VALUES (1, 1, 'A0001', 'available', "
+                "NULL, NULL)"
+            )
+            conn_v.execute(
+                "INSERT INTO members VALUES (1, 'Sentinel Member', "
+                "'BS Sentinel', 2), (2, 'Second Member', 'BS Sentinel', 3)"
+            )
+            conn_v.execute(
+                "INSERT INTO loans VALUES (1, 1, 1, '2026-01-01', "
+                "'2026-01-15', '2026-01-20', 1)"
+            )
+            conn_v.execute(
+                "INSERT INTO settings VALUES "
+                "('library_name', 'Sentinel Library'), "
+                "('fine_per_day', '7.50'), ('default_loan_days', '21'), "
+                "('academic_year', 'Sentinel Year'), "
+                "('semester', 'Sentinel Semester'), "
+                "('announcement', 'Sentinel announcement')"
+            )
+            conn_v.execute(
+                "INSERT INTO holds VALUES (1, 1, 1, NULL, 'queued', "
+                "'2026-01-01', NULL, NULL)"
+            )
+            conn_v.execute(
+                "INSERT INTO fines VALUES (1, 1, 1, 250, 50, 5, "
+                "'2026-01-20')"
+            )
+            conn_v.execute(
+                "INSERT INTO fine_transactions VALUES "
+                "(1, 1, 'payment', 100, '2026-01-21')"
+            )
+            conn_v.execute(
+                "INSERT INTO notifications VALUES (1, 1, 'overdue', "
+                "'Sentinel overdue', 'Body', 1, NULL, NULL, '2026-01-15', "
+                "'overdue:1:1', '2026-01-16', NULL)"
+            )
+            conn_v.execute(
+                "INSERT INTO announcements VALUES (1, 'Sentinel notice', "
+                "'Body', 'librarian', '2026-01-01', NULL)"
+            )
+            conn_v.execute(
+                "INSERT INTO audit_events "
+                "(id, actor_id, actor_username, actor_role, action) VALUES "
+                "(1, 1, 'librarian', 'librarian', 'settings.updated')"
+            )
+            if malformed_users:
+                conn_v.execute(
+                    "INSERT INTO users "
+                    "(id, username, role, member_id, display_name) VALUES "
+                    "(1, 'librarian', 'librarian', NULL, 'Elena Vargas')"
+                )
+            else:
+                for uid, uname, pw, role, mid, disp in (
+                    (1, "librarian", "library123", "librarian", None,
+                     "Elena Vargas"),
+                    (2, "student", "student123", "student", 1,
+                     "Alicia Ramos"),
+                ):
+                    conn_v.execute(
+                        "INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            uid, uname,
+                            generate_password_hash(
+                                pw, method="pbkdf2:sha256"
+                            ),
+                            role, mid, disp,
+                        ),
+                    )
+            return conn_v
+
+        def _v3_snapshot(conn_v):
+            return {
+                table: conn_v.execute(
+                    f"SELECT * FROM {table} ORDER BY 1, 2"
+                ).fetchall()
+                for table in _V3_TABLES
+            }
+
+        def test_migration_v4_roundtrip():
+            from support import MigrationError, SCHEMA_VERSION
+
+            conn_v = _make_v3_fixture("v3-roundtrip.db")
+            try:
+                before = _v3_snapshot(conn_v)
+                assert conn_v.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0] == 3
+                ensure_support_schema(conn_v)
+                after = _v3_snapshot(conn_v)
+                version = conn_v.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                users_sql = conn_v.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'users'"
+                ).fetchone()[0]
+                roles = [
+                    row[0] for row in conn_v.execute(
+                        "SELECT role FROM users ORDER BY id"
+                    )
+                ]
+                old_hashes_ok = all(
+                    check_password_hash(row[2], pw)
+                    for row, pw in zip(
+                        after["users"], ("library123", "student123")
+                    )
+                )
+                conn_v.execute(
+                    "INSERT INTO users (username, password_hash, role, "
+                    "member_id, display_name) VALUES ('newadmin', "
+                    "'sentinel-hash', 'admin', NULL, 'New Admin')"
+                )
+                admin_roles = conn_v.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin'"
+                ).fetchone()[0]
+                bogus_error = None
+                try:
+                    conn_v.execute(
+                        "INSERT INTO users (username, password_hash, "
+                        "role, display_name) VALUES ('bogus', 'h', "
+                        "'bogus', 'Bogus')"
+                    )
+                except sqlite3.IntegrityError as exc:
+                    bogus_error = exc
+                conn_v.execute(
+                    "DELETE FROM users WHERE username = 'newadmin'"
+                )
+                ok = (
+                    SCHEMA_VERSION == 4
+                    and version == 4
+                    and after == before
+                    and "'admin'" in users_sql
+                    and roles == ["librarian", "student"]
+                    and old_hashes_ok
+                    and admin_roles == 1
+                    and bogus_error is not None
+                    and _v3_snapshot(conn_v) == before
+                )
+                roundtrip_detail = (
+                    f"version 3->4={version}; all {len(_V3_TABLES)} "
+                    f"tables byte-identical={after == before}; roles="
+                    f"{roles}; hashes_verify={old_hashes_ok}; "
+                    f"admin_insert_ok={admin_roles == 1}; "
+                    f"bogus_role_rejected={bogus_error is not None}"
+                )
+            finally:
+                conn_v.close()
+
+            # Failed step mid-rebuild (users has no password_hash):
+            # CREATE users_new succeeds, INSERT SELECT fails, rollback
+            # must leave v3 intact with no users_new behind.
+            conn_bad = _make_v3_fixture(
+                "v3-malformed.db", malformed_users=True
+            )
+            try:
+                bad_before = _v3_snapshot(conn_bad)
+                bad_error = None
+                try:
+                    ensure_support_schema(conn_bad)
+                except MigrationError as exc:
+                    bad_error = exc
+                bad_version = conn_bad.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                leaked = conn_bad.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'users_new'"
+                ).fetchone()
+                intact = _v3_snapshot(conn_bad) == bad_before
+                failed_ok = (
+                    bad_error is not None
+                    and "version 4" in str(bad_error)
+                    and bad_version == 3
+                    and intact
+                    and leaked is None
+                )
+                # Hand fix (the documented remedy) then re-open finishes.
+                conn_bad.execute(
+                    "ALTER TABLE users ADD COLUMN password_hash "
+                    "TEXT NOT NULL DEFAULT 'sentinel-hash'"
+                )
+                ensure_support_schema(conn_bad)
+                recovered = (
+                    conn_bad.execute("PRAGMA user_version").fetchone()[0]
+                    == 4
+                    and conn_bad.execute(
+                        "SELECT username, role, password_hash FROM users"
+                    ).fetchall()
+                    == [("librarian", "librarian", "sentinel-hash")]
+                )
+                return failed_ok and recovered and ok, (
+                    roundtrip_detail
+                    + f"; failed_step={failed_ok} (users_new_leaked="
+                    f"{leaked is not None}, Intact={intact}); "
+                    f"hand_fix_recovers={recovered}"
+                )
+            finally:
+                conn_bad.close()
+
+        def test_role_route_matrix():
+            from types import SimpleNamespace
+            from urllib.parse import urlsplit
+
+            # Decorator probe: staff/librarian accept librarian+admin,
+            # admin_required accepts admin only, anon always to login.
+            decorator_detail = ""
+            decorator_ok = False
+            with app_module.app.test_request_context("/"):
+                app_module.g.user = None
+                anon_out = {}
+                for name, dec in (
+                    ("staff", app_module.staff_required),
+                    ("lib", app_module.librarian_required),
+                    ("admindec", app_module.admin_required),
+                ):
+                    out = dec(lambda: "OK")()
+                    anon_out[name] = (
+                        out if isinstance(out, str) else out.status_code
+                    )
+                role_out = {}
+                for role in ("student", "librarian", "admin"):
+                    app_module.g.user = SimpleNamespace(role=role)
+                    for name, dec in (
+                        ("staff", app_module.staff_required),
+                        ("lib", app_module.librarian_required),
+                        ("admindec", app_module.admin_required),
+                    ):
+                        out = dec(lambda: "OK")()
+                        role_out[(name, role)] = (
+                            out if isinstance(out, str)
+                            else out.status_code
+                        )
+                # Explicit None must mean "no user" even while signed in
+                # as admin (regression-proves the _CURRENT_USER sentinel).
+                app_module.g.user = SimpleNamespace(role="admin")
+                none_out = (
+                    app_module.is_staff(None),
+                    app_module.is_admin(None),
+                )
+                app_module.g.user = None
+            decorator_ok = (
+                none_out == (False, False)
+                and all(v == 302 for v in anon_out.values())
+                and role_out[("staff", "student")] == 302
+                and role_out[("lib", "student")] == 302
+                and role_out[("admindec", "student")] == 302
+                and role_out[("staff", "librarian")] == "OK"
+                and role_out[("lib", "librarian")] == "OK"
+                and role_out[("admindec", "librarian")] == 302
+                and role_out[("staff", "admin")] == "OK"
+                and role_out[("lib", "admin")] == "OK"
+                and role_out[("admindec", "admin")] == "OK"
+            )
+            decorator_detail = (
+                f"anon={anon_out}; role_out={role_out}"
+            )
+
+            matrix_db = Path(temp_dir) / "matrix.db"
+            os.environ["LIBDESK_DEV"] = "1"
+            seed.seed_database(
+                matrix_db, verbose=False, scale=seed_data.SMALL
+            )
+            conn_m = sqlite3.connect(matrix_db, isolation_level=None)
+            try:
+                conn_m.execute(
+                    "INSERT INTO users (username, password_hash, role, "
+                    "member_id, display_name) VALUES ('matrixadmin', ?, "
+                    "'admin', NULL, 'Matrix Admin')",
+                    (
+                        generate_password_hash(
+                            "matrix-admin-pass-1", method="pbkdf2:sha256"
+                        ),
+                    ),
+                )
+                # One fine (+ payment) on member 1's returned loan so the
+                # receipt GETs exercise _authorize_receipt for real
+                # (SMALL seeds no fines; parity there was vacuous at 404).
+                own_loan = conn_m.execute(
+                    "SELECT id, returned_on FROM loans "
+                    "WHERE member_id = 1 AND returned_on IS NOT NULL "
+                    "ORDER BY id LIMIT 1"
+                ).fetchone()
+                assert own_loan is not None
+                conn_m.execute(
+                    "INSERT INTO fines (loan_id, member_id, "
+                    "assessed_cents, rate_cents, billable_days, "
+                    "assessed_on) VALUES (?, 1, 250, 50, 5, ?)",
+                    (own_loan[0], own_loan[1]),
+                )
+                conn_m.execute(
+                    "INSERT INTO fine_transactions (fine_id, kind, "
+                    "amount_cents, created_on) VALUES (1, 'payment', "
+                    "100, ?)",
+                    (own_loan[1],),
+                )
+                saved_db_path = app_module.app.config.get("DB_PATH")
+                clients = {}
+                tokens = {}
+                creds = {
+                    "student": ("student", "student123"),
+                    "librarian": ("librarian", "library123"),
+                    "admin": ("matrixadmin", "matrix-admin-pass-1"),
+                }
+                try:
+                    app_module.app.config["DB_PATH"] = str(matrix_db)
+                    clients["anon"] = app_module.app.test_client()
+                    tokens["anon"] = fetch_csrf_token(
+                        clients["anon"], "/login"
+                    )
+                    for role, (uname, pw) in creds.items():
+                        c = app_module.app.test_client()
+                        resp = login_with_csrf(c, uname, pw)
+                        assert resp.status_code in (301, 302), (
+                            role, resp.status_code
+                        )
+                        clients[role] = c
+                        tokens[role] = fetch_csrf_token(c, "/settings")
+
+                    adapter = app_module.app.url_map.bind("localhost")
+                    full_rules = list(
+                        app_module.app.url_map.iter_rules()
+                    )
+                    excluded = {
+                        r.endpoint for r in full_rules
+                        if r.endpoint in ("static", "_check_boom")
+                    }
+                    rules = [
+                        r for r in full_rules
+                        if r.endpoint not in excluded
+                    ]
+                    samples = {
+                        "book_id": 1, "member_id": 1, "copy_id": 1,
+                        "announcement_id": 1, "fine_id": 1, "tx_id": 1,
+                        "notification_id": 1,
+                        "number": min(app_module.REPORT_BY_NUMBER),
+                    }
+                    post_overrides = {
+                        "delete_book": {"book_id": 999999},
+                        "delete_member": {"member_id": 999999},
+                        "delete_announcement": {"announcement_id": 999999},
+                        "remove_portal_account": {"member_id": 999999},
+                        "reset_portal_password": {"member_id": 999999},
+                        "create_portal_account": {"member_id": 999999},
+                        "pay_fine": {"fine_id": 999999},
+                        "waive_fine": {"fine_id": 999999},
+                        "cancel_hold": {"hold_id": 999999},
+                        "copy_lifecycle": {
+                            "book_id": 999999, "copy_id": 999999,
+                        },
+                    }
+
+                    def _url(rule, method):
+                        vals = dict(samples)
+                        if method == "POST":
+                            vals.update(
+                                post_overrides.get(rule.endpoint, {})
+                            )
+                        return adapter.build(rule.endpoint, vals)
+
+                    jobs = []
+                    for rule in rules:
+                        for method in sorted(
+                            rule.methods - {"HEAD", "OPTIONS"}
+                        ):
+                            jobs.append((rule, method))
+                    jobs.sort(
+                        key=lambda job: (
+                            job[1] != "GET", job[0].endpoint, job[1],
+                        )
+                    )
+                    outcomes = {}
+                    for rule, method in jobs:
+                        url = _url(rule, method)
+                        for role, c in clients.items():
+                            if method == "GET":
+                                resp = c.get(
+                                    url, follow_redirects=False
+                                )
+                            else:
+                                resp = c.post(
+                                    url,
+                                    data={"csrf_token": tokens[role]},
+                                    follow_redirects=False,
+                                )
+                            loc = resp.headers.get("Location", "")
+                            outcomes[(rule.endpoint, method, role)] = (
+                                resp.status_code,
+                                urlsplit(loc).path if loc else "",
+                            )
+                            if (
+                                method == "POST"
+                                and rule.endpoint == "logout"
+                            ):
+                                # Session cleared: sign back in (or take
+                                # a fresh anon token) before the next job.
+                                if role == "anon":
+                                    tokens[role] = fetch_csrf_token(
+                                        c, "/login"
+                                    )
+                                else:
+                                    uname, pw = creds[role]
+                                    login_with_csrf(c, uname, pw)
+                                    tokens[role] = fetch_csrf_token(
+                                        c, "/settings"
+                                    )
+
+                    no_500 = all(
+                        status != 500
+                        for status, _loc in outcomes.values()
+                    )
+                    parity = all(
+                        outcomes[(ep, m, "admin")]
+                        == outcomes[(ep, m, "librarian")]
+                        for (ep, m, _role) in outcomes
+                        if _role == "admin"
+                    )
+                    staff_only_gets = sorted(
+                        ep for (ep, m, role), (status, loc) in
+                        outcomes.items()
+                        if m == "GET" and role == "librarian"
+                        and status == 200
+                        and outcomes[(ep, m, "student")][0] == 302
+                        and outcomes[(ep, m, "student")][1] == "/"
+                    )
+                    shared_gets = [
+                        ep for (ep, m, role), (status, _l) in
+                        outcomes.items()
+                        if m == "GET" and role == "librarian"
+                        and status == 200
+                        and outcomes[(ep, m, "student")][0] == 200
+                    ]
+                    student_never_worse = all(
+                        outcomes[(ep, m, "student")][0] in (200, 302)
+                        for (ep, m, role), (status, _l) in
+                        outcomes.items()
+                        if m == "GET" and role == "librarian"
+                        and status == 200
+                    )
+                    anon_login_redirects = all(
+                        outcomes[(ep, m, "anon")][0] == 302
+                        and outcomes[(ep, m, "anon")][1] == "/login"
+                        for (ep, m, role), (status, _l) in
+                        outcomes.items()
+                        if m == "GET" and role == "librarian"
+                        and status == 200 and ep not in ("healthz", "login")
+                    )
+                    covered = {
+                        (r.endpoint, m) for r, m in jobs
+                    }
+                    expected_jobs = {
+                        (r.endpoint, m) for r in rules
+                        for m in (r.methods - {"HEAD", "OPTIONS"})
+                    }
+
+                    # Settings POST proof on the throwaway matrix DB:
+                    # admin saves, student refused with the staff message.
+                    admin_c = clients["admin"]
+                    student_c = clients["student"]
+                    valid_settings = {
+                        "library_name": "Matrix Library",
+                        "default_loan_days": "14",
+                        "fine_per_day": "5.00",
+                        "academic_year": "2025-2026",
+                        "semester": "Second Semester",
+                        "announcement": "Matrix notice.",
+                    }
+                    saved_resp = admin_c.post(
+                        "/settings",
+                        data=dict(
+                            valid_settings,
+                            csrf_token=fetch_csrf_token(
+                                admin_c, "/settings"
+                            ),
+                        ),
+                        follow_redirects=False,
+                    )
+                    db_name_row = conn_m.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key = 'library_name'"
+                    ).fetchone()
+                    hacked = dict(
+                        valid_settings, library_name="Hacked Library"
+                    )
+                    refused_resp = student_c.post(
+                        "/settings",
+                        data=dict(
+                            hacked,
+                            csrf_token=fetch_csrf_token(
+                                student_c, "/settings"
+                            ),
+                        ),
+                        follow_redirects=True,
+                    )
+                    refused_text = refused_resp.get_data(as_text=True)
+                    db_name_after = conn_m.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key = 'library_name'"
+                    ).fetchone()
+                    settings_ok = (
+                        saved_resp.status_code in (301, 302)
+                        and db_name_row == ("Matrix Library",)
+                        and "Only library staff can change library "
+                        "settings." in refused_text
+                        and db_name_after == ("Matrix Library",)
+                    )
+                    expected_staff_only = {
+                        "announcements", "audit_log", "circulation",
+                        "export_catalog", "export_circulation",
+                        "export_members", "export_report", "insights",
+                        "member_detail", "members", "reports",
+                    }
+                    ok = (
+                        decorator_ok
+                        and no_500
+                        and parity
+                        and set(staff_only_gets) == expected_staff_only
+                        and student_never_worse
+                        and anon_login_redirects
+                        and covered == expected_jobs
+                        and excluded == {"static", "_check_boom"}
+                        and settings_ok
+                    )
+                    return ok, (
+                        f"{len(rules)} rules / {len(jobs)} method jobs "
+                        f"x 4 roles from url_map (excluded "
+                        f"{sorted(excluded)}); no500={no_500} "
+                        f"admin==librarian={parity}; staff-only GETs "
+                        f"({len(staff_only_gets)})={staff_only_gets}; "
+                        f"shared GETs={sorted(shared_gets)}; "
+                        f"anon_to_login={anon_login_redirects}; "
+                        f"settings_post_admin_saved_student_refused="
+                        f"{settings_ok}; decorators={decorator_detail}"
+                    )
+                finally:
+                    app_module.app.config["DB_PATH"] = saved_db_path
+            finally:
+                conn_m.close()
+
+        run_test(
+            "PR-S2 migration v4 preserves all rows, failed step rolls back",
+            test_migration_v4_roundtrip,
+        )
+        run_test(
+            "PR-S2 route x role matrix from url_map (admin superset)",
+            test_role_route_matrix,
+        )
 
         conn.close()
 

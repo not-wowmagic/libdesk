@@ -5,7 +5,7 @@
 {% block content %}
 <div class="page-head">
   <div>
-    <a class="back-link print-hide" href="{{ url_for('member_detail', member_id=fine.member_id) if current_user.role == 'librarian' else url_for('my_loans') }}">
+    <a class="back-link print-hide" href="{{ url_for('member_detail', member_id=fine.member_id) if current_user.role in ('librarian', 'admin') else url_for('my_loans') }}">
       {{ icon("arrow-left") }} Back
     </a>
     <h1>{{ receipt.label }}</h1>

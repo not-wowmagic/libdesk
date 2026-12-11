@@ -5,7 +5,7 @@ Run:
     python app.py
 
 Then open http://127.0.0.1:5050. Demo accounts exist only in local dev
-mode (LIBDESK_DEV=1); production bootstraps its first librarian from
+mode (LIBDESK_DEV=1); production bootstraps its first admin from
 the LIBDESK_BOOTSTRAP_* environment variables instead:
 
     librarian / library123
@@ -639,14 +639,63 @@ def login_required(view):
     return wrapped
 
 
-def librarian_required(view):
+def _user_role(user) -> str | None:
+    if user is None:
+        return None
+    try:
+        return user["role"]
+    except (KeyError, IndexError, TypeError):
+        return getattr(user, "role", None)
+
+
+_CURRENT_USER = object()
+
+
+def is_staff(user=_CURRENT_USER) -> bool:
+    """True for librarian/admin; defaults to the current request user.
+
+    An explicit None means "no user" (False), never the current user.
+    """
+    if user is _CURRENT_USER:
+        user = g.get("user")
+    return _user_role(user) in ("librarian", "admin")
+
+
+def is_admin(user=_CURRENT_USER) -> bool:
+    """True only for admin; defaults to the current request user."""
+    if user is _CURRENT_USER:
+        user = g.get("user")
+    return _user_role(user) == "admin"
+
+
+def staff_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if g.get("user") is None:
             flash("Please sign in to continue.", "error")
             return redirect(url_for("login", next=request.full_path))
-        if g.user["role"] != "librarian":
+        if not is_staff(g.user):
             flash("That area is for library staff.", "error")
+            return redirect(url_for("dashboard"))
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def librarian_required(view):
+    # Historical name kept on every desk route: admin is a strict
+    # superset of librarian, so this now accepts staff (either role).
+    return staff_required(view)
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if g.get("user") is None:
+            flash("Please sign in to continue.", "error")
+            return redirect(url_for("login", next=request.full_path))
+        if not is_admin(g.user):
+            flash("That area is for administrators.", "error")
             return redirect(url_for("dashboard"))
         return view(*args, **kwargs)
 
@@ -659,7 +708,7 @@ def inject_layout() -> dict:
     user = g.get("user")
     overdue_badge = 0
     notification_badge = 0
-    if user is not None and user["role"] == "librarian":
+    if user is not None and is_staff(user):
         overdue_badge = db.execute(
             """
             SELECT COUNT(*) FROM loans
@@ -1780,9 +1829,9 @@ def mark_all_notifications_read():
 @login_required
 def dashboard():
     expire_ready_holds(get_db())
-    if g.user["role"] == "student":
-        return student_dashboard()
-    return librarian_dashboard()
+    if is_staff(g.user):
+        return librarian_dashboard()
+    return student_dashboard()
 
 
 def librarian_dashboard():
@@ -2178,7 +2227,7 @@ def catalog():
         sort=sort,
         total_titles=total_titles,
         pager=pager,
-        is_librarian=g.user["role"] == "librarian",
+        is_staff=is_staff(g.user),
         book_add_old=book_add_old,
         book_add_field=book_add_field,
         book_edit_old=book_edit_old,
@@ -2216,8 +2265,8 @@ def book_detail(book_id: int):
         )
     }
 
-    is_librarian = g.user["role"] == "librarian"
-    if is_librarian:
+    staff = is_staff(g.user)
+    if staff:
         copies = db.execute(
             """
             SELECT c.id, c.accession_no, c.status,
@@ -2312,7 +2361,7 @@ def book_detail(book_id: int):
         db.execute(
             "SELECT id, name, course FROM members ORDER BY name COLLATE NOCASE"
         ).fetchall()
-        if g.user["role"] == "librarian"
+        if staff
         else []
     )
 
@@ -2341,7 +2390,7 @@ def book_detail(book_id: int):
             copy_labels[i] for i in sorted(owned - on_loan - available)
         ],
         available_copy_id=available_copy_id,
-        is_librarian=is_librarian,
+        is_staff=staff,
     )
 
 
@@ -2822,7 +2871,7 @@ def _receipt_fine(db: sqlite3.Connection, fine_id: int):
 
 
 def _authorize_receipt(fine) -> None:
-    if g.user["role"] == "librarian":
+    if is_staff(g.user):
         return
     if g.user["role"] == "student" and g.user["member_id"] == fine["member_id"]:
         return
@@ -3179,8 +3228,8 @@ def remove_portal_account(member_id: int):
     if account["id"] == g.user["id"]:
         return _portal_refused(member_id, "Remove refused: you cannot remove your own account.")
     if account["role"] != "student":
-        # Never deletes librarian accounts, so the last librarian is safe here.
-        return _portal_refused(member_id, "Remove refused: librarian accounts are not removed from a member record.")
+        # Never deletes staff accounts, so the last admin/librarian is safe here.
+        return _portal_refused(member_id, "Remove refused: staff accounts are not removed from a member record.")
 
     # Deleting the row ends that login (load_current_user re-reads users
     # by id and clears dead sessions); member and loans are untouched.
@@ -3231,7 +3280,7 @@ def place_hold():
 
     back = _hold_back_url(book_id)
     supplied_member = request.form.get("member_id", type=int)
-    if g.user["role"] == "librarian":
+    if is_staff(g.user):
         holder_id = supplied_member
     else:
         holder_id = g.user["member_id"]
@@ -3382,9 +3431,9 @@ def cancel_hold(hold_id: int):
     if hold is None:
         abort(404)
 
-    is_librarian = g.user["role"] == "librarian"
+    staff = is_staff(g.user)
     back = _hold_back_url(hold["book_id"])
-    if not is_librarian and hold["member_id"] != g.user["member_id"]:
+    if not staff and hold["member_id"] != g.user["member_id"]:
         flash(
             "Cancel refused: that hold belongs to another member.", "error"
         )
@@ -3856,7 +3905,7 @@ def borrow():
 
 
 def _borrow_impl():
-    if g.user["role"] != "librarian":
+    if not is_staff(g.user):
         flash("Only library staff can issue loans.", "error")
         return redirect(url_for("dashboard"))
 
@@ -4814,11 +4863,11 @@ def audit_log():
 @login_required
 def settings():
     db = get_db()
-    is_librarian = g.user["role"] == "librarian"
+    staff = is_staff(g.user)
     values = get_settings(db)
 
     if request.method == "POST":
-        if not is_librarian:
+        if not staff:
             flash("Only library staff can change library settings.", "error")
             return redirect(url_for("settings"))
 
@@ -4901,7 +4950,7 @@ def settings():
     # students do not receive them in the render context at all.
     system_counts = None
     db_name = None
-    if is_librarian:
+    if staff:
         system_counts = db.execute(
             """
             SELECT (SELECT COUNT(*) FROM books) AS books,
@@ -4917,7 +4966,7 @@ def settings():
         values=values,
         settings_field=settings_field,
         password_field=password_field,
-        is_librarian=is_librarian,
+        is_staff=staff,
         member=member,
         member_stats=member_stats,
         system_counts=system_counts,
@@ -5061,7 +5110,7 @@ if __name__ == "__main__":
                 "Refusing to start: no database exists, LIBDESK_DEV is not "
                 f"1, and {BOOTSTRAP_PASSWORD_ENV} is not set to a usable "
                 "value. Set LIBDESK_BOOTSTRAP_PASSWORD (see README) to "
-                "create the first librarian, or LIBDESK_DEV=1 for local "
+                "create the first admin, or LIBDESK_DEV=1 for local "
                 "demo data."
             )
         import seed

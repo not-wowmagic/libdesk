@@ -22,27 +22,27 @@ The student account is linked to member **M01 · Alicia Ramos**. Accounts are
 stored locally in `libdesk.db`.
 
 In non-dev mode a fresh database gets **no** demo accounts. Create the first
-real librarian from the environment instead (names only — never commit
+real admin from the environment instead (names only — never commit
 values; see `.env.example`):
 
 | Variable | Required | What it does |
 |---|---|---|
-| `LIBDESK_BOOTSTRAP_PASSWORD` | Yes, non-dev fresh DB | Password for the first librarian (minimum 8 characters). Absent or too short creates no account. |
+| `LIBDESK_BOOTSTRAP_PASSWORD` | Yes, non-dev fresh DB | Password for the first admin (minimum 8 characters). Absent or too short creates no account. Unset it after the first admin sign-in. |
 | `LIBDESK_BOOTSTRAP_USERNAME` | No | Bootstrap username. Defaults to `librarian`. |
 | `LIBDESK_BOOTSTRAP_DISPLAY_NAME` | No | Bootstrap display name. Defaults to `Librarian`. |
 | `LIBDESK_DEV` | No | `1` enables local demo mode: demo accounts are seeded and the login demo box is shown. Never set in production. |
 
-Bootstrap is idempotent: once any librarian exists, re-running with a
-different bootstrap password changes nothing — an existing librarian's
+Bootstrap is idempotent: once any admin exists, re-running with a
+different bootstrap password changes nothing — an existing admin's
 password is never reset. If `LIBDESK_BOOTSTRAP_USERNAME` is already taken
-by a non-librarian account, bootstrap creates nothing; choose a different
+by any account, bootstrap creates nothing; choose a different
 bootstrap username. Starting the app locally (or running `python seed.py`) against
 a missing database with neither `LIBDESK_DEV=1` nor a usable
 `LIBDESK_BOOTSTRAP_PASSWORD` refuses instead of silently seeding demo
 data. On Vercel the ephemeral database is rebuilt on cold start either
 way, but the seed creates no user accounts without `LIBDESK_DEV=1` or a
 usable `LIBDESK_BOOTSTRAP_PASSWORD` — so set the `LIBDESK_BOOTSTRAP_*`
-variables there to create the first librarian; with neither, the
+variables there to create the first admin; with neither, the
 deployment serves health/login pages with no accounts (locked out)
 until they are set.
 
@@ -136,13 +136,12 @@ Environment variables (names only — values belong in the VM's env file):
 | `LIBDESK_PORT` | `PORT`, else `5050` | Listen port for `app.py` and `wsgi.py`. |
 | `LIBDESK_BACKUP_DIR` | `<db_dir>/backups` | Where `backup.py` writes timestamped backups. Must be outside the repo. |
 
-First-librarian bootstrap (added by the predecessor hardening PRs in the
-merge chain — see the PR body's merge order): on a fresh production
-database, `LIBDESK_BOOTSTRAP_USERNAME`, `LIBDESK_BOOTSTRAP_PASSWORD`, and
-`LIBDESK_BOOTSTRAP_DISPLAY_NAME` create the first librarian from the env
+Bootstrap admin (Decision 7): on a fresh production database,
+`LIBDESK_BOOTSTRAP_USERNAME`, `LIBDESK_BOOTSTRAP_PASSWORD`, and
+`LIBDESK_BOOTSTRAP_DISPLAY_NAME` create the first admin from the env
 instead of seeding demo accounts. Set the password (minimum length
-enforced there) only in the VM env file, and only until the first
-sign-in.
+enforced there) only in the VM env file, and unset it after the first
+admin sign-in.
 
 Day-to-day deployment procedures:
 
@@ -325,7 +324,7 @@ demo-script.md            2-minute walkthrough
 - an oversized request body is refused with 413
 - non-dev fresh DB seeds no demo accounts; dev mode seeds both
 - login demo box appears only in dev mode, and demo credentials cannot log in on a non-dev DB
-- first-librarian env bootstrap creates one librarian, never overwrites an existing password, and absent/short passwords create none
+- bootstrap env creates one admin when zero admins exist, never overwrites an existing password, and absent/short passwords create none; migration v4 preserves every user row/hash and admits the admin role
 - `python seed.py` and `python app.py` refuse to seed demo data in non-dev mode without a bootstrap password, while the Vercel entrypoint imports and seeds its ephemeral database with no user accounts (throwaway subprocess probes)
 - `wsgi.application` is the Flask app, with loopback/port defaults from the env
 - a backup round-trip preserves the seed counts and a sentinel row, refuses in-repo destinations, and never overwrites

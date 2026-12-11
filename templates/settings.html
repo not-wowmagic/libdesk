@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon, avatar %}
-{% block title %}{{ "Settings" if is_librarian else "My profile" }}{% endblock %}
-{% block breadcrumb %}{{ "Settings" if is_librarian else "My profile" }}{% endblock %}
+{% block title %}{{ "Settings" if is_staff else "My profile" }}{% endblock %}
+{% block breadcrumb %}{{ "Settings" if is_staff else "My profile" }}{% endblock %}
 {% block content %}
 <div class="page-head">
   <div>
-    <p class="eyebrow">{{ "System" if is_librarian else "Account" }}</p>
-    <h1>{{ "Library settings" if is_librarian else "My profile" }}</h1>
+    <p class="eyebrow">{{ "System" if is_staff else "Account" }}</p>
+    <h1>{{ "Library settings" if is_staff else "My profile" }}</h1>
     <p class="page-sub">
-      {% if is_librarian %}
+      {% if is_staff %}
         Defaults for the desk, the current term, and your account.
       {% else %}
         Your library account and password.
@@ -19,7 +19,7 @@
 
 <div class="settings-grid">
   <div class="stack">
-    {% if is_librarian %}
+    {% if is_staff %}
       <section class="card">
         <div class="card-head">
           <div>
@@ -166,7 +166,7 @@
       <dl class="detail-list">
         <div><dt>Username</dt><dd class="mono">{{ current_user.username }}</dd></div>
         <div><dt>Display name</dt><dd>{{ current_user.display_name }}</dd></div>
-        <div><dt>Role</dt><dd>{{ "Librarian" if is_librarian else "Student" }}</dd></div>
+        <div><dt>Role</dt><dd>{{ "Admin" if current_user.role == "admin" else "Librarian" if is_staff else "Student" }}</dd></div>
         {% if current_user.member_name %}
           <div><dt>Member record</dt><dd>{{ current_user.member_name }}</dd></div>
         {% endif %}
@@ -177,7 +177,7 @@
       </form>
     </section>
 
-    {% if is_librarian %}
+    {% if is_staff %}
     <section class="card">
       <div class="card-head">
         <div>

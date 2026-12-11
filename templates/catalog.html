@@ -10,7 +10,7 @@
     <h1>Catalog</h1>
     <p class="page-sub">Search every title, check availability, and manage copies.</p>
   </div>
-  {% if is_librarian %}
+  {% if is_staff %}
     <div class="page-actions">
       <a class="btn secondary" href="{{ url_for('export_catalog') }}">
         {{ icon("download") }} Export CSV
@@ -23,7 +23,7 @@
   {% endif %}
 </div>
 
-{% if is_librarian %}
+{% if is_staff %}
 <section class="table-card">
   <header class="table-card-head">
     <div>
@@ -136,7 +136,7 @@
                 <div class="row-actions">
                   <a class="icon-btn" href="{{ url_for('book_detail', book_id=book.id) }}"
                      title="View {{ book.title }}" aria-label="View {{ book.title }}">{{ icon("eye") }}</a>
-                  {% if is_librarian %}
+                  {% if is_staff %}
                     <button class="icon-btn" type="button" title="Edit {{ book.title }}"
                             aria-label="Edit {{ book.title }}"
                             data-edit-book
@@ -176,7 +176,7 @@
 
 {{ page_nav('catalog', pager, 'Catalog pages', {'q': query, 'category': category, 'availability': availability, 'sort': sort}) }}
 
-{% if is_librarian %}
+{% if is_staff %}
 <dialog class="dialog" id="add-book-dialog" aria-labelledby="add-book-title">
   <form method="post" action="{{ url_for('add_book') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
