@@ -561,7 +561,9 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
         current = version
 
 
-def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
+def _ensure_support_defaults(
+    conn: sqlite3.Connection, *, skip_bootstrap: bool = False
+) -> None:
     # One by one, not executescript(): that would commit a caller-owned
     # transaction (seed.py's stays open until its final commit). Comment
     # lines are stripped first so a semicolon in a schema comment never
@@ -616,10 +618,16 @@ def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
     # No-op when an admin already exists or when no usable bootstrap
     # password is in the env (Decision 7). Dev-seeded demo accounts can
     # collide with the default bootstrap username, which also no-ops.
-    bootstrap_first_admin(conn)
+    # The FULL dev seed skips this so its cohort admins are the first
+    # admins (a colliding bootstrap username would otherwise crash
+    # or skew the cohort counts); every other path keeps it.
+    if not skip_bootstrap:
+        bootstrap_first_admin(conn)
 
 
-def ensure_support_schema(conn: sqlite3.Connection) -> None:
+def ensure_support_schema(
+    conn: sqlite3.Connection, *, skip_bootstrap: bool = False
+) -> None:
     """Migrate the schema, then create support tables/defaults if missing.
 
     Safe to call on every new database connection, including WAL file
@@ -633,7 +641,7 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
     app.py uses autocommit connections).
     """
     _run_migrations(conn)
-    _ensure_support_defaults(conn)
+    _ensure_support_defaults(conn, skip_bootstrap=skip_bootstrap)
     _ensure_copy_lifecycle_statuses(conn)
     # Convergence: a lifecycle rebuild replaces copies, and a DB
     # already stamped v5 by an earlier build may lack these indexes.

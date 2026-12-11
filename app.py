@@ -820,6 +820,20 @@ def _clear_login_failures(keys: tuple[str, str]) -> None:
             _login_failures.pop(key, None)
 
 
+def _flagship_demo_admin_exists() -> bool:
+    # The demo box's admin row is a dev-seeded FULL credential; show
+    # it only when that account actually exists (SMALL dev seeds no
+    # admin). Fail closed on any DB error.
+    try:
+        row = get_db().execute(
+            "SELECT 1 FROM users WHERE username = 'admin' COLLATE NOCASE "
+            "AND role = 'admin' LIMIT 1"
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if g.get("user") is not None:
@@ -889,6 +903,10 @@ def login():
         username=username,
         next_url=next_url,
         show_demo_accounts=bool(app.config.get("DEV_MODE", False)),
+        show_demo_admin=(
+            bool(app.config.get("DEV_MODE", False))
+            and _flagship_demo_admin_exists()
+        ),
     )
 
 

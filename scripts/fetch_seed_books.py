@@ -1093,7 +1093,6 @@ def select_records(kept, canonical_records, target_noncanonical):
                 break
             pool_list = by_category[cat]
             idx = pointers[cat]
-            placed = False
             while idx < len(pool_list):
                 cand = pool_list[idx]
                 idx += 1
@@ -1116,7 +1115,6 @@ def select_records(kept, canonical_records, target_noncanonical):
                     "category": cat, "isbn13": isbn,
                     "source": cand["source"], "source_id": cand["source_id"],
                 })
-                placed = True
                 break
             pointers[cat] = idx
             if idx >= len(pool_list) or chosen_counts[cat] >= cap:
