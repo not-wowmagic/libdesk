@@ -551,6 +551,7 @@ def inject_layout() -> dict:
     db = get_db()
     user = g.get("user")
     overdue_badge = 0
+    notification_badge = 0
     if user is not None and user["role"] == "librarian":
         overdue_badge = db.execute(
             """
@@ -558,13 +559,32 @@ def inject_layout() -> dict:
             WHERE returned_on IS NULL AND due_on < date('now', 'localtime')
             """
         ).fetchone()[0]
+    elif (
+        user is not None
+        and user["member_id"] is not None
+        and db.execute(
+            "SELECT 1 FROM members WHERE id = ?", (user["member_id"],)
+        ).fetchone()
+    ):
+        # Student portal: lazily generate this member's notifications, then
+        # count unread for the nav badge. Librarians and unlinked accounts
+        # get no student feed.
+        generate_notifications(db, user["member_id"], date.today())
+        notification_badge = db.execute(
+            """
+            SELECT COUNT(*) FROM notifications
+            WHERE member_id = ? AND read_on IS NULL
+            """,
+            (user["member_id"],),
+        ).fetchone()[0]
     return {
         "current_user": user,
         "library": get_settings(db),
         "overdue_badge": overdue_badge,
+        "notification_badge": notification_badge,
+        "csrf_token": generate_csrf_token(),
         "today": date.today(),
         "loan_lengths": LOAN_LENGTHS,
-        "csrf_token": generate_csrf_token(),
     }
 
 
@@ -1472,6 +1492,167 @@ def dashboard_stats(db: sqlite3.Connection) -> dict:
         else 0
     )
     return stats
+
+
+# ---------------------------------------------------------------------------
+# Notifications (in-app only; no mailer, no cron/worker in this offline app)
+# ---------------------------------------------------------------------------
+# Kinds (fixed): due_soon, overdue, hold_ready, hold_expired, fine_assessed.
+# Generated lazily and idempotently on portal loads (INSERT OR IGNORE on
+# dedupe_key). due_soon/overdue keys embed due_on, so a renewal moving
+# due_on re-arms a fresh notice while an unchanged date never repeats;
+# returned loans are never selected. Boundary: due_soon is
+# today <= due_on <= today+3 days (inclusive); overdue is due_on < today.
+# hold_ready/hold_expired read the holds table and fine_assessed the fines
+# ledger from earlier chain PRs: guarded, vacuous here, live at merge.
+
+def _table_columns(db: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+def generate_notifications(db: sqlite3.Connection, member_id: int, today: date) -> None:
+    """Create this member's missing notifications from observable rows."""
+    created = today.isoformat()
+
+    def add(kind, title, body, key, loan_id=None, hold_id=None, fine_id=None, due_on=None):
+        db.execute(
+            "INSERT OR IGNORE INTO notifications (member_id, kind, title, body, "
+            "loan_id, hold_id, fine_id, due_on, dedupe_key, created_on) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (member_id, kind, title, body, loan_id, hold_id, fine_id, due_on, key, created),
+        )
+
+    for loan in db.execute(
+        """
+        SELECT l.id, l.due_on, b.title FROM loans l
+        JOIN copies c ON c.id = l.copy_id JOIN books b ON b.id = c.book_id
+        WHERE l.member_id = ? AND l.returned_on IS NULL
+          AND l.due_on <= ?
+        """,
+        (member_id, (today + timedelta(days=3)).isoformat()),
+    ):
+        title, due = loan["title"], loan["due_on"]
+        if due < created:
+            add("overdue", f"Overdue: {title}",
+                f"'{title}' was due on {due} and is now overdue. Please return it at the circulation desk.",
+                f"overdue:{member_id}:{loan['id']}:{due}", loan_id=loan["id"], due_on=due)
+        else:
+            add("due_soon", f"Due soon: {title}",
+                f"'{title}' is due on {due}. Return it at the desk by then.",
+                f"due_soon:{member_id}:{loan['id']}:{due}", loan_id=loan["id"], due_on=due)
+
+    # Merge-composed holds seam: vacuous until the holds table exists.
+    if {"member_id", "status", "book_id", "expires_on"} <= _table_columns(db, "holds"):
+        for hold in db.execute(
+            "SELECT h.id, h.expires_on, b.title FROM holds h "
+            "JOIN books b ON b.id = h.book_id "
+            "WHERE h.member_id = ? AND h.status = 'ready'", (member_id,),
+        ):
+            until = f" until {hold['expires_on']}" if hold["expires_on"] else ""
+            add("hold_ready", f"Ready for pickup: {hold['title']}",
+                f"'{hold['title']}' is held for you at the desk{until}.",
+                f"hold_ready:{member_id}:{hold['id']}", hold_id=hold["id"])
+        for hold in db.execute(
+            "SELECT h.id, b.title FROM holds h JOIN books b ON b.id = h.book_id "
+            "WHERE h.member_id = ? AND h.status = 'expired'", (member_id,),
+        ):
+            add("hold_expired", f"Hold expired: {hold['title']}",
+                f"Your hold on '{hold['title']}' expired before pickup. Place a new hold from the catalog if you still want it.",
+                f"hold_expired:{member_id}:{hold['id']}", hold_id=hold["id"])
+
+    # Merge-composed fines seam: vacuous until the fines ledger exists.
+    if {"member_id", "loan_id", "assessed_cents", "assessed_on"} <= _table_columns(db, "fines"):
+        for fine in db.execute(
+            "SELECT f.id, f.loan_id, f.assessed_cents, f.assessed_on, b.title "
+            "FROM fines f JOIN loans l ON l.id = f.loan_id "
+            "JOIN copies c ON c.id = l.copy_id JOIN books b ON b.id = c.book_id "
+            "WHERE f.member_id = ?", (member_id,),
+        ):
+            add("fine_assessed", f"Fine assessed: {fine['title']}",
+                f"A fine of {fine['assessed_cents'] / 100:.2f} was assessed on {fine['assessed_on']} for '{fine['title']}'. See My loans for the balance.",
+                f"fine_assessed:{member_id}:{fine['id']}", loan_id=fine["loan_id"], fine_id=fine["id"])
+
+
+def _notification_member() -> sqlite3.Row | None:
+    """Current student member for notification endpoints, else None."""
+    if g.get("user") is None or g.user["role"] != "student":
+        return None
+    return get_current_member()
+
+
+@app.get("/notifications")
+@login_required
+def notifications():
+    if g.user["role"] != "student":
+        flash("Notifications are in the student portal.", "error")
+        return redirect(url_for("dashboard"))
+
+    member = get_current_member()
+    if member is None:
+        return render_template("no_member.html")
+
+    db = get_db()
+    generate_notifications(db, member["id"], date.today())
+    rows = db.execute(
+        """
+        SELECT id, kind, title, body, loan_id, hold_id, fine_id, due_on,
+               created_on, read_on
+        FROM notifications
+        WHERE member_id = ?
+        ORDER BY created_on DESC, id DESC
+        """,
+        (member["id"],),
+    ).fetchall()
+    return render_template(
+        "notifications.html", member=member, notifications=rows
+    )
+
+
+@app.post("/notifications/<int:notification_id>/read")
+@login_required
+def mark_notification_read(notification_id: int):
+    member = _notification_member()
+    if member is None:
+        flash("Notifications are in the student portal.", "error")
+        return redirect(url_for("dashboard"))
+
+    db = get_db()
+    # Own only; re-marking keeps the first read_on (idempotent). A miss --
+    # unknown id or another member's -- changes nothing and reports the
+    # same generic message, so notification ids cannot be probed.
+    changed = db.execute(
+        """
+        UPDATE notifications
+        SET read_on = COALESCE(read_on, date('now', 'localtime'))
+        WHERE id = ? AND member_id = ?
+        """,
+        (notification_id, member["id"]),
+    )
+    if changed.rowcount != 1:
+        flash("That notification was not found.", "error")
+    else:
+        flash("Marked as read.", "success")
+    return redirect(url_for("notifications"))
+
+
+@app.post("/notifications/read-all")
+@login_required
+def mark_all_notifications_read():
+    member = _notification_member()
+    if member is None:
+        flash("Notifications are in the student portal.", "error")
+        return redirect(url_for("dashboard"))
+
+    db = get_db()
+    db.execute(
+        """
+        UPDATE notifications SET read_on = date('now', 'localtime')
+        WHERE member_id = ? AND read_on IS NULL
+        """,
+        (member["id"],),
+    )
+    flash("All notifications marked as read.", "success")
+    return redirect(url_for("notifications"))
 
 
 # ---------------------------------------------------------------------------
