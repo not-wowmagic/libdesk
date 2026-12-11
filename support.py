@@ -43,6 +43,77 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+# Full copies.status vocabulary once predecessors merge: base pair, 'held'
+# from #27, plus lifecycle states. Targeting the superset composes either
+# order (after #27 keeps 'held' rows; before it, #27's check no-ops).
+COPY_STATUSES = ("available", "on_loan", "held", "damaged", "lost", "withdrawn")
+COPY_LIFECYCLE_COLUMNS = ("status_changed_on", "status_changed_by")
+
+
+def _ensure_copy_lifecycle_statuses(conn: sqlite3.Connection) -> None:
+    """Widen copies.status and add lifecycle stamps, preserving every row.
+
+    SQLite cannot alter a CHECK in place, so rebuild once with the full
+    vocabulary. Idempotent: a complete CHECK + both stamp columns no-ops
+    (fresh seeded databases take this path).
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'copies'"
+    ).fetchone()
+    if row is None:
+        return
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(copies)")}
+    sql_text = row[0] or ""
+    if all(f"'{s}'" in sql_text for s in COPY_STATUSES) and all(
+        c in columns for c in COPY_LIFECYCLE_COLUMNS
+    ):
+        return
+    stamp_select = ", ".join(
+        f"{c}" if c in columns else "NULL" for c in COPY_LIFECYCLE_COLUMNS
+    )
+    status_list = ", ".join(f"'{s}'" for s in COPY_STATUSES)
+    statements = (
+        "CREATE TABLE copies_new (id INTEGER PRIMARY KEY, "
+        "book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, "
+        "accession_no TEXT NOT NULL UNIQUE, "
+        f"status TEXT NOT NULL CHECK (status IN ({status_list})), "
+        "status_changed_on TEXT, status_changed_by TEXT)",
+        "INSERT INTO copies_new (id, book_id, accession_no, status, "
+        f"status_changed_on, status_changed_by) SELECT id, book_id, "
+        f"accession_no, status, {stamp_select} FROM copies",
+        "DROP TABLE copies",
+        "ALTER TABLE copies_new RENAME TO copies",
+        "CREATE INDEX IF NOT EXISTS idx_copies_book_id ON copies(book_id)",
+    )
+    # Per-statement, never executescript(): that implicitly COMMITs a
+    # caller-owned transaction (seed.py / PR #12's savepoint contract).
+    # Inside a caller transaction, rebuild under a savepoint instead; FK
+    # toggling is a no-op there, so a referencing-rows failure rolls back
+    # to the savepoint and leaves the caller's transaction intact.
+    if conn.in_transaction:
+        conn.execute("SAVEPOINT libdesk_copy_lifecycle")
+        try:
+            for statement in statements:
+                conn.execute(statement)
+        except BaseException:
+            conn.execute("ROLLBACK TO libdesk_copy_lifecycle")
+            conn.execute("RELEASE libdesk_copy_lifecycle")
+            raise
+        conn.execute("RELEASE libdesk_copy_lifecycle")
+        return
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in statements:
+                conn.execute(statement)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+
 
 def ensure_support_schema(conn: sqlite3.Connection) -> None:
     """Create support tables and seed defaults if they are missing.
@@ -51,6 +122,7 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
     overwritten.
     """
     conn.executescript(SUPPORT_SCHEMA)
+    _ensure_copy_lifecycle_statuses(conn)
 
     for key, value in DEFAULT_SETTINGS.items():
         conn.execute(

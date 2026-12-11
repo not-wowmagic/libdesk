@@ -36,7 +36,9 @@ def available_copies(conn: sqlite3.Connection, book_id: int) -> tuple[set[int], 
     """Concept: sets and set difference.
 
     Returns (owned, on_loan, available) as sets of copy ids for one title.
-    The available set is computed literally as owned - on_loan.
+    Available is owned minus every copy not free to borrow now (on loan,
+    held, damaged, lost, withdrawn): only status 'available' counts, so
+    lifecycle copies never inflate candidate pairs or shortage inputs.
     """
     owned = {
         row[0]
@@ -50,7 +52,15 @@ def available_copies(conn: sqlite3.Connection, book_id: int) -> tuple[set[int], 
             (book_id,),
         )
     }
-    available = owned - on_loan
+    not_available = {
+        row[0]
+        for row in _rows(
+            conn,
+            "SELECT id FROM copies WHERE book_id = ? AND status != 'available'",
+            (book_id,),
+        )
+    }
+    available = owned - not_available
     return owned, on_loan, available
 
 

@@ -113,7 +113,7 @@ The math is not a separate tour. Each concept lives in a feature:
 
 | Concept | Where it appears |
 |---|---|
-| Sets and set difference | `available = owned − on loan` on the book page and in `dm.available_copies` |
+| Sets and set difference | `available = owned − on loan − not available` (damaged/lost/withdrawn/held) on the book page and in `dm.available_copies` |
 | Cartesian product + policy filter | “Ready to borrow” on a member profile, and the co-borrow recommendations |
 | Relations and zero-one matrix | **Insights → Borrowing relation** grid |
 | Reflexive / symmetric / transitive | **Insights → Reader connections**, with the live counterexample |
