@@ -71,6 +71,21 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS holds (
+    id         INTEGER PRIMARY KEY,
+    member_id  INTEGER NOT NULL REFERENCES members(id),
+    book_id    INTEGER NOT NULL REFERENCES books(id),
+    copy_id    INTEGER REFERENCES copies(id),
+    status     TEXT NOT NULL CHECK (status IN ('queued', 'ready', 'fulfilled', 'expired', 'cancelled')),
+    placed_on  TEXT NOT NULL,
+    ready_on   TEXT,
+    expires_on TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_holds_book_id ON holds(book_id);
+CREATE INDEX IF NOT EXISTS idx_holds_member_id ON holds(member_id);
+CREATE INDEX IF NOT EXISTS idx_holds_copy_id ON holds(copy_id);
 """
 
 # Canonical core schema: seed.py's SCHEMA_SQL with IF NOT EXISTS added.
@@ -83,7 +98,7 @@ CORE_SCHEMA_STATEMENTS = (
     "CREATE TABLE IF NOT EXISTS copies (id INTEGER PRIMARY KEY, "
     "book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, "
     "accession_no TEXT NOT NULL UNIQUE, "
-    "status TEXT NOT NULL CHECK (status IN ('available', 'on_loan')))",
+    "status TEXT NOT NULL CHECK (status IN ('available', 'on_loan', 'held', 'damaged', 'lost', 'withdrawn')))",
     "CREATE TABLE IF NOT EXISTS members (id INTEGER PRIMARY KEY, "
     "name TEXT NOT NULL, course TEXT NOT NULL, "
     "year_level INTEGER NOT NULL CHECK (year_level BETWEEN 1 AND 4))",
@@ -98,6 +113,48 @@ CORE_SCHEMA_STATEMENTS = (
 def dev_mode_enabled() -> bool:
     """True only when LIBDESK_DEV is exactly ``1`` (demo mode)."""
     return os.environ.get(DEV_ENV, "") == "1"
+
+
+def _ensure_held_copy_status(conn: sqlite3.Connection) -> None:
+    """Let copies carry the full status superset, incl. 'held'.
+
+    Older databases were seeded with a CHECK that only allows 'available'
+    and 'on_loan', which SQLite cannot alter in place, so rebuild the
+    copies table once with the wider CHECK (the superset later lifecycle
+    statuses must survive in). Idempotent: a database whose copies CHECK
+    already mentions 'damaged' is left untouched.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'copies'"
+    ).fetchone()
+    if row is None or "'damaged'" in (row[0] or ""):
+        return
+    # FK toggling requires being outside a transaction, and an
+    # executescript here would commit a caller's open transaction
+    # (seed.py / SAVEPOINT callers rely on theirs staying open). Inside
+    # a caller transaction, defer: the next autocommit ensure rebuilds.
+    if conn.in_transaction:
+        return
+    fk_was_on = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+    conn.executescript(
+        f"""
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE copies_new (
+            id           INTEGER PRIMARY KEY,
+            book_id      INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+            accession_no TEXT NOT NULL UNIQUE,
+            status       TEXT NOT NULL CHECK (status IN ('available', 'on_loan', 'held', 'damaged', 'lost', 'withdrawn'))
+        );
+        INSERT INTO copies_new (id, book_id, accession_no, status)
+            SELECT id, book_id, accession_no, status FROM copies;
+        DROP TABLE copies;
+        ALTER TABLE copies_new RENAME TO copies;
+        CREATE INDEX IF NOT EXISTS idx_copies_book_id ON copies(book_id);
+        COMMIT;
+        PRAGMA foreign_keys = {'ON' if fk_was_on else 'OFF'};
+        """
+    )
 
 
 def bootstrap_credentials() -> tuple[str, str, str] | None:
@@ -388,3 +445,4 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
     """
     _run_migrations(conn)
     _ensure_support_defaults(conn)
+    _ensure_held_copy_status(conn)

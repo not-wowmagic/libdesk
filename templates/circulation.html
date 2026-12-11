@@ -76,6 +76,16 @@
               {% endfor %}
             </optgroup>
           {% endfor %}
+          {% for title, copies in held_by_title.items() %}
+            <optgroup label="{{ title }} — held at desk">
+              {% for copy in copies %}
+                <option value="{{ copy.id }}"
+                  {% if selected_copy == copy.id %}selected{% endif %}>
+                  {{ copy.accession_no }} · Held for {{ copy.holder_name }} · pick up by {{ copy.held_expires_on|datefmt }}
+                </option>
+              {% endfor %}
+            </optgroup>
+          {% endfor %}
         </select>
       </div>
 
@@ -107,6 +117,7 @@
       <p class="form-note">
         A member cannot hold two copies of the same title. The desk checks
         availability and the duplicate-title rule before writing the loan.
+        A copy held for pickup can only be issued to the member it waits for.
       </p>
     </form>
   </section>

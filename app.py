@@ -763,6 +763,167 @@ def history_rows(
     ).fetchall()
 
 
+MAX_ACTIVE_HOLDS = 3
+HOLD_PICKUP_DAYS = 7
+ACTIVE_HOLD_STATUSES = ("queued", "ready")
+
+
+def _assign_copy_to_first_queued(db, copy_id, book_id, today):
+    """Bind a free copy to the first queued hold for its title.
+
+    Sets that hold ready with a fresh pickup window (ready today, expires
+    today + HOLD_PICKUP_DAYS) and marks the copy held. Returns the holder
+    name, or None when nobody is queued (caller frees the copy).
+    """
+    nxt = db.execute(
+        """
+        SELECT h.id, m.name AS member_name FROM holds h
+        JOIN members m ON m.id = h.member_id
+        WHERE h.book_id = ? AND h.status = 'queued'
+        ORDER BY h.placed_on, h.id
+        LIMIT 1
+        """,
+        (book_id,),
+    ).fetchone()
+    if nxt is None:
+        return None
+    expires_on = today + timedelta(days=HOLD_PICKUP_DAYS)
+    changed = db.execute(
+        "UPDATE holds SET status = 'ready', copy_id = ?, ready_on = ?, "
+        "expires_on = ? WHERE id = ? AND status = 'queued'",
+        (copy_id, today.isoformat(), expires_on.isoformat(), nxt["id"]),
+    )
+    if changed.rowcount != 1:
+        return None
+    db.execute(
+        "UPDATE copies SET status = 'held' WHERE id = ?", (copy_id,)
+    )
+    return nxt["member_name"]
+
+
+def _free_or_reassign_copy(db, copy_id, book_id, today):
+    """After a copy leaves a ready hold: next queued hold takes it, else shelf."""
+    holder = _assign_copy_to_first_queued(db, copy_id, book_id, today)
+    if holder is None:
+        db.execute(
+            "UPDATE copies SET status = 'available' WHERE id = ?", (copy_id,)
+        )
+    return holder
+
+
+def expire_ready_holds(db, today=None):
+    """Lazily expire ready holds past their pickup window (no cron).
+
+    An expired ready hold frees its copy to the next queued hold with a
+    fresh window starting today, or back to the shelf when the queue ends.
+    Safe to call at the top of every relevant read/action.
+    """
+    day = today or date.today()
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        try:
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error:
+            # Locked DB (another writer holds BEGIN IMMEDIATE): expiry is
+            # lazy, so defer to the next unlocked call instead of failing
+            # the read/action that merely piggybacks on it. The caller's
+            # own write path still hits the lock and refuses as before.
+            return 0
+    try:
+        stale = db.execute(
+            """
+            SELECT h.id, h.copy_id, h.book_id FROM holds h
+            WHERE h.status = 'ready' AND h.expires_on < ?
+            ORDER BY h.expires_on, h.id
+            """,
+            (day.isoformat(),),
+        ).fetchall()
+        count = 0
+        for hold in stale:
+            changed = db.execute(
+                "UPDATE holds SET status = 'expired' "
+                "WHERE id = ? AND status = 'ready'",
+                (hold["id"],),
+            )
+            if changed.rowcount != 1:
+                continue
+            count += 1
+            if hold["copy_id"] is not None:
+                _free_or_reassign_copy(
+                    db, hold["copy_id"], hold["book_id"], day
+                )
+    except sqlite3.Error:
+        if own_transaction and db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    if own_transaction:
+        db.execute("COMMIT")
+    return count
+
+
+def active_hold_by_another_member(db, member_id, book_id, copy_id=None):
+    """PR #24 seam: another member's queued/ready hold on this title/copy.
+
+    Title-level queued holds (copy_id NULL) block too, so a renewal can be
+    refused while the other member is still waiting for a copy to return.
+    """
+    sql = (
+        "SELECT 1 FROM holds WHERE member_id <> ? "
+        "AND status IN ('queued', 'ready') AND (book_id = ?"
+    )
+    params: list[object] = [member_id, book_id]
+    if copy_id is not None:
+        sql += " OR copy_id = ?"
+        params.append(copy_id)
+    sql += ") LIMIT 1"
+    return db.execute(sql, params).fetchone() is not None
+
+
+def hold_queue(db, book_id):
+    """Active holds for a title in FIFO order, with 1-based positions."""
+    rows = db.execute(
+        """
+        SELECT h.id, h.member_id, h.book_id, h.copy_id, h.status,
+               h.placed_on, h.ready_on, h.expires_on,
+               m.name AS member_name, c.accession_no
+        FROM holds h
+        JOIN members m ON m.id = h.member_id
+        LEFT JOIN copies c ON c.id = h.copy_id
+        WHERE h.book_id = ? AND h.status IN ('queued', 'ready')
+        ORDER BY h.placed_on, h.id
+        """,
+        (book_id,),
+    ).fetchall()
+    return [
+        {**dict(row), "position": index}
+        for index, row in enumerate(rows, start=1)
+    ]
+
+
+def my_hold_rows(db, member_id):
+    """A member's active holds with title, copy, and queue position."""
+    rows = db.execute(
+        """
+        SELECT h.id, h.member_id, h.book_id, h.copy_id, h.status,
+               h.placed_on, h.ready_on, h.expires_on,
+               b.title, c.accession_no
+        FROM holds h
+        JOIN books b ON b.id = h.book_id
+        LEFT JOIN copies c ON c.id = h.copy_id
+        WHERE h.member_id = ? AND h.status IN ('queued', 'ready')
+        ORDER BY h.placed_on, h.id
+        """,
+        (member_id,),
+    ).fetchall()
+    positions = {}
+    for book_id in {row["book_id"] for row in rows}:
+        for item in hold_queue(db, book_id):
+            positions[item["id"]] = item["position"]
+    return [
+        {**dict(row), "position": positions.get(row["id"])} for row in rows
+    ]
+
+
 def popular_books(
     db: sqlite3.Connection, limit: int = 5
 ) -> list[sqlite3.Row]:
@@ -1119,6 +1280,7 @@ def dashboard_stats(db: sqlite3.Connection) -> dict:
 @app.get("/")
 @login_required
 def dashboard():
+    expire_ready_holds(get_db())
     if g.user["role"] == "student":
         return student_dashboard()
     return librarian_dashboard()
@@ -1304,6 +1466,7 @@ def my_loans():
         return redirect(url_for("circulation"))
 
     db = get_db()
+    expire_ready_holds(db)
     member = get_current_member()
     if member is None:
         return render_template("no_member.html")
@@ -1320,6 +1483,7 @@ def my_loans():
         renewal_states={
             loan["id"]: _renewal_availability(db, loan) for loan in active_loans
         },
+        my_holds=my_hold_rows(db, member["id"]),
     )
 
 
@@ -1331,6 +1495,7 @@ def my_loans():
 @login_required
 def catalog():
     db = get_db()
+    expire_ready_holds(db)
     query = (request.args.get("q") or "").strip()
     category = (request.args.get("category") or "").strip()
     availability = (request.args.get("availability") or "").strip()
@@ -1377,6 +1542,7 @@ def catalog():
 @login_required
 def book_detail(book_id: int):
     db = get_db()
+    expire_ready_holds(db)
     book = db.execute(
         """
         SELECT b.id, b.title, b.author, b.isbn, b.category,
@@ -1407,11 +1573,17 @@ def book_detail(book_id: int):
             SELECT c.id, c.accession_no, c.status,
                    l.id AS loan_id, l.borrowed_on, l.due_on,
                    m.name AS borrower,
+                   held_hold.id AS held_hold_id,
+                   held_member.name AS held_for,
+                   held_hold.expires_on AS held_expires_on,
                    CAST(julianday(date('now', 'localtime')) - julianday(l.due_on)
                         AS INTEGER) AS days_late
             FROM copies c
             LEFT JOIN loans l ON l.copy_id = c.id AND l.returned_on IS NULL
             LEFT JOIN members m ON m.id = l.member_id
+            LEFT JOIN holds held_hold
+                   ON held_hold.copy_id = c.id AND held_hold.status = 'ready'
+            LEFT JOIN members held_member ON held_member.id = held_hold.member_id
             WHERE c.book_id = ?
             ORDER BY c.accession_no
             """,
@@ -1450,6 +1622,49 @@ def book_detail(book_id: int):
     )
     copies_old, copies_field, _copies_id = _take_old_form("add_copies")
 
+    held_ids = {
+        row["id"] for row in copies if row["status"] == "held"
+    }
+    queue = hold_queue(db, book_id)
+    current_member = get_current_member()
+    own_hold = next(
+        (
+            item
+            for item in queue
+            if current_member is not None
+            and item["member_id"] == current_member["id"]
+        ),
+        None,
+    )
+    # Cosmetic mirror of the place-hold policy; the POST re-checks server-side.
+    own_active = (
+        len(my_hold_rows(db, current_member["id"]))
+        if current_member is not None
+        else 0
+    )
+    on_loan_here = current_member is not None and db.execute(
+        """
+        SELECT 1 FROM loans l
+        JOIN copies c ON c.id = l.copy_id
+        WHERE l.member_id = ? AND c.book_id = ? AND l.returned_on IS NULL
+        LIMIT 1
+        """,
+        (current_member["id"], book_id),
+    ).fetchone() is not None
+    can_place_hold = (
+        current_member is not None
+        and own_hold is None
+        and own_active < MAX_ACTIVE_HOLDS
+        and not on_loan_here
+    )
+    member_list = (
+        db.execute(
+            "SELECT id, name, course FROM members ORDER BY name COLLATE NOCASE"
+        ).fetchall()
+        if g.user["role"] == "librarian"
+        else []
+    )
+
     return render_template(
         "book_detail.html",
         book=book,
@@ -1457,10 +1672,20 @@ def book_detail(book_id: int):
         copies_old=copies_old,
         copies_field=copies_field,
         history=history,
+        queue=queue,
+        own_hold=own_hold,
+        can_place_hold=can_place_hold,
+        own_active_holds=own_active,
+        has_title_on_loan=on_loan_here,
+        members=member_list,
+        csrf_token=generate_csrf_token(),
         related=related_books(db, book_id, limit=4),
         owned_labels=[copy_labels[i] for i in sorted(owned)],
         on_loan_labels=[copy_labels[i] for i in sorted(on_loan)],
-        available_labels=[copy_labels[i] for i in sorted(available)],
+        available_labels=[
+            copy_labels[i] for i in sorted(available) if i not in held_ids
+        ],
+        held_labels=[copy_labels[i] for i in sorted(held_ids)],
         available_copy_id=available_copy_id,
         is_librarian=is_librarian,
     )
@@ -1566,6 +1791,7 @@ def edit_book(book_id: int):
 @librarian_required
 def add_copies(book_id: int):
     db = get_db()
+    expire_ready_holds(db)
     book = db.execute("SELECT id, title FROM books WHERE id = ?", (book_id,)).fetchone()
     if book is None:
         abort(404)
@@ -1586,6 +1812,9 @@ def add_copies(book_id: int):
                 "INSERT INTO copies (id, book_id, accession_no, status) "
                 "VALUES (?, ?, ?, 'available')",
                 (copy_id, book_id, f"A{copy_id:04d}"),
+            )
+            _assign_copy_to_first_queued(
+                db, copy_id, book_id, date.today()
             )
         db.execute("COMMIT")
     except sqlite3.Error:
@@ -1623,6 +1852,7 @@ def delete_book(book_id: int):
 
     try:
         db.execute("BEGIN IMMEDIATE")
+        db.execute("DELETE FROM holds WHERE book_id = ?", (book_id,))
         db.execute(
             "DELETE FROM loans WHERE copy_id IN "
             "(SELECT id FROM copies WHERE book_id = ?)",
@@ -1846,8 +2076,31 @@ def delete_member(member_id: int):
         )
         return redirect(url_for("members"))
 
+    active_holds = db.execute(
+        """
+        SELECT COUNT(*) FROM holds
+        WHERE member_id = ? AND status IN ('queued', 'ready')
+        """,
+        (member_id,),
+    ).fetchone()[0]
+    if active_holds:
+        flash(
+            f"Remove refused: {member['name']} still has "
+            f"{active_holds} active hold(s).",
+            "error",
+        )
+        return redirect(url_for("members"))
+
     try:
         db.execute("BEGIN IMMEDIATE")
+        db.execute(
+            """
+            DELETE FROM holds
+            WHERE member_id = ?
+              AND status IN ('fulfilled', 'expired', 'cancelled')
+            """,
+            (member_id,),
+        )
         db.execute("DELETE FROM loans WHERE member_id = ?", (member_id,))
         db.execute("DELETE FROM members WHERE id = ?", (member_id,))
         db.execute("COMMIT")
@@ -2009,6 +2262,243 @@ def remove_portal_account(member_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Holds
+# ---------------------------------------------------------------------------
+
+def _hold_back_url(fallback_book_id=None):
+    next_url = request.form.get("next") or ""
+    if fallback_book_id is not None:
+        return redirect(
+            safe_next(
+                next_url, url_for("book_detail", book_id=fallback_book_id)
+            )
+        )
+    return redirect(safe_next(next_url, url_for("my_loans")))
+
+
+@app.post("/holds")
+@login_required
+def place_hold():
+    """Place a title-level hold (Decision D3: FIFO queue, max 3 active).
+
+    Students place for themselves; a librarian at the desk places for the
+    member named in the form. Every refusal is decided here, server-side,
+    inside one immediate transaction; the buttons on book detail only
+    mirror this policy.
+    """
+    db = get_db()
+    expire_ready_holds(db)
+    book_id = request.form.get("book_id", type=int)
+    book = (
+        db.execute("SELECT id, title FROM books WHERE id = ?", (book_id,))
+        .fetchone()
+        if book_id is not None
+        else None
+    )
+    if book is None:
+        abort(404)
+
+    back = _hold_back_url(book_id)
+    supplied_member = request.form.get("member_id", type=int)
+    if g.user["role"] == "librarian":
+        holder_id = supplied_member
+    else:
+        holder_id = g.user["member_id"]
+        if supplied_member is not None and supplied_member != holder_id:
+            flash(
+                "Hold refused: students can only place holds for themselves.",
+                "error",
+            )
+            return back
+    if holder_id is None:
+        flash("Hold refused: choose a valid member first.", "error")
+        return back
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        holder = db.execute(
+            "SELECT id, name FROM members WHERE id = ?", (holder_id,)
+        ).fetchone()
+        if holder is None:
+            db.execute("ROLLBACK")
+            flash("Hold refused: choose a valid member first.", "error")
+            return back
+
+        duplicate = db.execute(
+            """
+            SELECT 1 FROM holds
+            WHERE member_id = ? AND book_id = ?
+              AND status IN ('queued', 'ready')
+            LIMIT 1
+            """,
+            (holder_id, book_id),
+        ).fetchone()
+        if duplicate is not None:
+            db.execute("ROLLBACK")
+            flash(
+                f"Hold refused: {holder['name']} already has an active "
+                f"hold on '{book['title']}'.",
+                "error",
+            )
+            return back
+
+        on_loan = db.execute(
+            """
+            SELECT 1 FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            WHERE l.member_id = ? AND c.book_id = ? AND l.returned_on IS NULL
+            LIMIT 1
+            """,
+            (holder_id, book_id),
+        ).fetchone()
+        if on_loan is not None:
+            db.execute("ROLLBACK")
+            flash(
+                f"Hold refused: {holder['name']} already has "
+                f"'{book['title']}' on loan.",
+                "error",
+            )
+            return back
+
+        active_count = db.execute(
+            """
+            SELECT COUNT(*) FROM holds
+            WHERE member_id = ? AND status IN ('queued', 'ready')
+            """,
+            (holder_id,),
+        ).fetchone()[0]
+        if active_count >= MAX_ACTIVE_HOLDS:
+            db.execute("ROLLBACK")
+            flash(
+                f"Hold refused: {holder['name']} already has "
+                f"{MAX_ACTIVE_HOLDS} active holds (the maximum).",
+                "error",
+            )
+            return back
+
+        today = date.today()
+        cursor = db.execute(
+            """
+            INSERT INTO holds (member_id, book_id, copy_id, status, placed_on)
+            VALUES (?, ?, NULL, 'queued', ?)
+            """,
+            (holder_id, book_id, today.isoformat()),
+        )
+        hold_id = cursor.lastrowid
+        # A copy already on the shelf goes straight to the front of the
+        # queue; otherwise the hold waits for the next return.
+        free_copy = db.execute(
+            """
+            SELECT id FROM copies
+            WHERE book_id = ? AND status = 'available'
+            ORDER BY accession_no
+            LIMIT 1
+            """,
+            (book_id,),
+        ).fetchone()
+        if free_copy is not None:
+            _assign_copy_to_first_queued(
+                db, free_copy["id"], book_id, today
+            )
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        flash("Hold refused: the database rejected the hold.", "error")
+        return back
+
+    hold = db.execute(
+        "SELECT status, expires_on FROM holds WHERE id = ?", (hold_id,)
+    ).fetchone()
+    if hold["status"] == "ready":
+        ready_until = date.fromisoformat(hold["expires_on"]).strftime(
+            "%b %d, %Y"
+        )
+        flash(
+            f"Hold placed on '{book['title']}' for {holder['name']}: "
+            f"ready at the desk until {ready_until}.",
+            "success",
+        )
+    else:
+        flash(
+            f"Hold placed on '{book['title']}' for {holder['name']}: "
+            "queued for the next returned copy.",
+            "success",
+        )
+    return back
+
+
+@app.post("/holds/<int:hold_id>/cancel")
+@login_required
+def cancel_hold(hold_id: int):
+    """Cancel a hold. Owner any time; a librarian may cancel any hold."""
+    db = get_db()
+    expire_ready_holds(db)
+    hold = db.execute(
+        """
+        SELECT h.id, h.member_id, h.book_id, h.copy_id, h.status,
+               b.title, m.name AS member_name
+        FROM holds h
+        JOIN books b ON b.id = h.book_id
+        JOIN members m ON m.id = h.member_id
+        WHERE h.id = ?
+        """,
+        (hold_id,),
+    ).fetchone()
+    if hold is None:
+        abort(404)
+
+    is_librarian = g.user["role"] == "librarian"
+    back = _hold_back_url(hold["book_id"])
+    if not is_librarian and hold["member_id"] != g.user["member_id"]:
+        flash(
+            "Cancel refused: that hold belongs to another member.", "error"
+        )
+        return back
+    if hold["status"] not in ACTIVE_HOLD_STATUSES:
+        flash(
+            f"Cancel refused: that hold is already {hold['status']}.",
+            "error",
+        )
+        return back
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        fresh = db.execute(
+            "SELECT status, copy_id, book_id FROM holds WHERE id = ?",
+            (hold_id,),
+        ).fetchone()
+        if fresh is None or fresh["status"] not in ACTIVE_HOLD_STATUSES:
+            db.execute("ROLLBACK")
+            flash("Cancel refused: that hold is no longer active.", "error")
+            return back
+        changed = db.execute(
+            "UPDATE holds SET status = 'cancelled' "
+            "WHERE id = ? AND status IN ('queued', 'ready')",
+            (hold_id,),
+        )
+        if changed.rowcount != 1:
+            db.execute("ROLLBACK")
+            flash("Cancel refused: that hold is no longer active.", "error")
+            return back
+        if fresh["status"] == "ready" and fresh["copy_id"] is not None:
+            _free_or_reassign_copy(
+                db, fresh["copy_id"], fresh["book_id"], date.today()
+            )
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        flash("Cancel refused: the database rejected the change.", "error")
+        return back
+
+    flash(
+        f"Cancelled the hold on '{hold['title']}' for "
+        f"{hold['member_name']}.",
+        "success",
+    )
+    return back
+
+
+# ---------------------------------------------------------------------------
 # Circulation
 # ---------------------------------------------------------------------------
 
@@ -2016,6 +2506,7 @@ def remove_portal_account(member_id: int):
 @librarian_required
 def circulation():
     db = get_db()
+    expire_ready_holds(db)
     query = (request.args.get("q") or "").strip()
     status = (request.args.get("status") or "all").strip()
     selected_member = request.args.get("member", type=int)
@@ -2053,13 +2544,43 @@ def circulation():
     for copy in available_copies:
         available_by_title[copy["title"]].append(copy)
 
-    if selected_copy not in {row["id"] for row in available_copies}:
+    held_copies = db.execute(
+        """
+        SELECT c.id, c.accession_no, c.status,
+               b.id AS book_id, b.title, b.author, b.category,
+               h.member_id AS holder_id, m.name AS holder_name,
+               h.expires_on AS held_expires_on
+        FROM copies c
+        JOIN books b ON b.id = c.book_id
+        JOIN holds h ON h.copy_id = c.id AND h.status = 'ready'
+        JOIN members m ON m.id = h.member_id
+        WHERE c.status = 'held'
+        ORDER BY b.title COLLATE NOCASE, c.accession_no
+        """
+    ).fetchall()
+    held_by_title: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    for copy in held_copies:
+        held_by_title[copy["title"]].append(copy)
+
+    selectable_ids = {row["id"] for row in available_copies} | {
+        row["id"] for row in held_copies
+    }
+    if selected_copy not in selectable_ids:
         selected_copy = None
     if selected_copy is None and requested_book is not None:
         selected_copy = next(
             (
                 row["id"]
                 for row in available_copies
+                if row["book_id"] == requested_book
+            ),
+            None,
+        )
+    if selected_copy is None and requested_book is not None:
+        selected_copy = next(
+            (
+                row["id"]
+                for row in held_copies
                 if row["book_id"] == requested_book
             ),
             None,
@@ -2085,6 +2606,7 @@ def circulation():
         "circulation.html",
         members=member_list,
         available_by_title=available_by_title,
+        held_by_title=held_by_title,
         selected_member=selected_member,
         selected_copy=selected_copy,
         loans=loans,
@@ -2135,6 +2657,7 @@ def _borrow_impl():
         return redirect(url_for("dashboard"))
 
     db = get_db()
+    expire_ready_holds(db)
     member_id = request.form.get("member_id", type=int)
     days = request.form.get("days", type=int)
     copy_id = request.form.get("copy_id", type=int)
@@ -2206,9 +2729,54 @@ def _borrow_impl():
         )
         return _refuse("borrow", copy_culprit, back_url)
 
-    if copy["status"] != "available":
+    ready_hold = db.execute(
+        """
+        SELECT id, member_id FROM holds
+        WHERE copy_id = ? AND status = 'ready'
+        ORDER BY placed_on, id
+        LIMIT 1
+        """,
+        (copy["id"],),
+    ).fetchone()
+    if ready_hold is not None and ready_hold["member_id"] != member["id"]:
+        flash(
+            f"Borrow refused: copy {copy['accession_no']} is on hold "
+            "for another member.",
+            "error",
+        )
+        return back
+
+    ready_elsewhere = db.execute(
+        """
+        SELECT c.accession_no FROM holds h
+        JOIN copies c ON c.id = h.copy_id
+        WHERE h.member_id = ? AND h.book_id = ? AND h.status = 'ready'
+          AND h.copy_id <> ?
+        LIMIT 1
+        """,
+        (member["id"], copy["book_id"], copy["id"]),
+    ).fetchone()
+    if ready_elsewhere is not None:
+        flash(
+            f"Borrow refused: {member['name']} already has copy "
+            f"{ready_elsewhere['accession_no']} of '{copy['title']}' "
+            "ready for pickup.",
+            "error",
+        )
+        return back
+
+    if copy["status"] not in ("available", "held"):
         flash(
             f"Borrow refused: copy {copy['accession_no']} is already on loan.",
+            "error",
+        )
+        return _refuse("borrow", copy_culprit, back_url)
+    if copy["status"] == "held" and (
+        ready_hold is None or ready_hold["member_id"] != member["id"]
+    ):
+        flash(
+            f"Borrow refused: copy {copy['accession_no']} is on hold "
+            "for another member.",
             "error",
         )
         return _refuse("borrow", copy_culprit, back_url)
@@ -2233,9 +2801,45 @@ def _borrow_impl():
 
     try:
         db.execute("BEGIN IMMEDIATE")
+        # Re-check inside the write transaction: the ready holder may have
+        # changed since the pre-check read above.
+        ready_hold = db.execute(
+            """
+            SELECT id, member_id FROM holds
+            WHERE copy_id = ? AND status = 'ready'
+            ORDER BY placed_on, id
+            LIMIT 1
+            """,
+            (copy["id"],),
+        ).fetchone()
+        if ready_hold is not None and ready_hold["member_id"] != member["id"]:
+            db.execute("ROLLBACK")
+            flash(
+                f"Borrow refused: copy {copy['accession_no']} is on hold "
+                "for another member.",
+                "error",
+            )
+            return back
+        ready_elsewhere = db.execute(
+            """
+            SELECT 1 FROM holds
+            WHERE member_id = ? AND book_id = ? AND status = 'ready'
+              AND copy_id <> ?
+            LIMIT 1
+            """,
+            (member["id"], copy["book_id"], copy["id"]),
+        ).fetchone()
+        if ready_elsewhere is not None:
+            db.execute("ROLLBACK")
+            flash(
+                f"Borrow refused: {member['name']} already has another "
+                f"copy of '{copy['title']}' ready for pickup.",
+                "error",
+            )
+            return back
         changed = db.execute(
             "UPDATE copies SET status = 'on_loan' "
-            "WHERE id = ? AND status = 'available'",
+            "WHERE id = ? AND status IN ('available', 'held')",
             (copy["id"],),
         )
         if changed.rowcount != 1:
@@ -2245,6 +2849,12 @@ def _borrow_impl():
                 "error",
             )
             return _refuse("borrow", copy_culprit, back_url)
+        if ready_hold is not None:
+            db.execute(
+                "UPDATE holds SET status = 'fulfilled' "
+                "WHERE id = ? AND status = 'ready'",
+                (ready_hold["id"],),
+            )
 
         borrowed_on = date.today()
         due_on = borrowed_on + timedelta(days=days)
@@ -2280,7 +2890,11 @@ def _borrow_impl():
     # success message must not be reported by the outer wrapper as a
     # refusal. Flash success without counts in that rare case.
     try:
-        owned, _on_loan, available = dm.available_copies(db, copy["book_id"])
+        owned, _on_loan, _available = dm.available_copies(db, copy["book_id"])
+        available_now = db.execute(
+            "SELECT COUNT(*) FROM copies WHERE book_id = ? AND status = 'available'",
+            (copy["book_id"],),
+        ).fetchone()[0]
     except sqlite3.Error:
         flash(
             f"Borrowed '{copy['title']}' ({copy['accession_no']}) for "
@@ -2290,7 +2904,7 @@ def _borrow_impl():
     else:
         flash(
             f"Borrowed '{copy['title']}' ({copy['accession_no']}) for "
-            f"{member['name']} · {len(available)} of {len(owned)} available.",
+            f"{member['name']} · {available_now} of {len(owned)} available.",
             "success",
         )
     return back
@@ -2318,6 +2932,7 @@ def return_loan():
 
 def _return_loan_impl():
     db = get_db()
+    expire_ready_holds(db)
     loan_id = request.form.get("loan_id", type=int)
     next_url = request.form.get("next") or ""
 
@@ -2351,6 +2966,8 @@ def _return_loan_impl():
         flash("Return refused: that loan was already returned.", "error")
         return back
 
+    held_for = None
+    held_expires_on = None
     try:
         db.execute("BEGIN IMMEDIATE")
         changed = db.execute(
@@ -2366,6 +2983,19 @@ def _return_loan_impl():
             "UPDATE copies SET status = 'available' WHERE id = ?",
             (loan["copy_id"],),
         )
+        held_for = _assign_copy_to_first_queued(
+            db, loan["copy_id"], loan["book_id"], date.today()
+        )
+        if held_for is not None:
+            held_expires_on = db.execute(
+                """
+                SELECT expires_on FROM holds
+                WHERE copy_id = ? AND status = 'ready'
+                ORDER BY placed_on, id DESC
+                LIMIT 1
+                """,
+                (loan["copy_id"],),
+            ).fetchone()[0]
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
         if db.in_transaction:
@@ -2381,7 +3011,11 @@ def _return_loan_impl():
     # Committed already; see borrow(): never let a reread failure for
     # the success message masquerade as a refusal.
     try:
-        owned, _on_loan, available = dm.available_copies(db, loan["book_id"])
+        owned, _on_loan, _available = dm.available_copies(db, loan["book_id"])
+        available_now = db.execute(
+            "SELECT COUNT(*) FROM copies WHERE book_id = ? AND status = 'available'",
+            (loan["book_id"],),
+        ).fetchone()[0]
     except sqlite3.Error:
         flash(
             f"Returned '{loan['title']}' ({loan['accession_no']}) from "
@@ -2389,11 +3023,19 @@ def _return_loan_impl():
             "success",
         )
     else:
-        flash(
-            f"Returned '{loan['title']}' ({loan['accession_no']}) from "
-            f"{loan['member_name']} · {len(available)} of {len(owned)} available.",
-            "success",
-        )
+        if held_for is not None:
+            flash(
+                f"Returned '{loan['title']}' ({loan['accession_no']}) from "
+                f"{loan['member_name']} · on hold at the desk for {held_for} "
+                f"until {held_expires_on}.",
+                "success",
+            )
+        else:
+            flash(
+                f"Returned '{loan['title']}' ({loan['accession_no']}) from "
+                f"{loan['member_name']} · {available_now} of {len(owned)} available.",
+                "success",
+            )
     return back
 
 

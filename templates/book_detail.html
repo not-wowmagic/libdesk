@@ -67,6 +67,10 @@
         <span>{{ owned_labels|length }} owned</span>
         <span class="set-op">−</span>
         <span>{{ on_loan_labels|length }} on loan</span>
+        {% if held_labels %}
+          <span class="set-op">−</span>
+          <span>{{ held_labels|length }} held</span>
+        {% endif %}
         <span class="set-op">=</span>
         <strong>{{ available_labels|length }} available</strong>
       </div>
@@ -88,7 +92,89 @@
             {% endfor %}
           </div>
         </div>
+        {% if held_labels %}
+          <div>
+            <h3 class="minor-title">Held at desk</h3>
+            <div class="chip-row">
+              {% for label in held_labels %}<span class="chip mono">{{ label }}</span>{% endfor %}
+            </div>
+          </div>
+        {% endif %}
       </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Holds queue</h2>
+          <p>First in line gets a returned copy for 7 days.</p>
+        </div>
+        <span class="badge navy">{{ queue|length }} waiting</span>
+      </div>
+
+      {% if queue %}
+        <div class="related-list">
+          {% for hold in queue %}
+            <div class="related-row">
+              <span class="related-mark">{{ hold.position }}</span>
+              <span class="related-text">
+                <strong>{{ hold.member_name }}{% if own_hold and hold.id == own_hold.id %} (you){% endif %}</strong>
+                <small>
+                  {% if hold.status == "ready" %}
+                    Ready at desk · pick up by {{ hold.expires_on|datefmt }}
+                  {% else %}
+                    Queued since {{ hold.placed_on|datefmt }}
+                  {% endif %}
+                </small>
+              </span>
+              {% if is_librarian or (own_hold and hold.id == own_hold.id) %}
+                <form method="post" action="{{ url_for('cancel_hold', hold_id=hold.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="next" value="{{ url_for('book_detail', book_id=book.id) }}">
+                  <button class="btn small secondary" type="submit">Cancel</button>
+                </form>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="muted small">No holds on this title yet.</p>
+      {% endif %}
+
+      {% if is_librarian %}
+        <form class="inline-form" method="post" action="{{ url_for('place_hold') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="book_id" value="{{ book.id }}">
+          <input type="hidden" name="next" value="{{ url_for('book_detail', book_id=book.id) }}">
+          <div class="field grow">
+            <label for="hold-member">Place hold for member</label>
+            <select id="hold-member" name="member_id" required>
+              <option value="">Choose a member…</option>
+              {% for member in members %}
+                <option value="{{ member.id }}">{{ member.id|mid }} · {{ member.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <button class="btn secondary" type="submit">Place hold</button>
+        </form>
+      {% elif own_hold %}
+        <p class="muted small">
+          Your hold is number {{ own_hold.position }} in the queue.
+        </p>
+      {% elif can_place_hold %}
+        <form method="post" action="{{ url_for('place_hold') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="book_id" value="{{ book.id }}">
+          <input type="hidden" name="next" value="{{ url_for('book_detail', book_id=book.id) }}">
+          <button class="btn primary block" type="submit">Place hold</button>
+        </form>
+      {% elif has_title_on_loan %}
+        <p class="muted small">You already have this title on loan.</p>
+      {% elif own_active_holds >= 3 %}
+        <p class="muted small">You have 3 active holds, the maximum.</p>
+      {% else %}
+        <p class="muted small">Sign in with a member account to place a hold.</p>
+      {% endif %}
     </section>
 
     {% if is_librarian %}
@@ -142,15 +228,19 @@
             <td>
               {% if copy.status == "available" %}
                 <span class="badge green">Available</span>
+              {% elif copy.status == "held" %}
+                <span class="badge navy">Held at desk</span>
               {% else %}
                 <span class="badge amber">On loan</span>
               {% endif %}
             </td>
             {% if is_librarian %}
-            <td>{{ copy.borrower or "—" }}</td>
+            <td>{{ copy.borrower or (("Held for " ~ copy.held_for) if copy.held_for else "—") }}</td>
             <td class="nowrap">
               {% if copy.due_on %}
                 {{ copy.due_on|datefmt }} {{ loan_badge(copy.days_late or 0) }}
+              {% elif copy.held_expires_on %}
+                Pickup by {{ copy.held_expires_on|datefmt }}
               {% else %}
                 —
               {% endif %}

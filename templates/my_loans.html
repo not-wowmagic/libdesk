@@ -102,6 +102,60 @@
 <section class="table-card">
   <header class="table-card-head">
     <div>
+      <h2>My holds</h2>
+      <p>Up to 3 active holds. A ready copy waits at the desk for 7 days.</p>
+    </div>
+    <span class="count-pill">{{ my_holds|length }}</span>
+  </header>
+  {% if my_holds %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr><th>Book</th><th>Status</th><th>Copy</th><th>Pickup by</th><th class="actions-col"></th></tr>
+        </thead>
+        <tbody>
+          {% for hold in my_holds %}
+            <tr>
+              <td>
+                <div class="cell-title">
+                  <a href="{{ url_for('book_detail', book_id=hold.book_id) }}">{{ hold.title }}</a>
+                </div>
+              </td>
+              <td>
+                {% if hold.status == "ready" %}
+                  <span class="badge navy">Ready at desk</span>
+                  <span class="muted small">Number {{ hold.position }} in line</span>
+                {% else %}
+                  <span class="badge amber">Queued</span>
+                  <span class="muted small">Number {{ hold.position }} in line</span>
+                {% endif %}
+              </td>
+              <td class="mono">{{ hold.accession_no or "—" }}</td>
+              <td class="nowrap">{{ hold.expires_on|datefmt if hold.expires_on else "—" }}</td>
+              <td>
+                <form method="post" action="{{ url_for('cancel_hold', hold_id=hold.id) }}">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="next" value="{{ url_for('my_loans') }}">
+                  <button class="btn small secondary" type="submit">Cancel hold</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("bookmark") }}
+      <h3>No active holds</h3>
+      <p>Place a hold from a book page to join its queue.</p>
+    </div>
+  {% endif %}
+</section>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
       <h2>Return history</h2>
       <p>Every completed loan on your account.</p>
     </div>
