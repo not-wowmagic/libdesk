@@ -14680,6 +14680,7 @@ def main() -> int:
                 and book_authors_matched == book_scope["authors_matched"]
                 and f"Showing {both_scope['members_shown']} of" in both_html
             )
+            reflected = f'value="{surname}"' in member_html
             return ok, (
                 f"member_q={surname!r} {member_scope['members_shown']} of "
                 f"{member_scope['members_total']} (SQL count {matches}) | "
@@ -14687,7 +14688,7 @@ def main() -> int:
                 f"{book_scope['books_total']} (SQL count {book_matches}) | "
                 f"combined {both_scope['members_shown']}x"
                 f"{both_scope['books_shown']} | mismatches={problems} | "
-                f"params reflected={f'value=\"{surname}\"' in member_html}"
+                f"params reflected={reflected}"
             )
 
         def test_s7a_brute_force_default_slice():
