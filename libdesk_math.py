@@ -199,10 +199,16 @@ def co_borrow_relation(conn: sqlite3.Connection,
     rel = borrow_rel if borrow_rel is not None else borrow_relation(conn)
     borrow_matrix = rel["matrix"]
     size = len(borrow_matrix)
+    # Columns are books, rows are members. Cap the shared-title scan at the
+    # book count so an empty catalog yields an all-zero relation instead of
+    # indexing past empty rows; the cap keeps the previous scan width on
+    # catalogs the old code could already render.
+    book_count = len(borrow_matrix[0]) if size else 0
+    scan_width = min(size, book_count)
 
     matrix = [
         [
-            1 if any(borrow_matrix[i][k] and borrow_matrix[j][k] for k in range(size)) else 0
+            1 if any(borrow_matrix[i][k] and borrow_matrix[j][k] for k in range(scan_width)) else 0
             for j in range(size)
         ]
         for i in range(size)
