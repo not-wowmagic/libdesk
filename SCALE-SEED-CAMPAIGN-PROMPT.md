@@ -1097,8 +1097,9 @@ numbers live here.
   (`b13ef8a`, Merge PR #43).
 - Base verification (untouched tree): `python check.py` ->
   249/249 passed, 0 failed.
-- PR: opened on the libdesk repo from this branch (number/link
-  recorded here once created). Sol-loop: 2 rounds, session-default
+- PR: [#44 Seed 16,000-loan circulation history with holds and
+  fines](https://github.com/not-wowmagic/libdesk/pull/44).
+  Sol-loop: 2 rounds, session-default
   model, APPROVE; round-1 nits -- S1 (historical hold copy_id
   realism) declined with evidence (no caller reads
   fulfilled/expired copy_id), S2 (report rows compared as
