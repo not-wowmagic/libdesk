@@ -18,10 +18,12 @@ from __future__ import annotations
 import csv
 import io
 import os
+import secrets
 import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
 from functools import wraps
+from hmac import compare_digest
 from pathlib import Path
 
 from flask import (
@@ -56,6 +58,7 @@ app.config.update(
 _support_ready: set[str] = set()
 
 LOAN_LENGTHS = tuple(dm.LOAN_LENGTH_DAYS)
+MAX_RENEWALS = 2
 REPORT_BY_NUMBER = {report["number"]: report for report in REPORTS}
 
 
@@ -172,6 +175,16 @@ def get_current_member() -> sqlite3.Row | None:
 # ---------------------------------------------------------------------------
 # Authentication
 # ---------------------------------------------------------------------------
+
+def generate_csrf_token() -> str:
+    # PR-23 seam for the PR-6 chain, which adds a global before_request
+    # validator for every POST. Until that lands, the renew endpoint checks
+    # this token itself (see renew_loan) so tokenless renewals are refused
+    # with 400 standalone and stay refused after the global check arrives.
+    if "_csrf_token" not in session:
+        session["_csrf_token"] = secrets.token_urlsafe(32)
+    return session["_csrf_token"]
+
 
 @app.before_request
 def load_current_user() -> None:
@@ -343,6 +356,7 @@ def loan_rows(
 
     sql = f"""
         SELECT l.id, l.copy_id, l.member_id, l.borrowed_on, l.due_on,
+               l.renewal_count,
                m.name AS member_name, m.course,
                b.id AS book_id, b.title, b.author, b.category,
                c.accession_no,
@@ -774,6 +788,80 @@ def student_dashboard():
     )
 
 
+def _renewals_used(loan) -> int:
+    try:
+        return int(loan["renewal_count"] or 0)
+    except (IndexError, TypeError, ValueError):
+        return 0
+
+
+def _loan_due_date(loan) -> date | None:
+    try:
+        return date.fromisoformat(str(loan["due_on"]))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _active_hold_by_another_member(db: sqlite3.Connection, loan) -> bool:
+    """True when another member holds this loan's title/copy.
+
+    Holds land in PR-26 (Wave 4). Until then there is no ``holds`` table
+    and this is a vacuous pass. PR-26 merge expectation: a ``holds``
+    table with ``member_id`` plus ``book_id`` and/or ``copy_id`` and an
+    optional ``status`` (active unless cancelled/fulfilled/expired);
+    tighten this seam to that schema at rebase, do not guess further.
+    """
+    has_holds = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'holds'"
+    ).fetchone()
+    if has_holds is None:
+        return False
+    columns = {row[1] for row in db.execute("PRAGMA table_info(holds)")}
+    if "member_id" not in columns:
+        return False
+    conditions = ["member_id <> ?"]
+    params: list[object] = [loan["member_id"]]
+    if "copy_id" in columns:
+        conditions.append("copy_id = ?")
+        params.append(loan["copy_id"])
+    elif "book_id" in columns and "book_id" in loan.keys():
+        conditions.append("book_id = ?")
+        params.append(loan["book_id"])
+    else:
+        return False
+    if "status" in columns:
+        conditions.append(
+            "LOWER(COALESCE(status, 'active')) NOT IN "
+            "('cancelled', 'canceled', 'fulfilled', 'expired')"
+        )
+    return db.execute(
+        f"SELECT 1 FROM holds WHERE {' AND '.join(conditions)} LIMIT 1", params
+    ).fetchone() is not None
+
+
+def _renewal_availability(db: sqlite3.Connection, loan) -> dict:
+    """UI mirror of the server renewal policy for one active loan row.
+
+    Cosmetic only: renew_loan re-checks every rule server-side. Boundary:
+    a loan due today is still renewable; yesterday is overdue.
+    """
+    used = _renewals_used(loan)
+    remaining = max(0, MAX_RENEWALS - used)
+    base = {"remaining": remaining, "used": used, "eligible": True, "reason": ""}
+    if "returned_on" in loan.keys() and loan["returned_on"] is not None:
+        return {**base, "eligible": False, "reason": "Already returned"}
+    due = _loan_due_date(loan)
+    if due is None:
+        return {**base, "eligible": False, "reason": "Due date unclear"}
+    if due < date.today():
+        return {**base, "eligible": False, "reason": "Overdue — return at the desk"}
+    if used >= MAX_RENEWALS:
+        return {**base, "eligible": False, "reason": "Renewal limit reached"}
+    if _active_hold_by_another_member(db, loan):
+        return {**base, "eligible": False, "reason": "On hold for another member"}
+    return base
+
+
 @app.get("/my-loans")
 @login_required
 def my_loans():
@@ -793,6 +881,10 @@ def my_loans():
         member=member,
         active_loans=active_loans,
         history=history,
+        csrf_token=generate_csrf_token(),
+        renewal_states={
+            loan["id"]: _renewal_availability(db, loan) for loan in active_loans
+        },
     )
 
 
@@ -1304,6 +1396,10 @@ def circulation():
         stats=stats,
         query=query,
         status=status,
+        csrf_token=generate_csrf_token(),
+        renewal_states={
+            loan["id"]: _renewal_availability(db, loan) for loan in loans
+        },
     )
 
 
@@ -1519,6 +1615,132 @@ def return_loan():
     flash(
         f"Returned '{loan['title']}' ({loan['accession_no']}) from "
         f"{loan['member_name']} · {len(available)} of {len(owned)} available.",
+        "success",
+    )
+    return back
+
+
+@app.post("/renew")
+@login_required
+def renew_loan():
+    """Renew a loan once, extending its due date from the old due date.
+
+    Server-side policy, in order: the loan exists; the actor owns it or
+    is a librarian (same belongs-to-another flash convention as
+    return_loan on this base); it is not returned; it is not overdue
+    (due today still renews, yesterday does not); fewer than
+    MAX_RENEWALS renewals used; no other member holds the title/copy.
+    """
+    # Standalone CSRF check until the PR-6 global validator merges; the
+    # global check then refuses tokenless posts before this view runs.
+    expected = session.get("_csrf_token") or ""
+    supplied = request.form.get("csrf_token") or ""
+    if not expected or not compare_digest(expected.encode(), supplied.encode()):
+        abort(400)
+
+    db = get_db()
+    loan_id = request.form.get("loan_id", type=int)
+    next_url = request.form.get("next") or ""
+    fallback = (
+        url_for("my_loans")
+        if g.user["role"] == "student"
+        else url_for("circulation")
+    )
+    back = redirect(safe_next(next_url, fallback))
+
+    loan = None
+    if loan_id is not None:
+        loan = db.execute(
+            """
+            SELECT l.id, l.copy_id, l.member_id, l.borrowed_on, l.due_on,
+                   l.returned_on, l.renewal_count,
+                   c.accession_no, b.id AS book_id, b.title
+            FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            JOIN books b ON b.id = c.book_id
+            WHERE l.id = ?
+            """,
+            (loan_id,),
+        ).fetchone()
+    if loan is None:
+        flash("Renewal refused: that loan was not found.", "error")
+        return back
+
+    if g.user["role"] == "student" and loan["member_id"] != g.user["member_id"]:
+        flash("Renewal refused: that loan belongs to another member.", "error")
+        return back
+
+    if loan["returned_on"] is not None:
+        flash("Renewal refused: that loan was already returned.", "error")
+        return back
+
+    due = _loan_due_date(loan)
+    today = date.today()
+    if due is None:
+        flash("Renewal refused: that loan's due date is unclear.", "error")
+        return back
+    if due < today:
+        flash(
+            "Renewal refused: that loan is overdue — "
+            "return it at the desk first.",
+            "error",
+        )
+        return back
+
+    used = _renewals_used(loan)
+    if used >= MAX_RENEWALS:
+        flash(
+            f"Renewal refused: that loan has reached the renewal "
+            f"limit ({MAX_RENEWALS}).",
+            "error",
+        )
+        return back
+
+    if _active_hold_by_another_member(db, loan):
+        flash(
+            "Renewal refused: another member has that title on hold.",
+            "error",
+        )
+        return back
+
+    try:
+        extension_days = int(get_settings(db).get("default_loan_days", "14"))
+    except (TypeError, ValueError):
+        extension_days = 14
+    if extension_days < 1:
+        extension_days = 14
+    new_due = due + timedelta(days=extension_days)
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        changed = db.execute(
+            """
+            UPDATE loans
+            SET due_on = ?, renewal_count = renewal_count + 1
+            WHERE id = ? AND returned_on IS NULL
+              AND renewal_count = ? AND due_on >= ?
+            """,
+            (new_due.isoformat(), loan["id"], used, today.isoformat()),
+        )
+        if changed.rowcount != 1:
+            db.execute("ROLLBACK")
+            flash(
+                "Renewal refused: that loan changed while renewing — "
+                "check its due date and try again.",
+                "error",
+            )
+            return back
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        flash("Renewal refused: the database rejected the update.", "error")
+        return back
+
+    remaining = MAX_RENEWALS - (used + 1)
+    flash(
+        f"Renewed '{loan['title']}' ({loan['accession_no']}) · "
+        f"new due date {new_due.strftime('%b %d, %Y')} · "
+        f"{remaining} renewal(s) left.",
         "success",
     )
     return back

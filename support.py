@@ -44,12 +44,29 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+def _add_renewal_count_if_missing(conn: sqlite3.Connection) -> None:
+    """Backfill ``loans.renewal_count`` (default 0) on older databases.
+
+    PR-23 seam: on the PR-12 chain this becomes migration step 3 in
+    ``MIGRATIONS`` (via its ``_add_column_if_missing`` helper) and the
+    standalone call here is dropped at rebase. Idempotent: a database
+    that already has the column keeps its counts untouched.
+    """
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(loans)")]
+    if columns and "renewal_count" not in columns:
+        conn.execute(
+            "ALTER TABLE loans ADD COLUMN renewal_count "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 def ensure_support_schema(conn: sqlite3.Connection) -> None:
     """Create support tables and seed defaults if they are missing.
 
     Safe to call on every new database connection. Existing values are never
     overwritten.
     """
+    _add_renewal_count_if_missing(conn)
     conn.executescript(SUPPORT_SCHEMA)
 
     for key, value in DEFAULT_SETTINGS.items():

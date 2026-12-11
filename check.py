@@ -10,14 +10,17 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 import app as app_module
 import libdesk_math as dm
 import seed
+from support import ensure_support_schema
 from reports import (
     BONUS_JOIN_SQL,
     LOANS_PER_MEMBER_SQL,
@@ -653,6 +656,325 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+
+        # ------------------------------------------------------------------
+        # Loan renewals (PR-23): server policy, boundaries, authz, migration
+        # ------------------------------------------------------------------
+        today = date.today()
+        loan_days = int(
+            conn.execute(
+                "SELECT value FROM settings WHERE key = 'default_loan_days'"
+            ).fetchone()[0]
+        )
+        target_loan_id = conn.execute(
+            "SELECT id FROM loans WHERE member_id = 1 "
+            "AND returned_on IS NULL ORDER BY id LIMIT 1"
+        ).fetchone()[0]
+        spare_loan_id = conn.execute(
+            "SELECT id FROM loans WHERE returned_on IS NULL "
+            "AND copy_id <> (SELECT copy_id FROM loans WHERE id = ?) "
+            "AND member_id <> 1 ORDER BY id LIMIT 1",
+            (target_loan_id,),
+        ).fetchone()[0]
+        # A second, always-eligible member-1 loan keeps a Renew form (and
+        # thus a CSRF token) on /my-loans while refusal fixtures run.
+        conn.execute(
+            "UPDATE loans SET member_id = 1, due_on = ?, borrowed_on = ? "
+            "WHERE id = ?",
+            (
+                (today + timedelta(days=3)).isoformat(),
+                (today - timedelta(days=11)).isoformat(),
+                spare_loan_id,
+            ),
+        )
+
+        def _snapshot(loan_id):
+            return dict(
+                conn.execute(
+                    "SELECT copy_id, member_id, borrowed_on, due_on, "
+                    "returned_on, renewal_count FROM loans WHERE id = ?",
+                    (loan_id,),
+                ).fetchone()
+            )
+
+        def _set_fixture(due_offset, count=0, returned=None):
+            conn.execute(
+                "UPDATE loans SET due_on = ?, borrowed_on = ?, "
+                "renewal_count = ?, returned_on = ? WHERE id = ?",
+                (
+                    (today + timedelta(days=due_offset)).isoformat(),
+                    (today - timedelta(days=14) + timedelta(days=min(due_offset, 0))).isoformat(),
+                    count,
+                    returned.isoformat() if returned else None,
+                    target_loan_id,
+                ),
+            )
+            return _snapshot(target_loan_id)
+
+        def _login_client(username, password):
+            c = app_module.app.test_client()
+            was_testing = app_module.app.config.get("TESTING")
+            app_module.app.config["TESTING"] = False
+            try:
+                page = c.get("/login")
+                match = re.search(
+                    r'name="csrf_token" value="([^"]+)"',
+                    page.get_data(as_text=True),
+                )
+                data = {"username": username, "password": password}
+                if match:
+                    data["csrf_token"] = match.group(1)
+                response = c.post("/login", data=data)
+            finally:
+                app_module.app.config["TESTING"] = was_testing
+            if response.status_code != 302:
+                raise AssertionError(
+                    f"login as {username} returned {response.status_code}"
+                )
+            return c
+
+        def _token_from(c, path):
+            text = c.get(path).get_data(as_text=True)
+            match = re.search(r'name="csrf_token" value="([^"]+)"', text)
+            return match.group(1) if match else ""
+
+        def _renew(c, token, follow=True):
+            data = {"loan_id": target_loan_id}
+            if token is not None:
+                data["csrf_token"] = token
+            return c.post("/renew", data=data, follow_redirects=follow)
+
+        def test_migration_seeded_backfill():
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(loans)")]
+            bad = conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE renewal_count IS NULL "
+                "OR renewal_count <> 0"
+            ).fetchone()[0]
+            return (
+                "renewal_count" in cols and bad == 0,
+                f"fresh seeded DB: column present, nonzero/null rows={bad}",
+            )
+
+        def test_migration_idempotent_on_seeded():
+            before = [tuple(r) for r in conn.execute(
+                "SELECT id, due_on, renewal_count FROM loans ORDER BY id"
+            )]
+            ensure_support_schema(conn)
+            ensure_support_schema(conn)
+            after = [tuple(r) for r in conn.execute(
+                "SELECT id, due_on, renewal_count FROM loans ORDER BY id"
+            )]
+            return before == after, "ensure_support_schema twice changed nothing"
+
+        def test_migration_legacy_db():
+            legacy_path = Path(temp_dir) / "legacy.db"
+            legacy = sqlite3.connect(legacy_path)
+            try:
+                legacy.executescript(
+                    """
+                    CREATE TABLE books (id INTEGER PRIMARY KEY,
+                        title TEXT NOT NULL, author TEXT NOT NULL,
+                        isbn TEXT NOT NULL UNIQUE, category TEXT NOT NULL);
+                    CREATE TABLE copies (id INTEGER PRIMARY KEY,
+                        book_id INTEGER NOT NULL REFERENCES books(id),
+                        accession_no TEXT NOT NULL UNIQUE,
+                        status TEXT NOT NULL);
+                    CREATE TABLE members (id INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL, course TEXT NOT NULL,
+                        year_level INTEGER NOT NULL);
+                    CREATE TABLE loans (id INTEGER PRIMARY KEY,
+                        copy_id INTEGER NOT NULL REFERENCES copies(id),
+                        member_id INTEGER NOT NULL REFERENCES members(id),
+                        borrowed_on TEXT NOT NULL, due_on TEXT NOT NULL,
+                        returned_on TEXT);
+                    INSERT INTO books VALUES (1, 'Legacy', 'A', 'X1', 'C');
+                    INSERT INTO copies VALUES (1, 1, 'A0001', 'on_loan');
+                    INSERT INTO members VALUES (1, 'Legacy Member', 'CS', 1);
+                    INSERT INTO loans VALUES (1, 1, 1, '2026-01-01',
+                        '2026-01-15', NULL);
+                    """
+                )
+                legacy.commit()
+                ensure_support_schema(legacy)
+                row = legacy.execute(
+                    "SELECT due_on, renewal_count FROM loans WHERE id = 1"
+                ).fetchone()
+                ensure_support_schema(legacy)
+                row2 = legacy.execute(
+                    "SELECT due_on, renewal_count FROM loans WHERE id = 1"
+                ).fetchone()
+            finally:
+                legacy.close()
+            ok = row == ("2026-01-15", 0) and row2 == row
+            return ok, f"legacy DB gained renewal_count=0, row kept: {row} -> {row2}"
+
+        def test_renew_extends_from_old_due():
+            before = _set_fixture(5, 0)
+            c = _login_client("student", "student123")
+            response = _renew(c, _token_from(c, "/my-loans"))
+            after = _snapshot(target_loan_id)
+            expected_due = (today + timedelta(days=5 + loan_days)).isoformat()
+            same_others = all(
+                after[k] == before[k]
+                for k in ("copy_id", "member_id", "borrowed_on", "returned_on")
+            )
+            ok = (
+                response.status_code == 200
+                and "Renewed" in response.get_data(as_text=True)
+                and after["due_on"] == expected_due
+                and after["due_on"] != (today + timedelta(days=loan_days)).isoformat()
+                and after["renewal_count"] == 1
+                and same_others
+            )
+            return ok, f"due {before['due_on']} -> {after['due_on']} " \
+                f"(+{loan_days}d from old due), count 0->1, others same={same_others}"
+
+        def test_renew_second_ok_third_refused():
+            # Continues the loan renewed above: count 1 -> 2, then refused.
+            before_second = _snapshot(target_loan_id)
+            c = _login_client("student", "student123")
+            token = _token_from(c, "/my-loans")
+            _renew(c, token)
+            after_second = _snapshot(target_loan_id)
+            third = _renew(c, _token_from(c, "/my-loans"))
+            after_third = _snapshot(target_loan_id)
+            expected_due = (
+                date.fromisoformat(before_second["due_on"])
+                + timedelta(days=loan_days)
+            ).isoformat()
+            ok = (
+                after_second["renewal_count"] == 2
+                and after_second["due_on"] == expected_due
+                and "renewal limit" in third.get_data(as_text=True).lower()
+                and after_third == after_second
+            )
+            return ok, f"count 1->2 due {after_second['due_on']}, " \
+                f"third refused unchanged={after_third == after_second}"
+
+        def test_renew_due_today_allowed():
+            _set_fixture(0, 0)
+            c = _login_client("student", "student123")
+            _renew(c, _token_from(c, "/my-loans"))
+            after = _snapshot(target_loan_id)
+            expected = (today + timedelta(days=loan_days)).isoformat()
+            return (
+                after["due_on"] == expected and after["renewal_count"] == 1,
+                f"due-today boundary allowed: due -> {after['due_on']}, count 1",
+            )
+
+        def test_renew_overdue_yesterday_refused():
+            before = _set_fixture(-1, 0)
+            c = _login_client("student", "student123")
+            response = _renew(c, _token_from(c, "/my-loans"))
+            after = _snapshot(target_loan_id)
+            ok = (
+                "overdue" in response.get_data(as_text=True).lower()
+                and after == before
+            )
+            return ok, f"due-yesterday refused, unchanged={after == before}"
+
+        def test_renew_returned_refused():
+            before = _set_fixture(5, 0, returned=today)
+            c = _login_client("student", "student123")
+            response = _renew(c, _token_from(c, "/my-loans"))
+            after = _snapshot(target_loan_id)
+            ok = (
+                "already returned" in response.get_data(as_text=True).lower()
+                and after == before
+            )
+            return ok, f"returned loan refused, unchanged={after == before}"
+
+        def test_renew_other_student_refused():
+            before = _set_fixture(5, 0)
+            exists = conn.execute(
+                "SELECT 1 FROM users WHERE username = 'otherstudent'"
+            ).fetchone()
+            if not exists:
+                conn.execute(
+                    "INSERT INTO users (username, password_hash, role, "
+                    "member_id, display_name) VALUES (?, ?, 'student', 2, ?)",
+                    (
+                        "otherstudent",
+                        app_module.generate_password_hash(
+                            "student123", method="pbkdf2:sha256"
+                        ),
+                        "Other Student",
+                    ),
+                )
+            c = _login_client("otherstudent", "student123")
+            response = _renew(c, _token_from(c, "/my-loans"))
+            after = _snapshot(target_loan_id)
+            ok = (
+                "belongs to another member"
+                in response.get_data(as_text=True).lower()
+                and after == before
+            )
+            return ok, f"other student refused, unchanged={after == before}"
+
+        def test_renew_librarian_at_desk_ok():
+            before = _set_fixture(5, 0)
+            c = _login_client("librarian", "library123")
+            response = _renew(c, _token_from(c, "/circulation"))
+            after = _snapshot(target_loan_id)
+            expected = (
+                date.fromisoformat(before["due_on"]) + timedelta(days=loan_days)
+            ).isoformat()
+            ok = (
+                "Renewed" in response.get_data(as_text=True)
+                and after["due_on"] == expected
+                and after["renewal_count"] == 1
+            )
+            return ok, f"librarian renew: due -> {after['due_on']}, count 1"
+
+        def test_renew_anonymous_redirects_to_login():
+            before = _set_fixture(5, 0)
+            anon = app_module.app.test_client()
+            was_testing = app_module.app.config.get("TESTING")
+            app_module.app.config["TESTING"] = False
+            try:
+                page = anon.get("/login")
+                match = re.search(
+                    r'name="csrf_token" value="([^"]+)"',
+                    page.get_data(as_text=True),
+                )
+                token = match.group(1) if match else ""
+                response = anon.post(
+                    "/renew",
+                    data={"loan_id": target_loan_id, "csrf_token": token},
+                )
+            finally:
+                app_module.app.config["TESTING"] = was_testing
+            after = _snapshot(target_loan_id)
+            ok = (
+                response.status_code == 302
+                and "/login" in (response.headers.get("Location") or "")
+                and after == before
+            )
+            return ok, f"anonymous -> {response.status_code} " \
+                f"{response.headers.get('Location')}, unchanged={after == before}"
+
+        def test_renew_tokenless_post_400():
+            before = _set_fixture(5, 0)
+            c = _login_client("student", "student123")
+            _token_from(c, "/my-loans")  # establish a session token first
+            response = _renew(c, None, follow=False)
+            after = _snapshot(target_loan_id)
+            ok = response.status_code == 400 and after == before
+            return ok, f"tokenless POST -> {response.status_code}, " \
+                f"unchanged={after == before}"
+
+        run_test("seeded loans backfilled renewal_count 0 (fresh DB)", test_migration_seeded_backfill)
+        run_test("renewal migration idempotent on migrated DB", test_migration_idempotent_on_seeded)
+        run_test("legacy DB without renewal_count migrates in place", test_migration_legacy_db)
+        run_test("eligible renew extends from old due date, count 0->1", test_renew_extends_from_old_due)
+        run_test("second renew OK, third refused at limit", test_renew_second_ok_third_refused)
+        run_test("loan due today is still renewable", test_renew_due_today_allowed)
+        run_test("loan overdue by one day is refused", test_renew_overdue_yesterday_refused)
+        run_test("returned loan renewal refused", test_renew_returned_refused)
+        run_test("another student's renew refused, no mutation", test_renew_other_student_refused)
+        run_test("librarian renews at the desk", test_renew_librarian_at_desk_ok)
+        run_test("anonymous renew redirects to login", test_renew_anonymous_redirects_to_login)
+        run_test("tokenless renew POST refused 400", test_renew_tokenless_post_400)
 
         conn.close()
 

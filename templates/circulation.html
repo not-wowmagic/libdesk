@@ -160,10 +160,20 @@
                   <div class="due-cell">
                     <strong>{{ loan.due_on|datefmt }}</strong>
                     <span>Borrowed {{ loan.borrowed_on|datefmt }}</span>
+                    {% set state = renewal_states[loan.id] %}
+                    <span>{{ state.remaining }} renewal{{ "" if state.remaining == 1 else "s" }} left</span>
                     {{ loan_badge(loan.days_late) }}
                   </div>
                 </td>
                 <td>
+                  {% if state.eligible %}
+                    <form method="post" action="{{ url_for('renew_loan') }}">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <input type="hidden" name="loan_id" value="{{ loan.id }}">
+                      <input type="hidden" name="next" value="{{ url_for('circulation') }}">
+                      <button class="btn small secondary" type="submit">Renew</button>
+                    </form>
+                  {% endif %}
                   <form method="post" action="{{ url_for('return_loan') }}">
                     <input type="hidden" name="loan_id" value="{{ loan.id }}">
                     <button class="btn small secondary" type="submit">Return</button>

@@ -50,6 +50,7 @@ CREATE TABLE loans (
     borrowed_on TEXT NOT NULL,
     due_on      TEXT NOT NULL,
     returned_on TEXT,
+    renewal_count INTEGER NOT NULL DEFAULT 0,
     CHECK (due_on >= borrowed_on),
     CHECK (returned_on IS NULL OR returned_on >= borrowed_on)
 );
