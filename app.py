@@ -3242,6 +3242,205 @@ def remove_portal_account(member_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Staff account admin (admin-only; librarian/admin rows, member_id NULL)
+# ---------------------------------------------------------------------------
+
+def _staff_accounts(db):
+    return db.execute(
+        "SELECT id, username, role, member_id, display_name FROM users "
+        "WHERE role IN ('librarian', 'admin') AND member_id IS NULL "
+        "ORDER BY username COLLATE NOCASE, id"
+    ).fetchall()
+
+
+def _staff_target(db, user_id):
+    return db.execute(
+        "SELECT id, username, role, member_id, display_name, password_hash "
+        "FROM users WHERE id = ?",
+        (user_id,),
+    ).fetchone()
+
+
+def _render_staff(db, old=None, field=None):
+    return render_template(
+        "staff.html",
+        staff_accounts=_staff_accounts(db),
+        staff_old=old or {},
+        staff_field=field,
+        min_password_length=MIN_PASSWORD_LENGTH,
+        max_username_length=MAX_PORTAL_USERNAME_LENGTH,
+    )
+
+
+def _staff_create_refused(message, field):
+    flash(message, "error")
+    return _refuse("staff_create", field, url_for("staff"))
+
+
+def _staff_refused(message):
+    flash(message, "error")
+    return redirect(url_for("staff"))
+
+
+@app.get("/staff")
+@admin_required
+def staff():
+    old, field, _record_id = _take_old_form("staff_create")
+    return _render_staff(get_db(), old, field)
+
+
+@app.post("/staff/create")
+@admin_required
+def create_staff():
+    db = get_db()
+    username = (request.form.get("username") or "").strip()
+    display_name = (request.form.get("display_name") or "").strip()
+    role = (request.form.get("role") or "").strip()
+    password = request.form.get("password") or ""
+    confirm = request.form.get("confirm_password") or ""
+
+    if not username:
+        return _staff_create_refused("Create refused: a username is required.", "username")
+    if len(username) > MAX_PORTAL_USERNAME_LENGTH:
+        return _staff_create_refused(f"Create refused: username must be at most {MAX_PORTAL_USERNAME_LENGTH} characters.", "username")
+    if any(char.isspace() for char in username):
+        return _staff_create_refused("Create refused: username cannot contain spaces.", "username")
+    if role not in ("librarian", "admin"):
+        return _staff_create_refused("Create refused: role must be librarian or admin.", "role")
+    if len(display_name) > MAX_MEMBER_NAME_LENGTH:
+        return _staff_create_refused(f"Create refused: display name must be at most {MAX_MEMBER_NAME_LENGTH} characters.", "display_name")
+    taken = db.execute(
+        "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (username,)
+    ).fetchone()
+    if taken is not None:
+        return _staff_create_refused("Create refused: that username is already taken.", "username")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return _staff_create_refused(f"Create refused: use at least {MIN_PASSWORD_LENGTH} characters.", "password")
+    if password != confirm:
+        return _staff_create_refused("Create refused: the passwords do not match.", "confirm_password")
+
+    display_name = display_name or username
+    # Hash before BEGIN IMMEDIATE so pbkdf2 time holds no write lock.
+    password_hash = generate_password_hash(password, method="pbkdf2:sha256")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        taken_now = db.execute(
+            "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (username,)
+        ).fetchone()
+        if taken_now is not None:
+            db.execute("ROLLBACK")
+            return _staff_create_refused("Create refused: that username is already taken.", "username")
+        cursor = db.execute(
+            "INSERT INTO users (username, password_hash, role, member_id, "
+            "display_name) VALUES (?, ?, ?, NULL, ?)",
+            (username, password_hash, role, display_name),
+        )
+        log_event(db, "staff.created", "user", cursor.lastrowid, {
+            "username": username, "role": role,
+        })
+        db.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        return _staff_create_refused("Create refused: that username is already taken.", "username")
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        return _staff_create_refused("Create refused: the database rejected the record.", "username")
+
+    flash(f"Created {role} account {username}. They can sign in now.", "success")
+    return redirect(url_for("staff"))
+
+
+@app.post("/staff/<int:user_id>/password-reset")
+@admin_required
+def reset_staff_password(user_id: int):
+    db = get_db()
+    target = _staff_target(db, user_id)
+    if target is None:
+        return _staff_refused("Reset refused: no such staff account.")
+    if target["id"] == g.user["id"]:
+        return _staff_refused("Reset refused: you cannot reset your own password here; change it in Settings.")
+    if target["role"] not in ("librarian", "admin") or target["member_id"] is not None:
+        return _staff_refused("Reset refused: this surface manages staff accounts only.")
+
+    password = request.form.get("password") or ""
+    confirm = request.form.get("confirm_password") or ""
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return _staff_refused(f"Reset refused: use at least {MIN_PASSWORD_LENGTH} characters.")
+    if password != confirm:
+        return _staff_refused("Reset refused: the passwords do not match.")
+    if check_password_hash(target["password_hash"], password):
+        return _staff_refused("Reset refused: the new password must differ from the current one.")
+
+    password_hash = generate_password_hash(password, method="pbkdf2:sha256")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        current = _staff_target(db, user_id)
+        if (
+            current is None
+            or current["id"] == g.user["id"]
+            or current["role"] not in ("librarian", "admin")
+            or current["member_id"] is not None
+            or check_password_hash(current["password_hash"], password)
+        ):
+            db.execute("ROLLBACK")
+            return _staff_refused("Reset refused: that staff account is no longer available.")
+        db.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (password_hash, current["id"]),
+        )
+        log_event(db, "staff.password_reset", "user", current["id"], {
+            "username": current["username"], "role": current["role"],
+        })
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        return _staff_refused("Reset refused: the database rejected the change.")
+
+    flash(f"Password reset for {target['username']}. The old password no longer works.", "success")
+    return redirect(url_for("staff"))
+
+
+@app.post("/staff/<int:user_id>/remove")
+@admin_required
+def remove_staff(user_id: int):
+    db = get_db()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        target = _staff_target(db, user_id)
+        if target is None:
+            db.execute("ROLLBACK")
+            return _staff_refused("Remove refused: no such staff account.")
+        if target["role"] not in ("librarian", "admin") or target["member_id"] is not None:
+            db.execute("ROLLBACK")
+            return _staff_refused("Remove refused: this surface manages staff accounts only.")
+        if target["role"] == "admin":
+            admin_count = db.execute(
+                "SELECT COUNT(*) FROM users WHERE role = 'admin'"
+            ).fetchone()[0]
+            if admin_count <= 1:
+                db.execute("ROLLBACK")
+                return _staff_refused("Remove refused: you cannot remove the last admin.")
+        if target["id"] == g.user["id"]:
+            db.execute("ROLLBACK")
+            return _staff_refused("Remove refused: you cannot remove yourself here.")
+        db.execute("DELETE FROM users WHERE id = ?", (target["id"],))
+        log_event(db, "staff.deleted", "user", target["id"], {
+            "username": target["username"], "role": target["role"],
+        })
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        return _staff_refused("Remove refused: the database rejected the change.")
+
+    flash(f"Removed staff account {target['username']}.", "success")
+    return redirect(url_for("staff"))
+
+
+# ---------------------------------------------------------------------------
 # Holds
 # ---------------------------------------------------------------------------
 

@@ -73,6 +73,9 @@
            {% if request.endpoint == 'audit_log' %}aria-current="page"{% endif %}>
           {{ icon("report") }}<span>Audit log</span>
         </a>
+        {% if current_user.role == "admin" %}
+          <a class="nav-link {{ 'active' if request.endpoint in ('staff', 'create_staff', 'reset_staff_password', 'remove_staff') }}" href="{{ url_for('staff') }}" {% if request.endpoint in ('staff', 'create_staff', 'reset_staff_password', 'remove_staff') %}aria-current="page"{% endif %}>{{ icon("users") }}<span>Staff</span></a>
+        {% endif %}
       {% else %}
         <a class="nav-link {{ 'active' if request.endpoint == 'my_loans' }}"
            href="{{ url_for('my_loans') }}"
