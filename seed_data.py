@@ -252,6 +252,25 @@ RENEWAL_COUNTS = (0, 1, 2)
 ACTIVE_DUE_OFFSET_DAYS = (-40, 21)  # inclusive window (Decision 8)
 GENERATED_RETURNED_SPAN_DAYS = 365 * 3
 
+# PR-S6 circulation generation (Decision 8). A renewal extends due_on by
+# the default_loan_days setting (14 on a fresh seed DB), mirroring
+# app.py renew_loan, so due = borrowed + length + 14 * renewal_count.
+# Fine grace/cap mirror app.py FINE_GRACE_DAYS / FINE_CAP_DAYS and the
+# hold caps mirror MAX_ACTIVE_HOLDS / HOLD_PICKUP_DAYS (check.py asserts
+# every mirror against the app constants). The fine RATE is not a
+# constant here: the seeder reads fine_per_day from settings.
+LOAN_RENEWAL_EXTENSION_DAYS = 14
+SEED_FINE_GRACE_DAYS = 3
+SEED_FINE_CAP_DAYS = 10
+SEED_FINE_OVERDUE_SHARE = 0.125  # returned loans 4-13d late (billable 1-10)
+HOLD_STATUS_MIX = {
+    "queued": 270, "ready": 90, "fulfilled": 270, "expired": 135,
+    "cancelled": 135,
+}  # sums to FULL.holds_target (900)
+MAX_ACTIVE_LOANS_PER_MEMBER = 5
+MAX_ACTIVE_HOLDS_PER_MEMBER = 3
+HOLD_PICKUP_WINDOW_DAYS = 7
+
 # Name pools (Decisions 4-5): Filipino/Spanish/English/international
 # mix matching the existing roster. Generators only in PR-S1; FULL
 # member/user wiring is PR-S5.

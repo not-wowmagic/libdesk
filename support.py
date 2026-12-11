@@ -36,7 +36,7 @@ DEFAULT_BOOTSTRAP_DISPLAY_NAME = "Librarian"
 MIN_BOOTSTRAP_PASSWORD_LENGTH = 8
 
 # Bump only by appending a step to MIGRATIONS below.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class MigrationError(RuntimeError):
@@ -226,6 +226,18 @@ def _ensure_copy_lifecycle_statuses(conn: sqlite3.Connection) -> None:
         f"{c}" if c in columns else "NULL" for c in COPY_LIFECYCLE_COLUMNS
     )
     status_list = ", ".join(f"'{s}'" for s in COPY_STATUSES)
+    # Preserve EVERY copies index generically (Decision 10 lesson
+    # D-S4b-7): capture the live index DDL before the DROP and replay
+    # it after the rename, instead of enumerating today's indexes.
+    # Autoindexes carry sql NULL and are rebuilt from the UNIQUE
+    # columns; the explicit IF NOT EXISTS trio below backstops any
+    # index a future schema might add without this capture seeing it.
+    index_sqls = [
+        row[0] for row in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND tbl_name = 'copies' AND sql IS NOT NULL"
+        )
+    ]
     statements = (
         "CREATE TABLE copies_new (id INTEGER PRIMARY KEY, "
         "book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE, "
@@ -237,9 +249,8 @@ def _ensure_copy_lifecycle_statuses(conn: sqlite3.Connection) -> None:
         f"accession_no, status, {stamp_select} FROM copies",
         "DROP TABLE copies",
         "ALTER TABLE copies_new RENAME TO copies",
+        *index_sqls,
         "CREATE INDEX IF NOT EXISTS idx_copies_book_id ON copies(book_id)",
-        # The rebuild replaces copies, so it must also restore the
-        # migration-v5 copies indexes (sol-loop S4b-1).
         "CREATE INDEX IF NOT EXISTS idx_copies_status ON copies(status)",
         "CREATE INDEX IF NOT EXISTS idx_copies_book_id_status "
         "ON copies(book_id, status)",
@@ -487,8 +498,8 @@ def _migration_4_admin_role(conn: sqlite3.Connection) -> None:
 
 # Decision 10, books/copies part (PR-S4b). The same four indexes are
 # in seed.py's fresh SCHEMA_SQL; IF NOT EXISTS makes fresh and existing
-# databases converge. Remaining Decision 10 indexes (loans/holds/
-# fines/users) land in later PRs as their own appended steps.
+# databases converge. The remaining Decision 10 indexes (loans/holds/
+# fines/users) land in PR-S6's appended step 6 below.
 BOOK_COPY_INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_books_category ON books(category)",
     "CREATE INDEX IF NOT EXISTS idx_books_author ON books(author)",
@@ -504,12 +515,49 @@ def _migration_5_book_copy_indexes(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+# Decision 10 remainder (PR-S6): circulation + users indexes. The two
+# loans indexes also live in seed.py's fresh SCHEMA_SQL (loans is a core
+# table); holds/fines/users are support tables created by
+# _ensure_support_defaults AFTER migrations on a fresh DB, so this step
+# creates each index only when its table already exists, and
+# ensure_support_schema re-asserts all six unguarded after the defaults
+# so fresh and legacy databases converge (the S4b v5 lesson). Note
+# idx_fines_member_id duplicates the older idx_fines_member coverage;
+# both names stay so the Decision 10 set is explicit and stable.
+CIRCULATION_INDEX_STATEMENTS = (
+    ("loans", "CREATE INDEX IF NOT EXISTS idx_loans_returned_on_due_on "
+              "ON loans(returned_on, due_on)"),
+    ("loans", "CREATE INDEX IF NOT EXISTS idx_loans_member_id_returned_on "
+              "ON loans(member_id, returned_on)"),
+    ("holds", "CREATE INDEX IF NOT EXISTS idx_holds_book_id_status "
+              "ON holds(book_id, status)"),
+    ("holds", "CREATE INDEX IF NOT EXISTS idx_holds_member_id_status "
+              "ON holds(member_id, status)"),
+    ("fines", "CREATE INDEX IF NOT EXISTS idx_fines_member_id "
+              "ON fines(member_id)"),
+    ("users", "CREATE INDEX IF NOT EXISTS idx_users_role ON users(role)"),
+)
+
+
+def _migration_6_circulation_indexes(conn: sqlite3.Connection) -> None:
+    """Add the remaining Decision 10 indexes (5 -> 6), rows untouched."""
+    existing = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    for table, statement in CIRCULATION_INDEX_STATEMENTS:
+        if table in existing:
+            conn.execute(statement)
+
+
 MIGRATIONS = (
     (1, _migration_1_core_tables),
     (2, _migration_2_loans_shape_and_indexes),
     (3, _migration_3_renewal_count),
     (4, _migration_4_admin_role),
     (5, _migration_5_book_copy_indexes),
+    (6, _migration_6_circulation_indexes),
 )
 
 
@@ -645,6 +693,11 @@ def ensure_support_schema(
     _ensure_copy_lifecycle_statuses(conn)
     # Convergence: a lifecycle rebuild replaces copies, and a DB
     # already stamped v5 by an earlier build may lack these indexes.
-    # Re-asserting them here (IF NOT EXISTS) heals both cases.
+    # Re-asserting them here (IF NOT EXISTS) heals both cases. The
+    # v6 six are re-asserted unguarded for the same reason: on a fresh
+    # DB their support tables were created by the defaults just above,
+    # after step 6 ran guarded.
     for statement in BOOK_COPY_INDEX_STATEMENTS:
+        conn.execute(statement)
+    for _table, statement in CIRCULATION_INDEX_STATEMENTS:
         conn.execute(statement)

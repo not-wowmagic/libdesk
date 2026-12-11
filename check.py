@@ -9783,10 +9783,10 @@ def main() -> int:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
-            # FULL in PR-S5: catalog + generated copies/members and
-            # dev-mode users wired, generated loans/holds/fines still
-            # canonical-only, warning even with verbose=False
-            # (sol-loop S1-3) -- never silent.
+            # FULL in PR-S6: catalog + generated copies/members,
+            # dev-mode users and generated circulation wired; only
+            # Insights scoping (PR-S7) outstanding, warning even with
+            # verbose=False (sol-loop S1-3) -- never silent.
             import contextlib as _contextlib
 
             full_err = io.StringIO()
@@ -9806,8 +9806,10 @@ def main() -> int:
             full_warn_text = full_err.getvalue()
             full_warned = (
                 "dev-mode users are wired (PR-S5)" in full_warn_text
-                and "remain canonical-only until PR-S6" in full_warn_text
-                and "canonical-only until PR-S5" not in full_warn_text
+                and "generated loans (16000), holds (900) and fines "
+                "are wired (PR-S6)" in full_warn_text
+                and "Insights scoping remains for PR-S7" in full_warn_text
+                and "remain canonical-only" not in full_warn_text
             )
             full_file_books = len(seed_data.load_seed_books(
                 Path(__file__).resolve().parent / "seed_books.jsonl"
@@ -11079,7 +11081,7 @@ def main() -> int:
                     "DELETE FROM users WHERE username = 'newadmin'"
                 )
                 ok = (
-                    SCHEMA_VERSION == 5
+                    SCHEMA_VERSION == 6  # v5 in S4b, v6 appended in S6
                     and version == SCHEMA_VERSION
                     and after == before
                     and "'admin'" in users_sql
@@ -11090,7 +11092,7 @@ def main() -> int:
                     and _v3_snapshot(conn_v) == before
                 )
                 roundtrip_detail = (
-                    f"version 3->5={version}; all {len(_V3_TABLES)} "
+                    f"version 3->6={version}; all {len(_V3_TABLES)} "
                     f"tables byte-identical={after == before}; roles="
                     f"{roles}; hashes_verify={old_hashes_ok}; "
                     f"admin_insert_ok={admin_roles == 1}; "
@@ -12292,7 +12294,8 @@ def main() -> int:
                 and 2.2 <= db_copies / len(records) <= 2.4
                 and s["secs"] < 120
                 and "dev-mode users are wired (PR-S5)" in s["warn"]
-                and "remain canonical-only until PR-S6" in s["warn"]
+                and "fines are wired (PR-S6)" in s["warn"]
+                and "remain canonical-only" not in s["warn"]
             )
             return ok, (
                 f"books={len(db_rows)} (file={len(records)}) "
@@ -12317,11 +12320,14 @@ def main() -> int:
             shares = {
                 k: v / total_gen for k, v in gen_status.items()
             }
+            # Bands: lifecycle shares unchanged by PR-S6 flips;
+            # available now ~74.4% after 4,000 on_loan + 90 held flips
+            # out of the S4b available pool (exact counts asserted).
             bands_ok = (
                 0.024 <= shares.get("damaged", 0) <= 0.036
                 and 0.015 <= shares.get("lost", 0) <= 0.025
                 and 0.024 <= shares.get("withdrawn", 0) <= 0.036
-                and 0.90 <= shares.get("available", 0) <= 0.945
+                and 0.70 <= shares.get("available", 0) <= 0.80
             )
             staff_set = ["librarian"] + [
                 f"librarian{i:02d}" for i in range(2, 26)
@@ -12332,10 +12338,15 @@ def main() -> int:
                 " (status IN ('damaged', 'lost', 'withdrawn') AND ("
                 "   status_changed_on IS NULL OR status_changed_on <> ?"
                 f"  OR status_changed_by NOT IN ({placeholders})))"
-                " OR (status = 'available' AND ("
+                " OR (status IN ('available', 'on_loan') AND ("
                 "   status_changed_on IS NOT NULL"
-                "   OR status_changed_by IS NOT NULL)))",
-                ("2026-01-15", *staff_set),
+                "   OR status_changed_by IS NOT NULL))"
+                " OR (status = 'held' AND ("
+                "   status_changed_on IS NULL"
+                "   OR status_changed_on < '2026-01-12'"
+                "   OR status_changed_on > '2026-01-15'"
+                f"  OR status_changed_by NOT IN ({placeholders}))))",
+                ("2026-01-15", *staff_set, *staff_set),
             ).fetchone()[0]
             canonical_status = dict(conn_f.execute(
                 "SELECT status, COUNT(*) FROM copies WHERE id <= 90 "
@@ -12346,23 +12357,36 @@ def main() -> int:
                 "status_changed_on IS NOT NULL "
                 "OR status_changed_by IS NOT NULL)"
             ).fetchone()[0]
+            # PR-S6 flips generated copies: the S4b available pool
+            # loses the generated active loans (on_loan) and the ready
+            # holds (held); lifecycle counts are untouched by the flips.
+            ready_count = seed_data.HOLD_STATUS_MIX["ready"]
+            expected_after_flips = dict(expected_status)
+            expected_after_flips["available"] = (
+                expected_status["available"]
+                - seed_data.FULL.generated_active_loans - ready_count)
+            expected_after_flips["on_loan"] = (
+                seed_data.FULL.generated_active_loans)
+            expected_after_flips["held"] = ready_count
             ok = (
-                gen_status == expected_status
+                gen_status == expected_after_flips
                 and bands_ok
-                and not ({"on_loan", "held"} & set(gen_status))
                 and bad_stamps == 0
                 and canonical_status == {"available": 62, "on_loan": 28}
                 and canonical_stamps == 0
             )
             share_text = ", ".join(
                 f"{k}={shares.get(k, 0):.2%}" for k in
-                ("available", "damaged", "lost", "withdrawn")
+                ("available", "on_loan", "held", "damaged", "lost",
+                 "withdrawn")
             )
             return ok, (
                 f"generated={total_gen} shares[{share_text}] "
                 f"(bands damaged 2.4-3.6% lost 1.5-2.5% withdrawn "
-                f"2.4-3.6% available 90-94.5%); exact_status_match="
-                f"{gen_status == expected_status} gen_status={gen_status}; "
+                f"2.4-3.6% available 70-80% post-S6-flips); "
+                f"exact_status_match="
+                f"{gen_status == expected_after_flips} "
+                f"gen_status={gen_status}; "
                 f"bad_stamps={bad_stamps} staff_set={len(staff_set)} "
                 f"canonical={canonical_status} canonical_stamps="
                 f"{canonical_stamps}"
@@ -12610,7 +12634,7 @@ def main() -> int:
                     )
                 }
                 migration_ok = (
-                    version == 5 == SCHEMA_VERSION
+                    version == SCHEMA_VERSION  # 5 in S4b; v6 appended in S6
                     and before == after
                     and new_indexes <= migrated_indexes
                 )
@@ -12700,7 +12724,7 @@ def main() -> int:
                 == expected_indexes - {"idx_copies_book_id"}
             )
             return ok, (
-                f"v4->v5={version} rows_identical={before == after} "
+                f"v4->v{version} rows_identical={before == after} "
                 f"legacy_rebuild_ok={legacy_ok} "
                 f"migrated_indexes={sorted(migrated_indexes)} "
                 f"small_fresh={sorted(small_indexes)} "
@@ -13349,6 +13373,870 @@ def main() -> int:
             "PR-S5 non-dev FULL seed: 1500 members, zero users, no login",
             test_s5_nondev_full_zero_users,
         )
+
+        # ------------------------------------------------------------------
+        # PR-S6: generated circulation (Decision 8) + remaining
+        # Decision 10 indexes (migration v6). Counts/invariants/fines
+        # run on the shared FULL build (seed day 2026-01-15, bound in
+        # SQL -- the app clock is intentionally not consulted there);
+        # clock-facing probes (reports page, circulation overdue
+        # filter, lazy notifications) run on a fresh FULL build seeded
+        # with today=date.today() so app date('now') aligns with the
+        # seed day. Expectations are recomputed here from the spec
+        # (split literals, distribution tables, settings row, app
+        # constants) -- seed assertion code is never imported.
+        # ------------------------------------------------------------------
+        _S6_SEED_DAY = "2026-01-15"
+        _s6live = {}
+        _s6 = {}
+
+        def _s6_setup():
+            # Pristine FULL build for counts/invariants/fines. The
+            # shared _full DB cannot serve: S4b/S5 page hits call
+            # expire_ready_holds under the real clock, which expires
+            # this build's seed-day ready holds (the S5 determinism
+            # record uses pristine builds for the same reason).
+            if _s6:
+                return _s6
+            path = Path(temp_dir) / "s6-full.db"
+            secs, warn = _s5_seed(path, seed_data.FULL, True)
+            conn_s6 = sqlite3.connect(path)
+            conn_s6.row_factory = sqlite3.Row
+            _s6.update(path=path, conn=conn_s6, secs=secs, warn=warn)
+            return _s6
+
+        def _s6_live_setup():
+            if _s6live:
+                return _s6live
+            import contextlib as _ctx
+            import time as _time
+
+            path = Path(temp_dir) / "s6-live.db"
+            saved_env = {k: os.environ.get(k) for k in _S5_ENV_KEYS}
+            try:
+                for k in _S5_ENV_KEYS:
+                    os.environ.pop(k, None)
+                os.environ["LIBDESK_DEV"] = "1"
+                err = io.StringIO()
+                started = _time.perf_counter()
+                with _ctx.redirect_stderr(err):
+                    seed.seed_database(
+                        path, today=date.today(), verbose=False,
+                        scale=seed_data.FULL,
+                    )
+                secs = _time.perf_counter() - started
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            conn_live = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn_live.row_factory = sqlite3.Row
+            _s6live.update(path=path, conn=conn_live, secs=secs,
+                           warn=err.getvalue())
+            return _s6live
+
+        def _s6_login_client(username="librarian", password="library123"):
+            s = _s6_live_setup()
+            saved = app_module.app.config.get("DB_PATH")
+            app_module.app.config["DB_PATH"] = str(s["path"])
+            c = app_module.app.test_client()
+            login_with_csrf(c, username, password)
+            return c, saved
+
+        def _s6_small_conn():
+            _s5_seed(Path(temp_dir) / "s6-small.db", seed_data.SMALL, True)
+            return sqlite3.connect(
+                f"file:{Path(temp_dir) / 's6-small.db'}?mode=ro", uri=True)
+
+        def test_s6_counts():
+            import platform as _platform
+            import sys as _sys
+
+            s = _s6_setup()
+            conn_f = s["conn"]
+            small = _s6_small_conn()
+            try:
+                split = dict(conn_f.execute(
+                    "SELECT (member_id > 25) || ':' || "
+                    "(returned_on IS NULL), COUNT(*) FROM loans "
+                    "GROUP BY 1").fetchall())
+                total_loans = conn_f.execute(
+                    "SELECT COUNT(*) FROM loans").fetchone()[0]
+                gen_overdue_active = conn_f.execute(
+                    "SELECT COUNT(*) FROM loans WHERE member_id > 25 "
+                    "AND returned_on IS NULL AND due_on < ?",
+                    (_S6_SEED_DAY,)).fetchone()[0]
+                total_overdue_active = conn_f.execute(
+                    "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL "
+                    "AND due_on < ?", (_S6_SEED_DAY,)).fetchone()[0]
+                hold_mix = dict(conn_f.execute(
+                    "SELECT status, COUNT(*) FROM holds "
+                    "GROUP BY status").fetchall())
+                holds_total = conn_f.execute(
+                    "SELECT COUNT(*) FROM holds").fetchone()[0]
+                holds_gen_members = conn_f.execute(
+                    "SELECT COUNT(*) FROM holds WHERE member_id > 25"
+                ).fetchone()[0]
+                expected_fine_count = conn_f.execute(
+                    "SELECT COUNT(*) FROM loans WHERE member_id > 25 "
+                    "AND returned_on IS NOT NULL AND "
+                    "CAST(julianday(returned_on) - julianday(due_on) "
+                    "AS INTEGER) > ?",
+                    (app_module.FINE_GRACE_DAYS,)).fetchone()[0]
+                fine_count = conn_f.execute(
+                    "SELECT COUNT(*) FROM fines").fetchone()[0]
+                copy_status = dict(conn_f.execute(
+                    "SELECT status, COUNT(*) FROM copies "
+                    "GROUP BY status").fetchall())
+                _exp_gen, exp_preflip = _s4b_expected_generated()
+                expected_copies = dict(exp_preflip)
+                expected_copies["available"] = (
+                    exp_preflip["available"] - 4000 - 90 + 62)
+                expected_copies["on_loan"] = 4000 + 28
+                expected_copies["held"] = 90
+                small_counts = {
+                    t: small.execute(
+                        f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    for t in ("loans", "holds", "fines",
+                              "fine_transactions")
+                }
+            finally:
+                small.close()
+            ok = (
+                total_loans == 16040
+                and split.get("0:1") == 28 and split.get("0:0") == 12
+                and split.get("1:0") == 12000 and split.get("1:1") == 4000
+                and total_overdue_active == gen_overdue_active + 12
+                and gen_overdue_active > 0
+                and holds_total == 900
+                and hold_mix == {"queued": 270, "ready": 90,
+                                 "fulfilled": 270, "expired": 135,
+                                 "cancelled": 135}
+                and holds_gen_members == 900
+                and fine_count == expected_fine_count > 0
+                and copy_status == expected_copies
+                and small_counts == {"loans": 40, "holds": 0, "fines": 0,
+                                     "fine_transactions": 0}
+                and s["secs"] < 120
+            )
+            return ok, (
+                f"loans={total_loans} split={split} "
+                f"overdue_active_total={total_overdue_active} "
+                f"(generated={gen_overdue_active} + canonical 12) "
+                f"holds={holds_total} mix={hold_mix} "
+                f"fines={fine_count} (independent billable count="
+                f"{expected_fine_count}) copies={copy_status} "
+                f"small={small_counts} seed_secs={s['secs']:.2f} "
+                f"machine={_platform.node() or 'unknown'} "
+                f"python={_sys.version.split()[0]}"
+            )
+
+        def test_s6_invariants():
+            s = _s6_setup()
+            conn_f = s["conn"]
+            small = _s6_small_conn()
+            d = _S6_SEED_DAY
+            try:
+                canon_identical = all(
+                    [tuple(r) for r in conn_f.execute(q).fetchall()]
+                    == [tuple(r) for r in small.execute(q).fetchall()]
+                    for q in (
+                        "SELECT * FROM loans WHERE id <= 40 ORDER BY id",
+                        "SELECT * FROM copies WHERE id <= 90 ORDER BY id",
+                        "SELECT * FROM members WHERE id <= 25 ORDER BY id",
+                    )
+                )
+                staff_set = ["librarian"] + [
+                    f"librarian{i:02d}" for i in range(2, 26)]
+                ph = ", ".join("?" for _ in staff_set)
+                checks = {
+                    "one_active_per_copy": (
+                        "SELECT COUNT(*) FROM (SELECT copy_id FROM loans "
+                        "WHERE returned_on IS NULL GROUP BY copy_id "
+                        "HAVING COUNT(*) > 1)", ()),
+                    "max5_active_per_member": (
+                        "SELECT COUNT(*) FROM (SELECT member_id FROM "
+                        "loans WHERE returned_on IS NULL GROUP BY "
+                        "member_id HAVING COUNT(*) > 5)", ()),
+                    "no_dup_active_title": (
+                        "SELECT COUNT(*) FROM (SELECT l.member_id, "
+                        "c.book_id FROM loans l JOIN copies c "
+                        "ON c.id = l.copy_id WHERE l.returned_on IS NULL "
+                        "GROUP BY l.member_id, c.book_id "
+                        "HAVING COUNT(*) > 1)", ()),
+                    "gen_onloan_iff_active": (
+                        "SELECT COUNT(*) FROM copies c LEFT JOIN loans l "
+                        "ON l.copy_id = c.id AND l.returned_on IS NULL "
+                        "WHERE c.id > 90 AND ((c.status = 'on_loan' "
+                        "AND l.id IS NULL) OR (c.status <> 'on_loan' "
+                        "AND l.id IS NOT NULL))", ()),
+                    "gen_held_iff_ready": (
+                        "SELECT COUNT(*) FROM copies c LEFT JOIN holds h "
+                        "ON h.copy_id = c.id AND h.status = 'ready' "
+                        "WHERE c.id > 90 AND ((c.status = 'held' "
+                        "AND h.id IS NULL) OR (c.status <> 'held' "
+                        "AND h.id IS NOT NULL))", ()),
+                    "lifecycle_clean": (
+                        "SELECT COUNT(*) FROM copies c WHERE c.id > 90 "
+                        "AND c.status IN ('damaged', 'lost', 'withdrawn') "
+                        "AND (c.status_changed_on IS NULL "
+                        "OR c.status_changed_by IS NULL "
+                        "OR EXISTS (SELECT 1 FROM loans l WHERE "
+                        "l.copy_id = c.id AND l.returned_on IS NULL) "
+                        "OR EXISTS (SELECT 1 FROM holds h WHERE "
+                        "h.copy_id = c.id AND h.status = 'ready'))", ()),
+                    "gen_stamp_rules": (
+                        "SELECT COUNT(*) FROM copies WHERE id > 90 AND ("
+                        "(status IN ('available', 'on_loan') AND ("
+                        "status_changed_on IS NOT NULL "
+                        "OR status_changed_by IS NOT NULL)) OR "
+                        "(status = 'held' AND ("
+                        "status_changed_on IS NULL "
+                        "OR status_changed_by IS NULL "
+                        f"OR status_changed_by NOT IN ({ph}) OR "
+                        "CAST(julianday(?) - julianday(status_changed_on) "
+                        "AS INTEGER) NOT BETWEEN 0 AND 3)))",
+                        (*staff_set, d)),
+                    "pool_discipline": (
+                        "SELECT (SELECT COUNT(*) FROM loans WHERE "
+                        "member_id > 25 AND copy_id <= 90) + "
+                        "(SELECT COUNT(*) FROM loans WHERE id > 40 "
+                        "AND member_id <= 25) + "
+                        "(SELECT COUNT(*) FROM holds WHERE "
+                        "member_id <= 25)", ()),
+                    "gen_loan_dates_window": (
+                        "SELECT COUNT(*) FROM loans WHERE "
+                        "member_id > 25 AND (due_on <= borrowed_on OR "
+                        "(returned_on IS NOT NULL AND "
+                        "(returned_on <= borrowed_on OR returned_on > ? "
+                        "OR borrowed_on < date(?, '-1095 days'))))",
+                        (d, d)),
+                    "renewal_consistency_all": (
+                        "SELECT COUNT(*) FROM loans WHERE "
+                        "renewal_count NOT BETWEEN 0 AND 2 OR "
+                        "CAST(julianday(due_on) - julianday(borrowed_on) "
+                        "AS INTEGER) - 14 * renewal_count "
+                        "NOT IN (7, 14, 21)", ()),
+                    "per_copy_no_overlap": (
+                        "SELECT COUNT(*) FROM (SELECT borrowed_on, "
+                        "LAG(COALESCE(returned_on, due_on)) OVER "
+                        "(PARTITION BY copy_id ORDER BY borrowed_on, id) "
+                        "AS prev_end FROM loans WHERE member_id > 25) "
+                        "WHERE prev_end IS NOT NULL "
+                        "AND borrowed_on < prev_end", ()),
+                    "ready_shape": (
+                        "SELECT COUNT(*) FROM holds WHERE "
+                        "status = 'ready' AND (copy_id IS NULL "
+                        "OR ready_on IS NULL OR expires_on IS NULL "
+                        "OR CAST(julianday(expires_on) "
+                        "- julianday(ready_on) AS INTEGER) != 7 "
+                        "OR placed_on > ready_on OR expires_on < ?)",
+                        (d,)),
+                    "queued_shape": (
+                        "SELECT COUNT(*) FROM holds WHERE "
+                        "status = 'queued' AND (copy_id IS NOT NULL "
+                        "OR ready_on IS NOT NULL "
+                        "OR expires_on IS NOT NULL)", ()),
+                    "historical_hold_shape": (
+                        "SELECT COUNT(*) FROM holds WHERE status IN "
+                        "('fulfilled', 'expired') AND (ready_on IS NULL "
+                        "OR expires_on IS NULL OR placed_on > ready_on "
+                        "OR CAST(julianday(expires_on) "
+                        "- julianday(ready_on) AS INTEGER) != 7 "
+                        "OR (status = 'expired' AND expires_on >= ?))",
+                        (d,)),
+                    "active_holds_caps": (
+                        "SELECT (SELECT COUNT(*) FROM (SELECT member_id "
+                        "FROM holds WHERE status IN ('queued', 'ready') "
+                        "GROUP BY member_id HAVING COUNT(*) > 3)) + "
+                        "(SELECT COUNT(*) FROM (SELECT member_id, book_id "
+                        "FROM holds WHERE status IN ('queued', 'ready') "
+                        "GROUP BY member_id, book_id "
+                        "HAVING COUNT(*) > 1))", ()),
+                    "active_hold_not_on_loan": (
+                        "SELECT COUNT(*) FROM holds h WHERE h.status IN "
+                        "('queued', 'ready') AND EXISTS (SELECT 1 FROM "
+                        "loans l JOIN copies c ON c.id = l.copy_id "
+                        "WHERE l.member_id = h.member_id "
+                        "AND c.book_id = h.book_id "
+                        "AND l.returned_on IS NULL)", ()),
+                    "mirrors_match_app": (
+                        "SELECT 0", ()),
+                }
+                results = {
+                    label: conn_f.execute(sql, params).fetchone()[0]
+                    for label, (sql, params) in checks.items()
+                }
+                mirrors_ok = (
+                    seed_data.SEED_FINE_GRACE_DAYS
+                    == app_module.FINE_GRACE_DAYS
+                    and seed_data.SEED_FINE_CAP_DAYS
+                    == app_module.FINE_CAP_DAYS
+                    and seed_data.MAX_ACTIVE_LOANS_PER_MEMBER
+                    == app_module.MAX_ACTIVE_LOANS
+                    and seed_data.MAX_ACTIVE_HOLDS_PER_MEMBER
+                    == app_module.MAX_ACTIVE_HOLDS
+                    and seed_data.HOLD_PICKUP_WINDOW_DAYS
+                    == app_module.HOLD_PICKUP_DAYS
+                    and seed_data.LOAN_RENEWAL_EXTENSION_DAYS
+                    == int(conn_f.execute(
+                        "SELECT value FROM settings WHERE "
+                        "key = 'default_loan_days'").fetchone()[0])
+                )
+                results["mirrors_match_app"] = 0 if mirrors_ok else 1
+            finally:
+                small.close()
+            ok = canon_identical and all(v == 0 for v in results.values())
+            return ok, (
+                f"canonical_byte_identical={canon_identical} "
+                f"checks={results} mirrors_ok={mirrors_ok}"
+            )
+
+        def test_s6_fines_recomputed():
+            from decimal import ROUND_HALF_UP as _RHU
+            from decimal import Decimal as _Dec
+
+            s = _s6_setup()
+            conn_f = s["conn"]
+            grace = app_module.FINE_GRACE_DAYS
+            cap = app_module.FINE_CAP_DAYS
+            raw_rate = conn_f.execute(
+                "SELECT value FROM settings WHERE key = 'fine_per_day'"
+            ).fetchone()[0]
+            rate = int((_Dec(raw_rate) * 100).quantize(
+                _Dec("1"), rounding=_RHU))
+            expected_ids = {
+                r[0] for r in conn_f.execute(
+                    "SELECT id FROM loans WHERE member_id > 25 "
+                    "AND returned_on IS NOT NULL AND "
+                    "CAST(julianday(returned_on) - julianday(due_on) "
+                    "AS INTEGER) > ?", (grace,))
+            }
+            fine_ids = {
+                r[0] for r in conn_f.execute(
+                    "SELECT loan_id FROM fines")
+            }
+            arith_bad = conn_f.execute(
+                "SELECT COUNT(*) FROM fines f JOIN loans l "
+                "ON l.id = f.loan_id WHERE f.billable_days != "
+                "CAST(julianday(l.returned_on) - julianday(l.due_on) "
+                "AS INTEGER) - ? OR f.assessed_cents != "
+                "f.billable_days * f.rate_cents OR f.rate_cents != ? "
+                "OR f.member_id != l.member_id "
+                "OR f.assessed_on != l.returned_on "
+                "OR f.billable_days > ? OR f.billable_days <= 0",
+                (grace, rate, cap)).fetchone()[0]
+            totals = conn_f.execute(
+                "SELECT (SELECT COALESCE(SUM(assessed_cents), 0) "
+                "FROM fines), "
+                "(SELECT COALESCE(SUM(amount_cents), 0) "
+                "FROM fine_transactions WHERE kind = 'payment'), "
+                "(SELECT COALESCE(SUM(amount_cents), 0) "
+                "FROM fine_transactions WHERE kind = 'waiver')"
+            ).fetchone()
+            assessed, paid, waived = (int(v) for v in totals)
+            balance = assessed - paid - waived
+            mix = dict(conn_f.execute(
+                "SELECT CASE WHEN COALESCE(settled, 0) = 0 "
+                "THEN 'unpaid' "
+                "WHEN settled >= f.assessed_cents THEN 'full' "
+                "ELSE 'partial' END, COUNT(*) FROM fines f LEFT JOIN "
+                "(SELECT fine_id, SUM(amount_cents) settled "
+                "FROM fine_transactions GROUP BY fine_id) t "
+                "ON t.fine_id = f.id GROUP BY 1").fetchall())
+            bounded_bad = conn_f.execute(
+                "SELECT COUNT(*) FROM (SELECT f.id FROM fines f "
+                "LEFT JOIN fine_transactions t ON t.fine_id = f.id "
+                "GROUP BY f.id HAVING COALESCE(SUM(t.amount_cents), 0) "
+                "> f.assessed_cents)").fetchone()[0]
+            spot_member = conn_f.execute(
+                "SELECT member_id, COUNT(*) c FROM fines GROUP BY "
+                "member_id ORDER BY c DESC, member_id LIMIT 1"
+            ).fetchone()[0]
+            spot_independent = conn_f.execute(
+                "SELECT COALESCE(SUM(CASE WHEN bal > 0 THEN bal "
+                "ELSE 0 END), 0) FROM (SELECT f.assessed_cents "
+                "- COALESCE(SUM(t.amount_cents), 0) AS bal FROM fines f "
+                "LEFT JOIN fine_transactions t ON t.fine_id = f.id "
+                "WHERE f.member_id = ? GROUP BY f.id)",
+                (spot_member,)).fetchone()[0]
+            spot_app = app_module.member_fine_balance_cents(
+                conn_f, spot_member)
+            app_rate = app_module.settings_rate_cents(conn_f)
+            chain_bad = conn_f.execute(
+                "SELECT COUNT(*) FROM fines f JOIN loans l "
+                "ON l.id = f.loan_id WHERE l.member_id != f.member_id "
+                "OR l.returned_on IS NULL OR l.member_id <= 25"
+            ).fetchone()[0]
+            ok = (
+                rate == app_rate == 500
+                and fine_ids == expected_ids
+                and arith_bad == 0 and bounded_bad == 0
+                and chain_bad == 0
+                and paid > 0 and waived > 0 and balance >= 0
+                and mix.get("partial", 0) > 0
+                and mix.get("full", 0) > 0
+                and mix.get("unpaid", 0) > 0
+                and spot_independent == spot_app
+            )
+            return ok, (
+                f"rate={rate} (app={app_rate}) fines={len(fine_ids)} "
+                f"expected={len(expected_ids)} arith_bad={arith_bad} "
+                f"assessed={assessed} paid={paid} waived={waived} "
+                f"balance={balance} mix={mix} bounded_bad={bounded_bad} "
+                f"spot_member={spot_member} "
+                f"spot_independent={spot_independent} "
+                f"spot_app={spot_app} chain_bad={chain_bad}"
+            )
+
+        def test_s6_reports_recomputed():
+            live = _s6_live_setup()
+            conn = live["conn"]
+            report02 = app_module.REPORT_BY_NUMBER["02"]["sql"]
+            report03 = app_module.REPORT_BY_NUMBER["03"]["sql"]
+            summary03 = app_module.REPORT_BY_NUMBER["03"]["summary_sql"]
+            # Compared AS RETURNED (not re-sorted): the report's own
+            # ORDER BY must already produce count DESC, title ASC.
+            top_report = [tuple(r) for r in conn.execute(report02)]
+            top_indep = sorted(
+                (tuple(r) for r in conn.execute(
+                    "SELECT b.id, b.title, COUNT(l.id) FROM books b "
+                    "LEFT JOIN copies c ON c.book_id = b.id "
+                    "LEFT JOIN loans l ON l.copy_id = c.id "
+                    "GROUP BY b.id")),
+                key=lambda r: (-r[2], r[1], r[0]))[:5]
+            overdue_report_ids = [
+                r[0] for r in conn.execute(report03)]
+            overdue_indep_ids = [
+                r[0] for r in conn.execute(
+                    "SELECT id FROM loans WHERE returned_on IS NULL "
+                    "AND due_on < date('now', 'localtime') ORDER BY "
+                    "CAST(julianday(date('now', 'localtime')) "
+                    "- julianday(due_on) AS INTEGER) DESC, id")]
+            summary_row = tuple(conn.execute(summary03).fetchone())
+            summary_indep = tuple(conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CAST("
+                "julianday(date('now', 'localtime')) - julianday(due_on) "
+                "AS INTEGER)), 0) FROM loans WHERE returned_on IS NULL "
+                "AND due_on < date('now', 'localtime')").fetchone())
+            c, saved = _s6_login_client()
+            try:
+                page = c.get("/reports")
+                page_ok = (page.status_code == 200
+                           and "Overdue report" in page.get_data(
+                               as_text=True))
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            ok = (
+                top_report == top_indep
+                and overdue_report_ids == overdue_indep_ids
+                and len(overdue_report_ids) > 0
+                and summary_row == summary_indep
+                and page_ok
+                and live["secs"] < 120
+            )
+            return ok, (
+                f"top5_match={top_report == top_indep} top5={top_indep} "
+                f"overdue_count={len(overdue_report_ids)} "
+                f"first={overdue_report_ids[:1]} "
+                f"last={overdue_report_ids[-1:]} "
+                f"summary={summary_row} indep={summary_indep} "
+                f"page_ok={page_ok} live_seed_secs={live['secs']:.2f}"
+            )
+
+        def test_s6_circulation_overdue_and_member():
+            import time as _time
+
+            live = _s6_live_setup()
+            conn = live["conn"]
+            expected_total = conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL "
+                "AND due_on < date('now', 'localtime')").fetchone()[0]
+            total_pages = -(-expected_total // 15)
+
+            def _ids(text):
+                return list(dict.fromkeys(
+                    int(x) for x in re.findall(
+                        r'name="loan_id" value="(\d+)"', text)))
+
+            def _expected_ids(offset):
+                return [r[0] for r in conn.execute(
+                    "SELECT id FROM loans WHERE returned_on IS NULL "
+                    "AND due_on < date('now', 'localtime') "
+                    "ORDER BY due_on, id LIMIT 15 OFFSET ?", (offset,))]
+
+            plan_sql = (
+                "SELECT l.id, l.copy_id, l.member_id, l.borrowed_on, "
+                "l.due_on, l.renewal_count, m.name, m.course, b.id, "
+                "b.title, b.author, b.category, c.accession_no, "
+                "CAST(julianday(date('now', 'localtime')) "
+                "- julianday(l.due_on) AS INTEGER) FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                "JOIN books b ON b.id = c.book_id "
+                "JOIN members m ON m.id = l.member_id "
+                "WHERE l.returned_on IS NULL "
+                "AND l.due_on < date('now', 'localtime') "
+                "ORDER BY l.due_on, l.id LIMIT 15 OFFSET 0")
+            plan_text = " | ".join(
+                str(tuple(r)) for r in conn.execute(
+                    "EXPLAIN QUERY PLAN " + plan_sql))
+            spot_member = conn.execute(
+                "SELECT f.member_id FROM fines f GROUP BY f.member_id "
+                "HAVING SUM(f.assessed_cents) > COALESCE((SELECT "
+                "SUM(t.amount_cents) FROM fine_transactions t "
+                "JOIN fines f2 ON f2.id = t.fine_id "
+                "WHERE f2.member_id = f.member_id), 0) "
+                "ORDER BY f.member_id LIMIT 1"
+            ).fetchone()[0]
+            spot_balance = app_module.member_fine_balance_cents(
+                conn, spot_member)
+            spot_name = conn.execute(
+                "SELECT name FROM members WHERE id = ?",
+                (spot_member,)).fetchone()[0]
+            c, saved = _s6_login_client()
+            try:
+                timings = {}
+                t0 = _time.perf_counter()
+                r1 = c.get("/circulation?status=overdue")
+                timings["page1"] = _time.perf_counter() - t0
+                text1 = r1.get_data(as_text=True)
+                m1 = re.search(
+                    r"Page (\d+) of (\d+) . (\d+) total", text1)
+                pager1 = (tuple(int(m1.group(i)) for i in (1, 2, 3))
+                          if m1 else None)
+                ids1 = _ids(text1)
+                t0 = _time.perf_counter()
+                rlast = c.get(
+                    f"/circulation?status=overdue&page={total_pages}")
+                timings["last"] = _time.perf_counter() - t0
+                text_last = rlast.get_data(as_text=True)
+                mlast = re.search(
+                    r"Page (\d+) of (\d+) . (\d+) total", text_last)
+                pager_last = (tuple(int(mlast.group(i)) for i in (1, 2, 3))
+                              if mlast else None)
+                ids_last = _ids(text_last)
+                mem = c.get(f"/members/{spot_member}")
+                mem_text = mem.get_data(as_text=True)
+                balance_text = f"{spot_balance / 100:,.2f}"
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            last_size = expected_total - 15 * (total_pages - 1)
+            ok = (
+                r1.status_code == 200 and rlast.status_code == 200
+                and pager1 == (1, total_pages, expected_total)
+                and pager_last == (total_pages, total_pages,
+                                   expected_total)
+                and ids1 == _expected_ids(0)
+                and ids_last == _expected_ids(15 * (total_pages - 1))
+                and len(ids_last) == last_size
+                and timings["page1"] < 2 and timings["last"] < 2
+                and "idx_loans_returned_on_due_on" in plan_text
+                and mem.status_code == 200
+                and spot_balance > 0
+                and spot_name in mem_text
+                and balance_text in mem_text
+            )
+            return ok, (
+                f"overdue_total={expected_total} pages={total_pages} "
+                f"pager1={pager1} pager_last={pager_last} "
+                f"page1_ids_match={ids1 == _expected_ids(0)} "
+                f"last_size={len(ids_last)} (expected {last_size}) "
+                f"timings={ {k: round(v, 3) for k, v in timings.items()} } "
+                f"(each <2s) plan={plan_text} "
+                f"member={spot_member} balance={balance_text} "
+                f"shown={balance_text in mem_text}"
+            )
+
+        def test_s6_lazy_notifications():
+            live = _s6_live_setup()
+            probe = sqlite3.connect(
+                f"file:{live['path']}?mode=ro", uri=True)
+            try:
+                before = probe.execute(
+                    "SELECT COUNT(*) FROM notifications").fetchone()[0]
+                pick = probe.execute(
+                    "SELECT member_id FROM loans WHERE member_id > 25 "
+                    "AND returned_on IS NULL AND due_on <= "
+                    "date('now', 'localtime', '+3 days') "
+                    "ORDER BY member_id LIMIT 1").fetchone()[0]
+            finally:
+                probe.close()
+            c, saved = _s6_login_client(
+                f"student{pick:04d}", "student123")
+            try:
+                page = c.get("/notifications")
+                page_ok = page.status_code == 200
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            probe = sqlite3.connect(
+                f"file:{live['path']}?mode=ro", uri=True)
+            try:
+                after_total = probe.execute(
+                    "SELECT COUNT(*) FROM notifications").fetchone()[0]
+                after_member = probe.execute(
+                    "SELECT COUNT(*) FROM notifications "
+                    "WHERE member_id = ?", (pick,)).fetchone()[0]
+                kinds = [r[0] for r in probe.execute(
+                    "SELECT kind FROM notifications WHERE member_id = ? "
+                    "ORDER BY id", (pick,))]
+            finally:
+                probe.close()
+            ok = (
+                before == 0 and page_ok and after_member > 0
+                and after_total == after_member
+                and set(kinds) <= {"due_soon", "overdue", "hold_ready",
+                                   "hold_expired", "fine_assessed"}
+            )
+            return ok, (
+                f"seeded_notifications={before} member={pick} "
+                f"after_for_member={after_member} kinds={kinds} "
+                f"page_ok={page_ok}"
+            )
+
+        def test_s6_migration_v6_and_indexes():
+            from support import SCHEMA_VERSION as _SV
+            from support import _run_migrations as _migrate
+
+            six = {
+                "idx_loans_returned_on_due_on",
+                "idx_loans_member_id_returned_on",
+                "idx_holds_book_id_status",
+                "idx_holds_member_id_status",
+                "idx_fines_member_id",
+                "idx_users_role",
+            }
+
+            def _idxset(c):
+                return {
+                    r[0] for r in c.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name IN "
+                        "('loans', 'holds', 'fines', 'users')")
+                }
+
+            conn_v = _make_v3_fixture("s6-v6.db")
+            try:
+                ensure_support_schema(conn_v)  # real v3 -> v6 state
+                for name in sorted(six):
+                    conn_v.execute(f"DROP INDEX {name}")
+                conn_v.execute("PRAGMA user_version = 5")
+                before = _v3_snapshot(conn_v)
+                _migrate(conn_v)  # only step 6 runs
+                after = _v3_snapshot(conn_v)
+                version = conn_v.execute(
+                    "PRAGMA user_version").fetchone()[0]
+                migrated_set = _idxset(conn_v)
+                migration_ok = (
+                    _SV == 6 and version == 6 and before == after
+                    and six <= migrated_set
+                )
+            finally:
+                conn_v.close()
+
+            # Legacy leg (S4b D-S4b-7 lesson): a narrow-CHECK copies
+            # table rebuilt during the same ensure that stamps v6
+            # must keep EVERY index -- including a pre-existing
+            # custom one (generic preservation, not enumeration).
+            legacy = sqlite3.connect(":memory:", isolation_level=None)
+            try:
+                legacy.executescript(
+                    """
+                    CREATE TABLE books (id INTEGER PRIMARY KEY,
+                        title TEXT NOT NULL, author TEXT NOT NULL,
+                        isbn TEXT NOT NULL UNIQUE, category TEXT NOT NULL);
+                    CREATE TABLE copies (id INTEGER PRIMARY KEY,
+                        book_id INTEGER NOT NULL REFERENCES books(id)
+                            ON DELETE CASCADE,
+                        accession_no TEXT NOT NULL UNIQUE,
+                        status TEXT NOT NULL CHECK (status IN
+                            ('available', 'on_loan')));
+                    CREATE TABLE members (id INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL, course TEXT NOT NULL,
+                        year_level INTEGER NOT NULL
+                            CHECK (year_level BETWEEN 1 AND 4));
+                    CREATE TABLE loans (id INTEGER PRIMARY KEY,
+                        copy_id INTEGER NOT NULL REFERENCES copies(id),
+                        member_id INTEGER NOT NULL
+                            REFERENCES members(id),
+                        borrowed_on TEXT NOT NULL, due_on TEXT NOT NULL,
+                        returned_on TEXT,
+                        CHECK (due_on >= borrowed_on),
+                        CHECK (returned_on IS NULL
+                            OR returned_on >= borrowed_on));
+                    CREATE TABLE settings (key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL);
+                    CREATE TABLE users (id INTEGER PRIMARY KEY,
+                        username TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        role TEXT NOT NULL CHECK (role IN
+                            ('student', 'librarian')),
+                        member_id INTEGER REFERENCES members(id)
+                            ON DELETE SET NULL,
+                        display_name TEXT NOT NULL);
+                    CREATE TABLE holds (id INTEGER PRIMARY KEY,
+                        member_id INTEGER NOT NULL
+                            REFERENCES members(id),
+                        book_id INTEGER NOT NULL REFERENCES books(id),
+                        copy_id INTEGER REFERENCES copies(id),
+                        status TEXT NOT NULL CHECK (status IN
+                            ('queued', 'ready', 'fulfilled', 'expired',
+                             'cancelled')),
+                        placed_on TEXT NOT NULL, ready_on TEXT,
+                        expires_on TEXT);
+                    CREATE TABLE fines (id INTEGER PRIMARY KEY,
+                        loan_id INTEGER NOT NULL UNIQUE
+                            REFERENCES loans(id) ON DELETE CASCADE,
+                        member_id INTEGER NOT NULL
+                            REFERENCES members(id) ON DELETE CASCADE,
+                        assessed_cents INTEGER NOT NULL
+                            CHECK (assessed_cents > 0),
+                        rate_cents INTEGER NOT NULL
+                            CHECK (rate_cents > 0),
+                        billable_days INTEGER NOT NULL
+                            CHECK (billable_days > 0),
+                        assessed_on TEXT NOT NULL);
+                    CREATE TABLE fine_transactions (
+                        id INTEGER PRIMARY KEY,
+                        fine_id INTEGER NOT NULL REFERENCES fines(id)
+                            ON DELETE CASCADE,
+                        kind TEXT NOT NULL CHECK (kind IN
+                            ('payment', 'waiver')),
+                        amount_cents INTEGER NOT NULL
+                            CHECK (amount_cents > 0),
+                        created_on TEXT NOT NULL);
+                    CREATE INDEX idx_copies_legacy_extra
+                        ON copies(accession_no);
+                    INSERT INTO books VALUES (1, 'Legacy Title',
+                        'Legacy Author', '978-legacy', 'LegacyCat');
+                    INSERT INTO copies VALUES (1, 1, 'A0001', 'available');
+                    INSERT INTO copies VALUES (2, 1, 'A0002', 'on_loan');
+                    INSERT INTO members VALUES (1, 'Legacy Member',
+                        'BS Legacy', 2);
+                    INSERT INTO loans VALUES (1, 2, 1, '2026-01-01',
+                        '2026-01-15', '2026-01-20');
+                    INSERT INTO settings VALUES
+                        ('fine_per_day', '7.50');
+                    INSERT INTO users VALUES (1, 'librarian', 'hash-sentinel',
+                        'librarian', NULL, 'Elena Vargas');
+                    INSERT INTO holds VALUES (1, 1, 1, NULL, 'queued',
+                        '2026-01-01', NULL, NULL);
+                    INSERT INTO fines VALUES (1, 1, 1, 250, 50, 5,
+                        '2026-01-20');
+                    INSERT INTO fine_transactions VALUES
+                        (1, 1, 'payment', 100, '2026-01-21');
+                    """
+                )
+                ensure_support_schema(legacy)
+                legacy_indexes = {
+                    r[0] for r in legacy.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'index'")
+                }
+                legacy_version = legacy.execute(
+                    "PRAGMA user_version").fetchone()[0]
+                legacy_rows = (
+                    legacy.execute(
+                        "SELECT id, book_id, accession_no, status "
+                        "FROM copies ORDER BY id").fetchall(),
+                    legacy.execute(
+                        "SELECT * FROM loans ORDER BY id").fetchall(),
+                    legacy.execute(
+                        "SELECT COUNT(*) FROM holds").fetchone()[0],
+                    legacy.execute(
+                        "SELECT COUNT(*) FROM fines").fetchone()[0],
+                    legacy.execute(
+                        "SELECT value FROM settings "
+                        "WHERE key = 'fine_per_day'").fetchone()[0],
+                )
+                expected_every = six | {
+                    "idx_books_category", "idx_books_author",
+                    "idx_copies_book_id", "idx_copies_status",
+                    "idx_copies_book_id_status", "idx_copies_legacy_extra",
+                    "idx_loans_member_id", "idx_loans_returned_on",
+                    "idx_loans_one_active_per_copy",
+                    "idx_holds_book_id", "idx_holds_member_id",
+                    "idx_holds_copy_id",
+                    "idx_fines_member", "idx_fine_tx_fine",
+                    "sqlite_autoindex_books_1",
+                    "sqlite_autoindex_copies_1",
+                    "sqlite_autoindex_fines_1",
+                    "sqlite_autoindex_users_1",
+                }
+                legacy_ok = (
+                    legacy_version == _SV
+                    and expected_every <= legacy_indexes
+                    and legacy_rows[0] == [(1, 1, "A0001", "available"),
+                                           (2, 1, "A0002", "on_loan")]
+                    and legacy_rows[2] == 1 and legacy_rows[3] == 1
+                    and legacy_rows[4] == "7.50"
+                )
+            finally:
+                legacy.close()
+
+            small = _s6_small_conn()
+            try:
+                small_set = _idxset(small)
+            finally:
+                small.close()
+            full_set = _idxset(_s6_setup()["conn"])
+            # The v3 fixture starts past migration 2, so it never had
+            # that step's three loans indexes (same documented gap as
+            # S4b's idx_copies_book_id); both fresh seeds carry them.
+            fixture_gap = {
+                "idx_loans_member_id", "idx_loans_returned_on",
+                "idx_loans_one_active_per_copy",
+            }
+            ok = (
+                migration_ok and legacy_ok
+                and small_set == full_set
+                and migrated_set == full_set - fixture_gap
+            )
+            return ok, (
+                f"version={version} rows_identical={before == after} "
+                f"six_in_migrated={sorted(six & migrated_set)} "
+                f"legacy_ok={legacy_ok} "
+                f"migrated={sorted(migrated_set)} "
+                f"small_fresh={sorted(small_set)} "
+                f"full_fresh={sorted(full_set)} "
+                f"fresh_sets_equal={small_set == full_set} "
+                f"migrated_eq_fresh_minus_fixture_gap="
+                f"{migrated_set == full_set - fixture_gap}"
+            )
+
+        run_test(
+            "PR-S6 FULL circulation counts (loans/holds/fines/copies)",
+            test_s6_counts,
+        )
+        run_test(
+            "PR-S6 FULL invariant battery + canonical byte-identity",
+            test_s6_invariants,
+        )
+        run_test(
+            "PR-S6 fines recomputed from loans/settings independently",
+            test_s6_fines_recomputed,
+        )
+        run_test(
+            "PR-S6 reports recomputed (overdue + top-5) on live build",
+            test_s6_reports_recomputed,
+        )
+        run_test(
+            "PR-S6 circulation overdue filter timed/paged + member balance",
+            test_s6_circulation_overdue_and_member,
+        )
+        run_test(
+            "PR-S6 lazy notifications generated for a generated member",
+            test_s6_lazy_notifications,
+        )
+        run_test(
+            "PR-S6 migration v6 + legacy index preservation + fresh sets",
+            test_s6_migration_v6_and_indexes,
+        )
+        if _s6live:
+            _s6live["conn"].close()
+        if _s6:
+            _s6["conn"].close()
         if _full:
             _full["conn"].close()
 
