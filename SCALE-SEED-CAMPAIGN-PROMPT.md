@@ -1041,18 +1041,19 @@ numbers live here.
   login probes legitimately append audit rows to it.
 - Measured numbers (Python 3.12.10, machine "Gab", this worktree):
   base `check.py` 243/243 in 313.5s; after PR-S5 `check.py` 249/249
-  in 352.1s (6 new PR-S5 records; S1-profile and S4b-timing warning
+  in 372.2s on the frozen tree (6 new PR-S5 records; S1-profile and
+  S4b-timing warning
   assertions updated in place). With behavior files stashed
   (`seed.py`, `templates/login.html`) and tests kept: 241/249,
   failing exactly the S1-profile and S4b-timing records and the 6
   PR-S5 records -- so each new/updated record fails without this
-  change. FULL dev seed: 4.73s for the shared in-check build
-  (4.56s/4.58s for the two determinism builds; 5.06s CLI smoke;
+  change. FULL dev seed: 4.71s for the shared in-check build
+  (4.66s/4.46s for the two determinism builds; 5.06s CLI smoke;
   budget 120s, target 60s). Members probes (check.py test client,
   each <2s): name fragment `Carter` 0.02s (5 = SQL), course
   `BS Statistics` 131 rows over 9 pages sizes [15x8, 11] == SQL id
-  order with no dup/missing (last page 0.03s), unfiltered 0.14s
-  (Total members 1500, Page 1 of 100), deep page 100 0.20s (15
+  order with no dup/missing (last page 0.02s), unfiltered 0.14s
+  (Total members 1500, Page 1 of 100), deep page 100 0.22s (15
   rows). Live probes (throwaway LIBDESK_DBs, ports 5199 FULL dev /
   5200 SMALL dev / 5201 FULL non-dev): FULL login page demo box
   shows Administrator `admin / admin12345` alongside librarian/
@@ -1070,7 +1071,8 @@ numbers live here.
   `scale-s5-before-members.png` (25 total members),
   `scale-s5-after-login.png` (Administrator row added),
   `scale-s5-after-members.png` (1,500 total, `Carter` search,
-  generated student portal badges + new courses). Logic lines: 118
-  non-blank insertions (94 excluding comment-only lines) across
-  seed.py + templates/login.html -- under the ~250 gate;
+  generated student portal badges + new courses). Logic lines: 154
+  non-blank insertions (122 excluding comment-only lines) across
+  seed.py + app.py + support.py + templates/login.html -- under
+  the ~250 gate;
   check.py/screenshots/log exempt.
