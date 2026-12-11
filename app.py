@@ -161,6 +161,38 @@ def safe_next(target: str | None, fallback: str) -> str:
     return fallback
 
 
+def _csv_safe_cell(value):
+    # Spreadsheet formula injection: a text cell whose first character (or
+    # first non-whitespace character) is =, +, -, @, tab, or CR can be
+    # executed as a formula when opened. Prefix it with a single quote so
+    # the spreadsheet renders it as text. Non-text values pass through,
+    # so genuine numbers stay numeric.
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        return value
+    if value[:1] in ("=", "+", "-", "@", "\t", "\r") or (
+        value.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")
+    ):
+        return "'" + value
+    return value
+
+
+def _csv_response(filename: str, columns: list, rows) -> Response:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([_csv_safe_cell(column) for column in columns])
+    for row in rows:
+        writer.writerow([_csv_safe_cell(value) for value in row])
+    payload = "\ufeff" + buffer.getvalue()
+    response = Response(payload, mimetype="text/csv; charset=utf-8")
+    response.headers["Content-Disposition"] = (
+        f'attachment; filename="{filename}"'
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def get_current_member() -> sqlite3.Row | None:
     if g.get("user") is None or g.user["member_id"] is None:
         return None
@@ -1656,19 +1688,97 @@ def export_report(number: str):
     columns = [description[0] for description in cursor.description]
     rows = cursor.fetchall()
 
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    writer.writerow(columns)
-    for row in rows:
-        writer.writerow(["" if value is None else value for value in row])
+    return _csv_response(f"libdesk-report-{number}.csv", columns, rows)
 
-    payload = "\ufeff" + buffer.getvalue()
-    response = Response(payload, mimetype="text/csv; charset=utf-8")
-    response.headers["Content-Disposition"] = (
-        f'attachment; filename="libdesk-report-{number}.csv"'
-    )
-    response.headers["Cache-Control"] = "no-store"
-    return response
+
+# ---------------------------------------------------------------------------
+# CSV downloads: catalog, members, circulation
+# ---------------------------------------------------------------------------
+# Librarian-only GET downloads (no mutation, so no CSRF surface; same auth
+# convention as the report export above). Each export is always the full
+# set -- never a filtered page -- so a download never silently claims
+# completeness for a partial list. The users table is never exported.
+
+@app.get("/catalog/export")
+@librarian_required
+def export_catalog():
+    db = get_db()
+    columns = [
+        "book_id", "title", "author", "isbn", "category",
+        "total_copies", "available_copies", "on_loan_copies",
+    ]
+    rows = db.execute(
+        """
+        SELECT b.id, b.title, b.author, b.isbn, b.category,
+               COUNT(c.id) AS total_copies,
+               COALESCE(SUM(CASE WHEN c.status = 'available'
+                                 THEN 1 ELSE 0 END), 0) AS available_copies,
+               COALESCE(SUM(CASE WHEN c.status = 'on_loan'
+                                 THEN 1 ELSE 0 END), 0) AS on_loan_copies
+        FROM books b
+        LEFT JOIN copies c ON c.book_id = b.id
+        GROUP BY b.id
+        ORDER BY b.title COLLATE NOCASE, b.id
+        """
+    ).fetchall()
+    return _csv_response("libdesk-catalog.csv", columns, rows)
+
+
+@app.get("/members/export")
+@librarian_required
+def export_members():
+    db = get_db()
+    columns = [
+        "member_id", "name", "course", "year_level",
+        "total_loans", "active_loans", "overdue_loans",
+    ]
+    rows = db.execute(
+        """
+        SELECT m.id, m.name, m.course, m.year_level,
+               COUNT(l.id) AS total_loans,
+               COALESCE(SUM(CASE WHEN l.id IS NOT NULL
+                                 AND l.returned_on IS NULL
+                                 THEN 1 ELSE 0 END), 0) AS active_loans,
+               COALESCE(SUM(CASE WHEN l.id IS NOT NULL
+                                 AND l.returned_on IS NULL
+                                 AND l.due_on < date('now', 'localtime')
+                                 THEN 1 ELSE 0 END), 0) AS overdue_loans
+        FROM members m
+        LEFT JOIN loans l ON l.member_id = m.id
+        GROUP BY m.id
+        ORDER BY m.name COLLATE NOCASE, m.id
+        """
+    ).fetchall()
+    return _csv_response("libdesk-members.csv", columns, rows)
+
+
+@app.get("/circulation/export")
+@librarian_required
+def export_circulation():
+    db = get_db()
+    columns = [
+        "loan_id", "borrowed_on", "due_on", "returned_on", "status",
+        "member_id", "member_name", "member_course",
+        "book_id", "title", "author", "category",
+        "copy_id", "accession_no",
+    ]
+    rows = db.execute(
+        """
+        SELECT l.id, l.borrowed_on, l.due_on, l.returned_on,
+               CASE WHEN l.returned_on IS NOT NULL THEN 'returned'
+                    WHEN l.due_on < date('now', 'localtime') THEN 'overdue'
+                    ELSE 'on_loan' END AS status,
+               m.id, m.name, m.course,
+               b.id, b.title, b.author, b.category,
+               c.id, c.accession_no
+        FROM loans l
+        JOIN copies c ON c.id = l.copy_id
+        JOIN books b ON b.id = c.book_id
+        JOIN members m ON m.id = l.member_id
+        ORDER BY l.borrowed_on, l.id
+        """
+    ).fetchall()
+    return _csv_response("libdesk-circulation.csv", columns, rows)
 
 
 # ---------------------------------------------------------------------------

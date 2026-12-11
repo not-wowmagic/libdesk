@@ -10,6 +10,9 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import csv
+import io
+import re
 import sqlite3
 import sys
 import tempfile
@@ -18,6 +21,7 @@ from pathlib import Path
 import app as app_module
 import libdesk_math as dm
 import seed
+from support import ensure_support_schema
 from reports import (
     BONUS_JOIN_SQL,
     LOANS_PER_MEMBER_SQL,
@@ -631,6 +635,303 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # CSV exports (Wave 4): catalog, members, circulation
+        # ------------------------------------------------------------------
+        CATALOG_HEADERS = [
+            "book_id", "title", "author", "isbn", "category",
+            "total_copies", "available_copies", "on_loan_copies",
+        ]
+        MEMBERS_HEADERS = [
+            "member_id", "name", "course", "year_level",
+            "total_loans", "active_loans", "overdue_loans",
+        ]
+        CIRCULATION_HEADERS = [
+            "loan_id", "borrowed_on", "due_on", "returned_on", "status",
+            "member_id", "member_name", "member_course",
+            "book_id", "title", "author", "category",
+            "copy_id", "accession_no",
+        ]
+        EXPORT_PATHS = {
+            "/catalog/export": ("libdesk-catalog.csv", CATALOG_HEADERS),
+            "/members/export": ("libdesk-members.csv", MEMBERS_HEADERS),
+            "/circulation/export": (
+                "libdesk-circulation.csv", CIRCULATION_HEADERS,
+            ),
+        }
+
+        def _csv_rows(response):
+            text = response.get_data(as_text=True).removeprefix("\ufeff")
+            return list(csv.reader(io.StringIO(text, newline="")))
+
+        def test_csv_exports_seeded():
+            # Live counts: the borrow/return checks above add one returned
+            # loan before this test runs, so circulation grows by one.
+            expected_counts = {
+                "/catalog/export": conn.execute(
+                    "SELECT COUNT(*) FROM books"
+                ).fetchone()[0],
+                "/members/export": conn.execute(
+                    "SELECT COUNT(*) FROM members"
+                ).fetchone()[0],
+                "/circulation/export": conn.execute(
+                    "SELECT COUNT(*) FROM loans"
+                ).fetchone()[0],
+            }
+            problems = []
+            downloads = {}
+            for path, (filename, headers) in EXPORT_PATHS.items():
+                first = client.get(path)
+                second = client.get(path)
+                if first.status_code != 200:
+                    problems.append(f"{path} status={first.status_code}")
+                    continue
+                content_type = first.headers.get("Content-Type", "")
+                if not content_type.startswith("text/csv"):
+                    problems.append(f"{path} content-type={content_type}")
+                disposition = first.headers.get("Content-Disposition")
+                if disposition != f'attachment; filename="{filename}"':
+                    problems.append(f"{path} disposition={disposition}")
+                if first.data != second.data:
+                    problems.append(f"{path} downloads not byte-identical")
+                rows = _csv_rows(first)
+                downloads[path] = rows
+                if not rows or rows[0] != headers:
+                    problems.append(
+                        f"{path} headers={rows[0] if rows else rows}"
+                    )
+                if len(rows) - 1 != expected_counts[path]:
+                    problems.append(
+                        f"{path} data rows={len(rows) - 1} "
+                        f"expected={expected_counts[path]}"
+                    )
+            members_text = client.get("/members/export").get_data(
+                as_text=True
+            ).lower()
+            if "password" in members_text or re.search(
+                r"pbkdf2|scrypt", members_text
+            ):
+                problems.append("members export contains credential material")
+
+            def _ids(rows, index):
+                return [row[index] for row in rows[1:]]
+
+            catalog = downloads.get("/catalog/export")
+            if catalog:
+                expected_ids = [
+                    str(row[0])
+                    for row in sorted(
+                        conn.execute("SELECT id, title FROM books"),
+                        key=lambda row: (row[1].lower(), row[0]),
+                    )
+                ]
+                if _ids(catalog, 0) != expected_ids:
+                    problems.append("catalog order is not title + book_id")
+            members = downloads.get("/members/export")
+            if members:
+                expected_ids = [
+                    str(row[0])
+                    for row in sorted(
+                        conn.execute("SELECT id, name FROM members"),
+                        key=lambda row: (row[1].lower(), row[0]),
+                    )
+                ]
+                if _ids(members, 0) != expected_ids:
+                    problems.append("members order is not name + member_id")
+            circulation = downloads.get("/circulation/export")
+            if circulation:
+                expected_ids = [
+                    str(row[0])
+                    for row in sorted(
+                        conn.execute("SELECT id, borrowed_on FROM loans"),
+                        key=lambda row: (row[1], row[0]),
+                    )
+                ]
+                if _ids(circulation, 0) != expected_ids:
+                    problems.append(
+                        "circulation order is not borrowed_on + loan_id"
+                    )
+                status_index = CIRCULATION_HEADERS.index("status")
+                returned = sum(
+                    1 for row in circulation[1:]
+                    if row[status_index] == "returned"
+                )
+                expected_returned = conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE returned_on IS NOT NULL"
+                ).fetchone()[0]
+                if returned != expected_returned:
+                    problems.append(f"returned loans={returned}")
+            return (
+                not problems,
+                "; ".join(problems[:5])
+                or f"catalog={expected_counts['/catalog/export']} rows, "
+                f"members={expected_counts['/members/export']} rows, "
+                f"circulation={expected_counts['/circulation/export']} rows; "
+                "byte-identical repeats; order verified",
+            )
+
+        def test_csv_nasty_fixtures():
+            nasty_title = 'Comma, "Quote" and\nNewline — Ünïcodé'
+            nasty_author = 'Authör, "A"\nB'
+            formula_titles = [
+                '=HYPERLINK("http://evil.example","click")',
+                "+SUM(A1:A9)",
+                "-2+3+cmd",
+                "@SUM(1+1)",
+                "\t=tabbed formula",
+                "\r@cr formula",
+                "  =spaced formula",
+            ]
+            problems = []
+            try:
+                conn.execute(
+                    "INSERT INTO books VALUES (9001, ?, ?, ?, ?)",
+                    (nasty_title, nasty_author, "978NASTY1", 'Cat, "x"'),
+                )
+                for offset, title in enumerate(formula_titles):
+                    conn.execute(
+                        "INSERT INTO books VALUES (?, ?, ?, ?, ?)",
+                        (9002 + offset, title, "Nasty Author",
+                         f"978NASTY{offset + 2}", "Nasty"),
+                    )
+                conn.execute(
+                    "INSERT INTO copies VALUES (9001, 9001, 'A9001', 'available')"
+                )
+                conn.execute(
+                    "INSERT INTO members VALUES (9001, ?, ?, ?)",
+                    ('=Evil, "M"\nLine', "\t@course", 2),
+                )
+                conn.execute(
+                    "INSERT INTO loans VALUES "
+                    "(9001, 9001, 9001, '2026-01-01', '2026-01-15', '2026-01-10')"
+                )
+
+                catalog = _csv_rows(client.get("/catalog/export"))
+                by_isbn = {row[3]: row for row in catalog[1:]}
+                round_trip = by_isbn.get("978NASTY1")
+                if (
+                    round_trip is None
+                    or round_trip[1] != nasty_title
+                    or round_trip[2] != nasty_author
+                    or round_trip[4] != 'Cat, "x"'
+                ):
+                    problems.append(f"round-trip mismatch: {round_trip!r}")
+                for offset in range(len(formula_titles)):
+                    row = by_isbn.get(f"978NASTY{offset + 2}")
+                    if row is None or not row[1].startswith("'"):
+                        problems.append(
+                            "formula title not neutralized: "
+                            f"{row[1] if row else None!r}"
+                        )
+                for path in EXPORT_PATHS:
+                    for row in _csv_rows(client.get(path)):
+                        for cell in row:
+                            if cell.lstrip(" \t\r\n")[:1] in (
+                                "=", "+", "-", "@",
+                            ):
+                                problems.append(
+                                    f"unsafe cell in {path}: {cell!r}"
+                                )
+                members = _csv_rows(client.get("/members/export"))
+                evil = [row for row in members[1:] if row[0] == "9001"]
+                if (
+                    not evil
+                    or not evil[0][1].startswith("'")
+                    or not evil[0][2].startswith("'")
+                ):
+                    problems.append(
+                        f"member formula cells not neutralized: {evil!r}"
+                    )
+            finally:
+                conn.execute("DELETE FROM loans WHERE id = 9001")
+                conn.execute("DELETE FROM copies WHERE id = 9001")
+                conn.execute(
+                    "DELETE FROM books WHERE id BETWEEN 9001 AND 9008"
+                )
+                conn.execute("DELETE FROM members WHERE id = 9001")
+            return (
+                not problems,
+                "; ".join(problems[:5])
+                or "comma/quote/newline/unicode round-trips exactly; "
+                "=,+,-,@,tab,CR-led cells prefixed with '",
+            )
+
+        def test_csv_auth():
+            problems = []
+            # Real sessions: turn the TESTING auto-librarian bypass off.
+            app_module.app.config["TESTING"] = False
+            try:
+                anon = app_module.app.test_client()
+                for path in EXPORT_PATHS:
+                    response = anon.get(path)
+                    location = response.headers.get("Location", "")
+                    if response.status_code != 302 or "/login" not in location:
+                        problems.append(
+                            f"anon {path} status={response.status_code} "
+                            f"location={location}"
+                        )
+                student = app_module.app.test_client()
+                login = student.post(
+                    "/login",
+                    data={"username": "student", "password": "student123"},
+                )
+                if login.status_code != 302:
+                    problems.append(f"student login status={login.status_code}")
+                for path in EXPORT_PATHS:
+                    response = student.get(path)
+                    content_type = response.headers.get("Content-Type", "")
+                    if response.status_code == 200 or "text/csv" in content_type:
+                        problems.append(
+                            f"student {path} status={response.status_code}"
+                        )
+                librarian = app_module.app.test_client()
+                librarian.post(
+                    "/login",
+                    data={"username": "librarian", "password": "library123"},
+                )
+                for path in EXPORT_PATHS:
+                    response = librarian.get(path)
+                    if response.status_code != 200:
+                        problems.append(
+                            f"librarian {path} status={response.status_code}"
+                        )
+            finally:
+                app_module.app.config["TESTING"] = True
+            return (
+                not problems,
+                "; ".join(problems[:5])
+                or "anon -> login on all three; student refused; "
+                "librarian 200 on all three",
+            )
+
+        def test_csv_empty_db():
+            empty_path = Path(temp_dir) / "empty.db"
+            empty_conn = sqlite3.connect(empty_path)
+            try:
+                empty_conn.executescript(seed.SCHEMA_SQL)
+                ensure_support_schema(empty_conn)
+                empty_conn.commit()
+            finally:
+                empty_conn.close()
+            original_db = app_module.app.config["DB_PATH"]
+            app_module.app.config["DB_PATH"] = str(empty_path)
+            problems = []
+            try:
+                for path, (_filename, headers) in EXPORT_PATHS.items():
+                    response = client.get(path)
+                    rows = _csv_rows(response)
+                    if response.status_code != 200 or rows != [headers]:
+                        problems.append(
+                            f"{path} status={response.status_code} rows={rows!r}"
+                        )
+            finally:
+                app_module.app.config["DB_PATH"] = original_db
+            return (
+                not problems,
+                "; ".join(problems[:5])
+                or "header-only 200 on all three exports with an empty DB",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +954,22 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "CSV exports: headers, counts, ordering, credential-free",
+            test_csv_exports_seeded,
+        )
+        run_test(
+            "CSV exports: quoting round-trip and formula neutralization",
+            test_csv_nasty_fixtures,
+        )
+        run_test(
+            "CSV exports: anon redirects, student refused, librarian ok",
+            test_csv_auth,
+        )
+        run_test(
+            "CSV exports: empty DB emits header-only 200",
+            test_csv_empty_db,
+        )
 
         conn.close()
 

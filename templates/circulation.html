@@ -10,6 +10,9 @@
     <p class="page-sub">Issue a copy, take a return, and keep an eye on due dates.</p>
   </div>
   <div class="page-actions">
+    <a class="btn secondary" href="{{ url_for('export_circulation') }}">
+      {{ icon("download") }} Export CSV
+    </a>
     <a class="btn secondary" href="{{ url_for('members') }}">{{ icon("users") }} Members</a>
   </div>
 </div>
