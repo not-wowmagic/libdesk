@@ -4725,6 +4725,70 @@ def main() -> int:
             return ok, f"location={location}"
 
         # ------------------------------------------------------------------
+        # Populated snapshot and empty-books Insights guard
+        # ------------------------------------------------------------------
+        def test_populated_relation_snapshot():
+            ok = (
+                co_relation["member_ids"] == member_ids
+                and len(co_relation["matrix"]) == 25
+                and all(len(row) == 25 for row in co_relation["matrix"])
+                and co_relation["ones"] == 45
+                and co_relation["off_diagonal_ones"] == 20
+                and len(co_relation["pairs"]) == 45
+                and (1, 2) in co_relation["pairs"]
+                and (2, 3) in co_relation["pairs"]
+                and (1, 3) not in co_relation["pairs"]
+            )
+            return (
+                ok,
+                f"seeded members={len(co_relation['member_ids'])}, "
+                f"ones={co_relation['ones']}, "
+                f"off-diagonal={co_relation['off_diagonal_ones']}, "
+                f"pairs (1,2)/(2,3) present and (1,3) absent",
+            )
+
+        def test_empty_books_insights():
+            empty_path = Path(temp_dir) / "empty-books.db"
+            empty_conn = sqlite3.connect(empty_path)
+            try:
+                empty_conn.executescript(seed.SCHEMA_SQL)
+                empty_conn.executemany(
+                    "INSERT INTO members (id, name, course, year_level) "
+                    "VALUES (?, ?, ?, ?)",
+                    [(1, "Alicia Ramos", "BS Computer Science", 1),
+                     (2, "Benjie Cruz", "BS Computer Science", 2)],
+                )
+                empty_conn.commit()
+                empty_relation = dm.borrow_relation(empty_conn)
+                empty_co = dm.co_borrow_relation(empty_conn, empty_relation)
+            finally:
+                empty_conn.close()
+
+            original_db_path = app_module.app.config["DB_PATH"]
+            app_module.app.config["DB_PATH"] = str(empty_path)
+            try:
+                response = client.get("/insights")
+            finally:
+                app_module.app.config["DB_PATH"] = original_db_path
+            text = response.get_data(as_text=True)
+            ok = (
+                response.status_code == 200
+                and empty_relation["books"] == []
+                and empty_co["member_ids"] == [1, 2]
+                and empty_co["matrix"] == [[0, 0], [0, 0]]
+                and empty_co["pairs"] == []
+                and empty_co["ones"] == 0
+                and empty_co["off_diagonal_ones"] == 0
+                and "Insights" in text
+            )
+            return (
+                ok,
+                f"members=2, books=0: HTTP {response.status_code}, "
+                f"co-borrow matrix={empty_co['matrix']}, "
+                f"ones={empty_co['ones']}, pairs={empty_co['pairs']}",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -4975,6 +5039,8 @@ def main() -> int:
         run_test("wrong current password marks current_password only", test_password_wrong_current_culprit)
         run_test("borrow missing member marks member_id", test_borrow_missing_member_culprit)
         run_test("borrow missing copy marks copy_id", test_borrow_missing_copy_culprit)
+        run_test("populated seeded co-borrow snapshot is unchanged", test_populated_relation_snapshot)
+        run_test("insights renders with members but no books", test_empty_books_insights)
 
         conn.close()
 
