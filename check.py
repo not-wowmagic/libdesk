@@ -9477,6 +9477,29 @@ def main() -> int:
                 canonical=seed.BOOKS,
                 min_per_category=1, max_share=1.0, min_categories=1,
             )
+            # Comma-form multi-word surname keys like the plain form
+            # (sol-loop S1-1): "Van Dalen, Dirk" == "Dirk van Dalen".
+            comma_dup = seed_data.validate_seed_books(
+                [{
+                    "title": seed.BOOKS[5][0], "author": "Van Dalen, Dirk",
+                    "category": "Logic", "isbn13": None,
+                    "source": "open_library", "source_id": "OL2W",
+                }],
+                canonical=seed.BOOKS,
+                min_per_category=1, max_share=1.0, min_categories=1,
+            )
+            empty_errors = seed_data.validate_seed_books([])
+            dup_source = seed_data.validate_seed_books(
+                [
+                    {"title": "Fixture One", "author": "Doe, Jane",
+                     "category": "Logic", "isbn13": None,
+                     "source": "open_library", "source_id": "OL3W"},
+                    {"title": "Fixture Two", "author": "Roe, Richard",
+                     "category": "Logic", "isbn13": None,
+                     "source": "open_library", "source_id": "OL3W"},
+                ],
+                min_per_category=1, max_share=1.0, min_categories=1,
+            )
             cases = {
                 "bad_checksum": ("seed_books_bad_checksum.jsonl", "checksum"),
                 "duplicate": ("seed_books_duplicate.jsonl", "duplicate (title, surname)"),
@@ -9493,10 +9516,14 @@ def main() -> int:
                 and isbn10_ok
                 and all(rejected.values())
                 and any("canonical" in e for e in canonical_dup)
+                and any("canonical" in e for e in comma_dup)
+                and any("empty" in e for e in empty_errors)
+                and any("duplicate source_id" in e for e in dup_source)
             )
             return ok, (
                 f"valid_errors={valid} isbn10_normalizes={isbn10_ok} "
-                f"rejected={rejected} canonical_dup={canonical_dup}"
+                f"rejected={rejected} canonical_dup={canonical_dup} "
+                f"comma_dup={comma_dup} empty={empty_errors} dup_source={dup_source}"
             )
 
         def test_s1_profile_selection():
@@ -9544,9 +9571,30 @@ def main() -> int:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
+            # FULL in PR-S1: canonical core only, warning even with
+            # verbose=False (sol-loop S1-3), never silent.
+            import contextlib as _contextlib
+
+            full_err = io.StringIO()
+            full_path = Path(temp_dir) / "s1-full-unwired.db"
+            with _contextlib.redirect_stderr(full_err):
+                seed.seed_database(
+                    full_path, today=date(2026, 1, 15), verbose=False,
+                    scale=seed_data.FULL,
+                )
+            full_probe = sqlite3.connect(full_path)
+            try:
+                full_books = full_probe.execute(
+                    "SELECT COUNT(*) FROM books"
+                ).fetchone()[0]
+            finally:
+                full_probe.close()
+            full_warned = "canonical core only" in full_err.getvalue()
             ok = (
                 unset is seed_data.FULL
                 and small_env is seed_data.SMALL
+                and full_warned
+                and full_books == seed_data.SMALL.books_target
                 and explicit_wins is seed_data.FULL
                 and bogus_rejected
                 and entrypoints_small
@@ -9557,7 +9605,8 @@ def main() -> int:
                 f"unset->{unset.name} env_small->{small_env.name} "
                 f"explicit={explicit_wins.name} bogus_rejected={bogus_rejected} "
                 f"entrypoints_small={entrypoints_small} "
-                f"nondev_users={nondev_users} nondev_books={nondev_books}"
+                f"nondev_users={nondev_users} nondev_books={nondev_books} "
+                f"full_unwired_books={full_books} full_warned={full_warned}"
             )
 
         def test_s1_pools_generators_constants():
@@ -9570,6 +9619,10 @@ def main() -> int:
                 50, _random.Random(7), exclude=seed.MEMBER_NAMES
             )
             staff = seed_data.generate_staff_names(25, _random.Random(9))
+            # Rendered-form exclusion also blocks the pair (sol-loop S1-5).
+            rendered_excluded = seed_data.generate_member_names(
+                50, _random.Random(7), exclude={"Thomas M. Wells"}
+            )
             cache: dict = {}
             hash1 = seed_data.dev_password_hash("student123", cache)
             hash2 = seed_data.dev_password_hash("student123", cache)
@@ -9596,6 +9649,10 @@ def main() -> int:
                 and len(members1) == 50
                 and len(set(members1)) == 50
                 and not (set(members1) & set(seed.MEMBER_NAMES))
+                and not any(
+                    n.startswith("Thomas") and n.endswith("Wells")
+                    for n in rendered_excluded
+                )
                 and len(staff) == 25
                 and len(set(staff)) == 25
                 and hash1 == hash2

@@ -282,7 +282,14 @@ def sample_names(count: int, rng: random.Random, *, exclude=(),
     "First M. Lastname"); *exclude* pairs are never sampled."""
     if count < 0:
         raise ValueError("count must be >= 0")
-    excluded = set(exclude)
+
+    def unrendered(name) -> str:
+        tokens = str(name).split()
+        if len(tokens) >= 3 and re.fullmatch(r"[A-Z]\.", tokens[1]):
+            del tokens[1]  # "First M. Last" excludes the (First, Last) pair
+        return " ".join(tokens)
+
+    excluded = {unrendered(entry) for entry in exclude}
     pairs = [
         (given, family)
         for given in GIVEN_NAMES
@@ -332,14 +339,16 @@ def _fold(text: str) -> str:
 
 
 def primary_surname(author: str) -> str:
-    """Surname of the primary author ("Last, First" or "First ... Last")."""
-    text = str(author).strip()
-    if "," in text:
-        return _fold(text.split(",", 1)[0]).strip().lower().strip(" .-")
-    tokens = _fold(text).split()
-    while tokens and tokens[-1].lower().strip(".") in {"jr", "sr", "ii", "iii", "iv"}:
+    """Surname key of the primary author, same for "Last, First" and
+    "First ... Last" forms: the surname part's last token, suffix-
+    stripped (so "Van Dalen, Dirk" and "Dirk van Dalen" key alike)."""
+    folded = _fold(str(author).strip())
+    surname_part = folded.split(",", 1)[0] if "," in folded else folded
+    tokens = [t.strip(" .-").lower() for t in surname_part.split()]
+    tokens = [t for t in tokens if t]
+    while tokens and tokens[-1] in {"jr", "sr", "ii", "iii", "iv"}:
         tokens.pop()
-    return tokens[-1].lower().strip(" .-") if tokens else ""
+    return tokens[-1] if tokens else ""
 
 
 def title_key(title: str) -> str:
@@ -437,6 +446,7 @@ def validate_seed_books(records, *, canonical=(), categories=CATEGORIES,
     counts: Counter = Counter()
     seen_keys: dict[tuple[str, str], int] = {}
     seen_isbns: dict[str, int] = {}
+    seen_source_ids: dict[str, int] = {}
     isbn_holders = 0
 
     for idx, rec in enumerate(records, 1):
@@ -469,6 +479,10 @@ def validate_seed_books(records, *, canonical=(), categories=CATEGORIES,
                 errors.append(f"{label}: GUT source_id with source {source!r}")
             if ol and source not in ("open_library", "canonical"):
                 errors.append(f"{label}: OL source_id with source {source!r}")
+            if source_id in seen_source_ids:
+                errors.append(f"{label}: duplicate source_id {source_id!r}")
+            else:
+                seen_source_ids[source_id] = idx
         raw_isbn = rec.get("isbn13") if isinstance(rec, dict) else None
         if raw_isbn is not None:
             isbn_holders += 1
@@ -491,6 +505,8 @@ def validate_seed_books(records, *, canonical=(), categories=CATEGORIES,
                 seen_keys[key] = idx
 
     total = len(records)
+    if total == 0:
+        errors.append("no records: seed book dataset is empty")
     if total:
         if len(counts) < min_categories:
             errors.append(

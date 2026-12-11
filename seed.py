@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import random
 import sqlite3
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -282,6 +283,14 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
     warns (campaign log decision D-S1-1).
     """
     scale = resolve_seed_scale(scale, default="small")
+    if scale.name == "full":
+        # Unconditional (not verbose-gated): a FULL seed in PR-S1 is
+        # the canonical core only -- never silently (D-S1-1).
+        print(
+            "profile full: canonical core only in PR-S1 "
+            "(FULL wiring lands in PR-S4b/PR-S5/PR-S6)",
+            file=sys.stderr,
+        )
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     # Preserve whatever is being replaced; _delete_if_exists below also
@@ -441,11 +450,6 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         conn.close()
 
     if verbose:
-        if scale.name == "full":
-            print(
-                "profile full: canonical core only in PR-S1 "
-                "(FULL wiring lands in PR-S4b/PR-S5/PR-S6)"
-            )
         print(f"Rebuilt {target.name} with fixed random seed {RANDOM_SEED}")
         print(
             "books {books} | copies {copies} | members {members} | "
