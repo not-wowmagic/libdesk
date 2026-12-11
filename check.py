@@ -1317,6 +1317,349 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Login throttling and password policy (PR-6)
+        # These records log in for real: TESTING is switched off so they pass
+        # both while the TESTING auto-login bypass exists and after it is
+        # removed. Every record uses its own attempted username and source
+        # IP (TEST-NET-2, RFC 5737) so throttle keys never pollute each other
+        # or the shared harness logins. Passwords below are fake fixtures
+        # for this throwaway database only.
+        # ------------------------------------------------------------------
+        def pr6_login(c, username, password, ip):
+            return c.post(
+                "/login",
+                data={"username": username, "password": password},
+                environ_overrides={"REMOTE_ADDR": ip},
+            )
+
+        def pr6_create_user(username, password):
+            from werkzeug.security import generate_password_hash
+
+            conn.execute(
+                "INSERT INTO users (username, password_hash, role, display_name) "
+                "VALUES (?, ?, 'student', ?)",
+                (
+                    username,
+                    generate_password_hash(password, method="pbkdf2:sha256"),
+                    username,
+                ),
+            )
+            return conn.execute(
+                "SELECT id FROM users WHERE username = ?", (username,)
+            ).fetchone()[0]
+
+        def pr6_password_hash(user_id):
+            return conn.execute(
+                "SELECT password_hash FROM users WHERE id = ?", (user_id,)
+            ).fetchone()[0]
+
+        def pr6_login_and_change(username, current, new, confirm, ip):
+            c = app_module.app.test_client()
+            pr6_login(c, username, current, ip)
+            return c, c.post(
+                "/settings/password",
+                data={
+                    "current_password": current,
+                    "new_password": new,
+                    "confirm_password": confirm,
+                },
+                follow_redirects=True,
+            )
+
+        def test_login_throttle_unknown_user():
+            app_module.app.config["TESTING"] = False
+            try:
+                c = app_module.app.test_client()
+                failures = [
+                    pr6_login(c, "pr6ghostthrottle", "pr6-wrong-fixture",
+                              "198.51.100.11")
+                    for _ in range(app_module.LOGIN_MAX_FAILURES)
+                ]
+                throttled = pr6_login(c, "pr6ghostthrottle",
+                                      "pr6-wrong-fixture", "198.51.100.11")
+                body = throttled.get_data(as_text=True)
+                ok = (
+                    all(r.status_code == 200 for r in failures)
+                    and all(
+                        "Invalid username or password." in r.get_data(as_text=True)
+                        for r in failures
+                    )
+                    and throttled.status_code == 429
+                    and app_module.LOGIN_THROTTLED_MESSAGE in body
+                )
+                return (
+                    ok,
+                    f"max={app_module.LOGIN_MAX_FAILURES}; attempt "
+                    f"{app_module.LOGIN_MAX_FAILURES + 1} status="
+                    f"{throttled.status_code}, throttled message shown",
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_login_throttle_blocks_correct_password():
+            app_module.app.config["TESTING"] = False
+            try:
+                pr6_create_user("pr6knownthrottle", "Pr6KnownFixture!1")
+                c = app_module.app.test_client()
+                for _ in range(app_module.LOGIN_MAX_FAILURES):
+                    pr6_login(c, "pr6knownthrottle", "pr6-wrong-fixture",
+                              "198.51.100.22")
+                throttled = pr6_login(c, "pr6knownthrottle",
+                                      "Pr6KnownFixture!1", "198.51.100.22")
+                body = throttled.get_data(as_text=True)
+                ok = (
+                    throttled.status_code == 429
+                    and app_module.LOGIN_THROTTLED_MESSAGE in body
+                )
+                return ok, (
+                    f"correct password while throttled: status="
+                    f"{throttled.status_code}"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_login_throttle_does_not_enumerate_users():
+            app_module.app.config["TESTING"] = False
+            try:
+                pr6_create_user("pr6enumknown", "Pr6EnumFixture!1")
+                c = app_module.app.test_client()
+                for _ in range(app_module.LOGIN_MAX_FAILURES):
+                    pr6_login(c, "pr6enumghost", "pr6-wrong-fixture",
+                              "198.51.100.33")
+                    pr6_login(c, "pr6enumknown", "pr6-wrong-fixture",
+                              "198.51.100.34")
+                unknown = pr6_login(c, "pr6enumghost", "pr6-wrong-fixture",
+                                    "198.51.100.33")
+                known = pr6_login(c, "pr6enumknown", "pr6-wrong-fixture",
+                                  "198.51.100.34")
+                unknown_body = unknown.get_data(as_text=True)
+                known_body = known.get_data(as_text=True)
+                ok = (
+                    unknown.status_code == known.status_code == 429
+                    and app_module.LOGIN_THROTTLED_MESSAGE in unknown_body
+                    and app_module.LOGIN_THROTTLED_MESSAGE in known_body
+                    and "Invalid username or password." not in unknown_body
+                    and "Invalid username or password." not in known_body
+                )
+                return ok, (
+                    "unknown and known both status 429 with the same "
+                    "throttle message"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_login_success_clears_failures():
+            app_module.app.config["TESTING"] = False
+            try:
+                pr6_create_user("pr6clearuser", "Pr6ClearFixture!1")
+                ip = "198.51.100.44"
+                near_limit = app_module.LOGIN_MAX_FAILURES - 1
+                c = app_module.app.test_client()
+                for _ in range(near_limit):
+                    pr6_login(c, "pr6clearuser", "pr6-wrong-fixture", ip)
+                signed_in = pr6_login(c, "pr6clearuser", "Pr6ClearFixture!1", ip)
+                fresh = app_module.app.test_client()
+                after = [
+                    pr6_login(fresh, "pr6clearuser", "pr6-wrong-fixture", ip)
+                    for _ in range(near_limit)
+                ]
+                ok = (
+                    signed_in.status_code == 302
+                    and all(r.status_code == 200 for r in after)
+                    and all(
+                        "Invalid username or password." in r.get_data(as_text=True)
+                        for r in after
+                    )
+                )
+                return ok, (
+                    f"{near_limit} failures, sign-in status="
+                    f"{signed_in.status_code}, then {near_limit} more failures "
+                    f"without throttling"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_password_change_rejects_short():
+            app_module.app.config["TESTING"] = False
+            try:
+                user_id = pr6_create_user("pr6shortuser", "Pr6CurrentFixture!1")
+                before = pr6_password_hash(user_id)
+                _, page = pr6_login_and_change(
+                    "pr6shortuser", "Pr6CurrentFixture!1",
+                    "Abcdefg1!xy", "Abcdefg1!xy", "198.51.100.55",
+                )
+                text = page.get_data(as_text=True)
+                ok = (
+                    f"at least {app_module.MIN_PASSWORD_LENGTH} characters" in text
+                    and pr6_password_hash(user_id) == before
+                )
+                return ok, "11-character new password rejected, hash unchanged"
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_password_change_rejects_reuse():
+            app_module.app.config["TESTING"] = False
+            try:
+                user_id = pr6_create_user("pr6reuseuser", "Pr6CurrentFixture!2")
+                before = pr6_password_hash(user_id)
+                _, page = pr6_login_and_change(
+                    "pr6reuseuser", "Pr6CurrentFixture!2",
+                    "Pr6CurrentFixture!2", "Pr6CurrentFixture!2",
+                    "198.51.100.56",
+                )
+                text = page.get_data(as_text=True)
+                ok = (
+                    "must differ from your current password" in text
+                    and pr6_password_hash(user_id) == before
+                )
+                return ok, "reused current password rejected, hash unchanged"
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_password_change_absent_current_and_mismatch_still_refused():
+            app_module.app.config["TESTING"] = False
+            try:
+                user_id = pr6_create_user("pr6guarduser", "Pr6CurrentFixture!3")
+                before = pr6_password_hash(user_id)
+                c = app_module.app.test_client()
+                pr6_login(c, "pr6guarduser", "Pr6CurrentFixture!3",
+                          "198.51.100.57")
+                wrong_current = c.post(
+                    "/settings/password",
+                    data={
+                        "current_password": "pr6-wrong-fixture",
+                        "new_password": "Pr6NewValidFixture!3",
+                        "confirm_password": "Pr6NewValidFixture!3",
+                    },
+                    follow_redirects=True,
+                ).get_data(as_text=True)
+                mismatch = c.post(
+                    "/settings/password",
+                    data={
+                        "current_password": "Pr6CurrentFixture!3",
+                        "new_password": "Pr6NewValidFixture!3",
+                        "confirm_password": "Pr6NewValidFixture!4",
+                    },
+                    follow_redirects=True,
+                ).get_data(as_text=True)
+                ok = (
+                    "current password is incorrect" in wrong_current
+                    and "do not match" in mismatch
+                    and pr6_password_hash(user_id) == before
+                )
+                return ok, "wrong current and mismatched confirm still refused"
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_password_change_valid_rotates_session():
+            app_module.app.config["TESTING"] = False
+            try:
+                user_id = pr6_create_user("pr6rotateuser", "Pr6CurrentFixture!5")
+                before = pr6_password_hash(user_id)
+                c = app_module.app.test_client()
+                pr6_login(c, "pr6rotateuser", "Pr6CurrentFixture!5",
+                          "198.51.100.58")
+                with c.session_transaction() as sess:
+                    sess["pr6_sentinel"] = "planted-before-change"
+                page = c.post(
+                    "/settings/password",
+                    data={
+                        "current_password": "Pr6CurrentFixture!5",
+                        "new_password": "Pr6RotatedFixture!5",
+                        "confirm_password": "Pr6RotatedFixture!5",
+                    },
+                    follow_redirects=True,
+                )
+                text = page.get_data(as_text=True)
+                with c.session_transaction() as sess:
+                    rotated = (
+                        "pr6_sentinel" not in sess
+                        and sess.get("user_id") == user_id
+                    )
+                old_login = pr6_login(
+                    app_module.app.test_client(), "pr6rotateuser",
+                    "Pr6CurrentFixture!5", "198.51.100.59",
+                )
+                new_login = pr6_login(
+                    app_module.app.test_client(), "pr6rotateuser",
+                    "Pr6RotatedFixture!5", "198.51.100.60",
+                )
+                ok = (
+                    "Password changed." in text
+                    and rotated
+                    and pr6_password_hash(user_id) != before
+                    and old_login.status_code == 200
+                    and "Invalid username or password."
+                    in old_login.get_data(as_text=True)
+                    and new_login.status_code == 302
+                )
+                return ok, (
+                    "valid >=12 change accepted, sentinel session key gone, "
+                    "fresh user_id only, old password refused, new accepted"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_login_throttle_ip_and_username_keys():
+            app_module.app.config["TESTING"] = False
+            try:
+                c = app_module.app.test_client()
+                for _ in range(app_module.LOGIN_MAX_FAILURES):
+                    pr6_login(c, "pr6keyusera", "pr6-wrong-fixture",
+                              "198.51.100.71")
+                # A different attempted username from the same IP is
+                # throttled by the IP key alone.
+                by_ip = pr6_login(c, "pr6keyuserb", "pr6-wrong-fixture",
+                                  "198.51.100.71")
+                # The first username from a fresh IP is throttled by the
+                # username key alone.
+                by_user = pr6_login(c, "pr6keyusera", "pr6-wrong-fixture",
+                                    "198.51.100.72")
+                ok = (
+                    by_ip.status_code == 429
+                    and by_user.status_code == 429
+                    and app_module.LOGIN_THROTTLED_MESSAGE
+                    in by_ip.get_data(as_text=True)
+                    and app_module.LOGIN_THROTTLED_MESSAGE
+                    in by_user.get_data(as_text=True)
+                )
+                return ok, (
+                    "same IP/new username throttled; new IP/same username "
+                    "throttled"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_login_throttle_concurrent_burst_capped():
+            app_module.app.config["TESTING"] = False
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+
+                pr6_create_user("pr6burstuser", "Pr6BurstFixture!1")
+
+                def attempt(_n):
+                    c = app_module.app.test_client()
+                    return pr6_login(
+                        c, "pr6burstuser", "pr6-wrong-fixture", "198.51.100.73"
+                    ).status_code
+
+                total = 20
+                with ThreadPoolExecutor(max_workers=10) as pool:
+                    codes = list(pool.map(attempt, range(total)))
+                allowed = codes.count(200)
+                throttled = codes.count(429)
+                ok = (
+                    allowed == app_module.LOGIN_MAX_FAILURES
+                    and throttled == total - app_module.LOGIN_MAX_FAILURES
+                )
+                return ok, (
+                    f"{total} concurrent wrong attempts: {allowed} verified, "
+                    f"{throttled} throttled"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -1390,6 +1733,46 @@ def main() -> int:
         run_test(
             "startup entrypoints refuse non-dev demo seeding without bootstrap",
             test_startup_refuses_nondeven_seeding,
+        )
+        run_test(
+            "login throttles an unknown user after the failure limit",
+            test_login_throttle_unknown_user,
+        )
+        run_test(
+            "login throttle blocks even the correct password",
+            test_login_throttle_blocks_correct_password,
+        )
+        run_test(
+            "throttle response does not enumerate users",
+            test_login_throttle_does_not_enumerate_users,
+        )
+        run_test(
+            "successful login clears login failures",
+            test_login_success_clears_failures,
+        )
+        run_test(
+            "password change rejects a new password under 12 characters",
+            test_password_change_rejects_short,
+        )
+        run_test(
+            "password change rejects reusing the current password",
+            test_password_change_rejects_reuse,
+        )
+        run_test(
+            "password change still refuses wrong current and mismatch",
+            test_password_change_absent_current_and_mismatch_still_refused,
+        )
+        run_test(
+            "valid password change rotates the session",
+            test_password_change_valid_rotates_session,
+        )
+        run_test(
+            "login throttle triggers on the IP key and the username key",
+            test_login_throttle_ip_and_username_keys,
+        )
+        run_test(
+            "concurrent login burst cannot bypass the throttle",
+            test_login_throttle_concurrent_burst_capped,
         )
 
         conn.close()
