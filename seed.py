@@ -14,13 +14,27 @@ import os
 import random
 import sqlite3
 import sys
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 from seed_data import (
+    ACTIVE_DUE_OFFSET_DAYS,
     COURSES,
     FULL_COURSES,
     FULL_LIBRARIAN_USERNAMES,
+    GENERATED_RETURNED_SPAN_DAYS,
+    HOLD_PICKUP_WINDOW_DAYS,
+    HOLD_STATUS_MIX,
+    LOAN_LENGTH_DAYS,
+    LOAN_RENEWAL_EXTENSION_DAYS,
+    MAX_ACTIVE_HOLDS_PER_MEMBER,
+    MAX_ACTIVE_LOANS_PER_MEMBER,
+    RENEWAL_COUNTS,
+    SEED_FINE_CAP_DAYS,
+    SEED_FINE_GRACE_DAYS,
+    SEED_FINE_OVERDUE_SHARE,
     SEED_RNG_SEED,
     SMALL,
     dev_password_hash,
@@ -88,6 +102,8 @@ CREATE INDEX idx_copies_status ON copies(status);
 CREATE INDEX idx_copies_book_id_status ON copies(book_id, status);
 CREATE INDEX idx_loans_member_id ON loans(member_id);
 CREATE INDEX idx_loans_returned_on ON loans(returned_on);
+CREATE INDEX idx_loans_returned_on_due_on ON loans(returned_on, due_on);
+CREATE INDEX idx_loans_member_id_returned_on ON loans(member_id, returned_on);
 
 -- A physical copy can have at most one active loan.
 CREATE UNIQUE INDEX idx_loans_one_active_per_copy
@@ -296,12 +312,12 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
     ``today`` exists for deterministic checks; the app and CLI use the
     actual current date. *scale* is a SeedScale (or profile name);
     programmatic callers pass it explicitly and the legacy default is
-    SMALL, which reproduces today's dataset exactly. FULL (PR-S4b/S5)
-    loads the seed_books.jsonl catalog with generated copies and
-    generated members after the canonical core; dev-mode seeding also
-    adds the student/staff user cohorts (hash-once, dev only), while
-    generated loans/holds/fines remain canonical-only until PR-S6, and
-    the seed warns unconditionally so that is never silent.
+    SMALL, which reproduces today's dataset exactly. FULL loads the
+    seed_books.jsonl catalog with generated copies, members, dev-mode
+    user cohorts (hash-once, dev only), and generated circulation
+    (loans/holds/fines, PR-S6) after the canonical core; the seed warns
+    unconditionally that Insights scoping (PR-S7) is still outstanding,
+    so the one unwired piece is never silent.
     """
     scale = resolve_seed_scale(scale, default="small")
     # FULL loads the catalog before anything is backed up or deleted,
@@ -312,14 +328,16 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         book_records = load_seed_books(
             Path(__file__).resolve().with_name("seed_books.jsonl")
         )
-        # Unconditional (not verbose-gated): FULL generated
-        # loans/holds/fines are not wired until PR-S6 -- never
-        # silently (D-S1-1, PR-S4b/S5).
+        # Unconditional (not verbose-gated): every piece of the FULL
+        # seed is wired as of PR-S6 except app-side Insights scoping
+        # (PR-S7) -- never silently (D-S1-1 lineage, PR-S4b/S5/S6).
         print(
             f"profile full: seed_books.jsonl catalog "
             f"({len(book_records)} books), generated copies, members "
             f"({scale.members}) and dev-mode users are wired (PR-S5); "
-            "generated loans/holds/fines remain canonical-only until PR-S6",
+            f"generated loans ({scale.generated_loans}), holds "
+            f"({scale.holds_target}) and fines are wired (PR-S6); "
+            "Insights scoping remains for PR-S7",
             file=sys.stderr,
         )
     target = Path(path)
@@ -377,12 +395,15 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         )
 
         generated_copies = 0
+        generated_available: list[tuple[int, int]] = []
+        generated_copies_by_book: dict[int, list[int]] = defaultdict(list)
         if book_records is not None:
             # Generated copies append after the canonical 90, never
             # overwriting them: available, or lifecycle-unavailable
             # (damaged/lost/withdrawn) stamped like the app's copy
             # lifecycle marks -- seed date + staff username snapshot.
-            # No on_loan/held yet; PR-S6 flips generated copies.
+            # PR-S6 flips available generated copies to on_loan/held
+            # for generated circulation (below).
             generated_rows = []
             for book_id in range(len(BOOKS) + 1, len(book_records) + 1):
                 for _ in range(generated_copy_count(book_id)):
@@ -397,6 +418,9 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                         day.isoformat() if lifecycle else None,
                         generated_staff_username(copy_id) if lifecycle else None,
                     ))
+                    generated_copies_by_book[book_id].append(copy_id)
+                    if status == "available":
+                        generated_available.append((copy_id, book_id))
             generated_copies = len(generated_rows)
             conn.executemany(
                 "INSERT INTO copies (id, book_id, accession_no, status, "
@@ -534,6 +558,254 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
             returned_rows,
         )
 
+        # PR-S6 generated circulation (FULL only, Decision 8): loans,
+        # holds and fines over GENERATED members (26+) and GENERATED
+        # copies only -- the canonical rows above are untouched.
+        # Constraint order: available copies first, then at most 5
+        # active loans per member, then no two active copies of one
+        # title for one member. The three copy pools (active, ready-
+        # held, returned-history) are disjoint, so per-copy timelines
+        # cannot overlap and returned-loan copies end available.
+        # Seeded fine history is FULL-seed demo data only: SMALL and
+        # every real database keep starts-empty semantics -- this code
+        # runs solely on the fresh FULL rebuild and never assesses a
+        # fine against a pre-existing loan.
+        gen_overdue_active = 0
+        gen_active_members = 0
+        fine_rate_cents = 0
+        if book_records is not None:
+            gen_members = list(range(len(MEMBER_NAMES) + 1, scale.members + 1))
+            avail_by_book: dict[int, list[int]] = defaultdict(list)
+            for cid, bid in generated_available:
+                avail_by_book[bid].append(cid)
+            pool = list(generated_available)
+            rng.shuffle(pool)
+            next_loan_id = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM loans"
+            ).fetchone()[0] + 1
+
+            active_gen, used_active = [], set()
+            per_member: Counter = Counter()
+            member_books: dict[int, set[int]] = defaultdict(set)
+            for cid, bid in pool:
+                if len(active_gen) == scale.generated_active_loans:
+                    break
+                for _try in range(25):
+                    mid = rng.choice(gen_members)
+                    if (per_member[mid] < MAX_ACTIVE_LOANS_PER_MEMBER
+                            and bid not in member_books[mid]):
+                        break
+                else:
+                    continue
+                length = rng.choice(LOAN_LENGTH_DAYS)
+                renewals = rng.choice(RENEWAL_COUNTS)
+                due = day + timedelta(
+                    days=rng.randint(*ACTIVE_DUE_OFFSET_DAYS))
+                borrowed = due - timedelta(
+                    days=length + LOAN_RENEWAL_EXTENSION_DAYS * renewals)
+                active_gen.append((next_loan_id, cid, mid, _iso(borrowed),
+                                   _iso(due), renewals))
+                next_loan_id += 1
+                used_active.add(cid)
+                per_member[mid] += 1
+                member_books[mid].add(bid)
+            assert len(active_gen) == scale.generated_active_loans
+            gen_overdue_active = sum(
+                1 for r in active_gen if r[4] < _iso(day))
+            gen_active_members = len(per_member)
+
+            gen_books = list(range(len(BOOKS) + 1, len(book_records) + 1))
+            hold_rows, ready_gen = [], []
+            seen_mb: set[tuple[int, int]] = set()
+            active_holds: Counter = Counter()
+            ready_used: set[int] = set()
+            for status, count in HOLD_STATUS_MIX.items():
+                for _n in range(count):
+                    for _try in range(100):
+                        mid = rng.choice(gen_members)
+                        bid = rng.choice(gen_books)
+                        if (mid, bid) in seen_mb:
+                            continue
+                        if status in ("queued", "ready") and (
+                            bid in member_books[mid]
+                            or active_holds[mid] >= MAX_ACTIVE_HOLDS_PER_MEMBER
+                        ):
+                            continue
+                        copy_id = None
+                        if status == "ready":
+                            cands = [c for c in avail_by_book[bid]
+                                     if c not in used_active
+                                     and c not in ready_used]
+                            if not cands:
+                                continue
+                            copy_id = rng.choice(cands)
+                        break
+                    else:
+                        raise AssertionError(f"could not place {status} hold")
+                    seen_mb.add((mid, bid))
+                    if status in ("queued", "ready"):
+                        active_holds[mid] += 1
+                    if status == "queued":
+                        placed = day - timedelta(days=rng.randint(0, 60))
+                        ready_on = expires_on = None
+                    elif status == "ready":
+                        ready_on = day - timedelta(days=rng.randint(0, 3))
+                        expires_on = ready_on + timedelta(
+                            days=HOLD_PICKUP_WINDOW_DAYS)
+                        placed = ready_on - timedelta(days=rng.randint(1, 14))
+                        ready_used.add(copy_id)
+                        ready_gen.append((copy_id, _iso(ready_on)))
+                    elif status == "fulfilled":
+                        placed = day - timedelta(days=rng.randint(60, 400))
+                        ready_on = placed + timedelta(days=rng.randint(1, 14))
+                        expires_on = ready_on + timedelta(
+                            days=HOLD_PICKUP_WINDOW_DAYS)
+                        copy_id = rng.choice(generated_copies_by_book[bid])
+                    elif status == "expired":
+                        expires_on = day - timedelta(days=rng.randint(1, 90))
+                        ready_on = expires_on - timedelta(
+                            days=HOLD_PICKUP_WINDOW_DAYS)
+                        placed = ready_on - timedelta(days=rng.randint(1, 14))
+                        copy_id = rng.choice(generated_copies_by_book[bid])
+                    else:  # cancelled while queued
+                        placed = day - timedelta(days=rng.randint(1, 120))
+                        ready_on = expires_on = None
+                    hold_rows.append((
+                        mid, bid, copy_id, status, _iso(placed),
+                        _iso(ready_on) if ready_on else None,
+                        _iso(expires_on) if expires_on else None,
+                    ))
+            assert len(hold_rows) == scale.holds_target
+            assert len(hold_rows) == sum(HOLD_STATUS_MIX.values())
+
+            returned_pool = [(cid, bid) for cid, bid in pool
+                             if cid not in used_active
+                             and cid not in ready_used]
+            window_start = day - timedelta(
+                days=GENERATED_RETURNED_SPAN_DAYS)
+            last_returned: dict[int, date] = {}
+            returned_gen = []
+            tries = 0
+            while len(returned_gen) < scale.generated_returned_loans:
+                tries += 1
+                assert tries < 20 * scale.generated_returned_loans + 1000
+                cid, bid = rng.choice(returned_pool)
+                mid = rng.choice(gen_members)
+                length = rng.choice(LOAN_LENGTH_DAYS)
+                renewals = rng.choice(RENEWAL_COUNTS)
+                span = length + LOAN_RENEWAL_EXTENSION_DAYS * renewals
+                earliest = window_start
+                if cid in last_returned:
+                    earliest = max(earliest,
+                                   last_returned[cid] + timedelta(days=1))
+                if rng.random() < SEED_FINE_OVERDUE_SHARE:
+                    late = rng.randint(
+                        SEED_FINE_GRACE_DAYS + 1,
+                        SEED_FINE_GRACE_DAYS + SEED_FINE_CAP_DAYS)
+                    latest = day - timedelta(days=span + late)
+                    if earliest > latest:
+                        continue
+                    borrowed = earliest + timedelta(
+                        days=rng.randint(0, (latest - earliest).days))
+                    returned = borrowed + timedelta(days=span + late)
+                else:
+                    latest = day - timedelta(days=1)
+                    if earliest > latest:
+                        continue
+                    borrowed = earliest + timedelta(
+                        days=rng.randint(0, (latest - earliest).days))
+                    due0 = borrowed + timedelta(days=span)
+                    returned = max(
+                        borrowed + timedelta(days=1),
+                        min(day, due0 + timedelta(days=rng.randint(-7, 3))))
+                due = borrowed + timedelta(days=span)
+                returned_gen.append((next_loan_id, cid, mid, _iso(borrowed),
+                                     _iso(due), _iso(returned), renewals))
+                next_loan_id += 1
+                last_returned[cid] = returned
+
+            raw_rate = conn.execute(
+                "SELECT value FROM settings WHERE key = 'fine_per_day'"
+            ).fetchone()[0]
+            fine_rate_cents = int((Decimal(raw_rate) * 100).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP))
+            assert fine_rate_cents > 0
+            fine_gen, tx_gen = [], []
+            for lid, _cid, mid, _b, due_s, ret_s, _r in returned_gen:
+                billable = ((date.fromisoformat(ret_s)
+                             - date.fromisoformat(due_s)).days
+                            - SEED_FINE_GRACE_DAYS)
+                if billable <= 0:
+                    continue
+                # The late window above caps billable at the app cap,
+                # so assessed == billable * rate holds exactly.
+                assert billable <= SEED_FINE_CAP_DAYS
+                assessed = billable * fine_rate_cents
+                fine_id = len(fine_gen) + 1
+                fine_gen.append((fine_id, lid, mid, assessed,
+                                 fine_rate_cents, billable, ret_s))
+                roll = rng.random()
+                if roll < 0.40:
+                    kind, amount = "payment", assessed
+                elif roll < 0.55:
+                    kind, amount = "waiver", assessed
+                elif roll < 0.80:
+                    kind, amount = "payment", rng.randint(1, assessed - 1)
+                elif roll < 0.90:
+                    kind, amount = "waiver", rng.randint(1, assessed - 1)
+                else:
+                    continue
+                ret_date = date.fromisoformat(ret_s)
+                created = ret_date + timedelta(days=rng.randint(
+                    0, min(30, (day - ret_date).days)))
+                tx_gen.append((fine_id, kind, amount, _iso(created)))
+
+            conn.executemany(
+                "INSERT INTO loans (id, copy_id, member_id, borrowed_on, "
+                "due_on, returned_on, renewal_count) "
+                "VALUES (?, ?, ?, ?, ?, NULL, ?)",
+                active_gen,
+            )
+            conn.executemany(
+                "INSERT INTO loans (id, copy_id, member_id, borrowed_on, "
+                "due_on, returned_on, renewal_count) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                returned_gen,
+            )
+            # Flips mirror the canonical seed/app UPDATEs: status only,
+            # so generated on-loan copies keep NULL stamps exactly like
+            # canonical active copies. Held copies carry the Decision 8
+            # staff snapshot (ready date + librarian username), which
+            # the desk assign path in app.py does not stamp -- seed-only
+            # provenance for the demo snapshot.
+            conn.executemany(
+                "UPDATE copies SET status = 'on_loan' WHERE id = ?",
+                [(r[1],) for r in active_gen],
+            )
+            conn.executemany(
+                "UPDATE copies SET status = 'held', status_changed_on = ?, "
+                "status_changed_by = ? WHERE id = ?",
+                [(ready_iso, generated_staff_username(cid), cid)
+                 for cid, ready_iso in ready_gen],
+            )
+            conn.executemany(
+                "INSERT INTO holds (member_id, book_id, copy_id, status, "
+                "placed_on, ready_on, expires_on) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                hold_rows,
+            )
+            conn.executemany(
+                "INSERT INTO fines (id, loan_id, member_id, assessed_cents, "
+                "rate_cents, billable_days, assessed_on) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                fine_gen,
+            )
+            conn.executemany(
+                "INSERT INTO fine_transactions (fine_id, kind, "
+                "amount_cents, created_on) VALUES (?, ?, ?, ?)",
+                tx_gen,
+            )
+
         # State checks: the seed must satisfy the brief and the transaction
         # rules the application relies on.
         counts = {
@@ -549,17 +821,21 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                 (_iso(day),),
             ).fetchone()[0],
         }
-        # FULL (PR-S4b/S5): books/copies from the JSONL + generated
-        # copies and members; loans are still the canonical core (S6).
+        # FULL: books/copies from the JSONL + generated copies and
+        # members; loans now include PR-S6 generated circulation. The
+        # expected overdue count is the generator's computed value
+        # from its own active rows -- the SQL count below must agree
+        # with it, never with a wished number (Decision 8).
         expected_counts = scale.expected_counts
         if expected_counts is None and book_records is not None:
             expected_counts = {
                 "books": len(book_records),
                 "copies": len(copy_rows) + generated_copies,
                 "members": scale.members,
-                "loans": SMALL.canonical_loans,
-                "active": SMALL.canonical_active_loans,
-                "overdue": SMALL.canonical_overdue_loans,
+                "loans": SMALL.canonical_loans + scale.generated_loans,
+                "active": (SMALL.canonical_active_loans
+                           + scale.generated_active_loans),
+                "overdue": SMALL.canonical_overdue_loans + gen_overdue_active,
             }
         if expected_counts is None:
             # A custom scale with neither an expectation table nor
@@ -584,9 +860,11 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         assert mismatches == 0
 
         # Every canonical member has at least one active loan (used by
-        # the reflexive co-borrowing property); generated FULL members
-        # have none until generated loans land in PR-S6. Nobody has
-        # two copies of one title actively.
+        # the reflexive co-borrowing property). In FULL the generated
+        # members without an active loan are exactly those the PR-S6
+        # generator did not assign one (computed counter above); SMALL
+        # keeps the original zero. Nobody has two copies of one title
+        # actively (asserted just below).
         members_without_active = conn.execute(
             """
             SELECT COUNT(*) FROM members m
@@ -596,7 +874,22 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
             )
             """
         ).fetchone()[0]
-        assert members_without_active == counts["members"] - len(MEMBER_NAMES)
+        canonical_without_active = conn.execute(
+            """
+            SELECT COUNT(*) FROM members m
+            WHERE m.id <= ? AND NOT EXISTS (
+                SELECT 1 FROM loans l
+                WHERE l.member_id = m.id AND l.returned_on IS NULL
+            )
+            """,
+            (len(MEMBER_NAMES),),
+        ).fetchone()[0]
+        assert canonical_without_active == 0
+        if book_records is not None:
+            assert members_without_active == (
+                counts["members"] - len(MEMBER_NAMES) - gen_active_members)
+        else:
+            assert members_without_active == counts["members"] - len(MEMBER_NAMES)
 
         duplicate_member_title = conn.execute(
             """
@@ -627,6 +920,147 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
             """
         ).fetchone()[0]
         assert overlapping_history == 0
+
+        # PR-S6 FULL invariant battery (Decision 8): set-based SQL over
+        # the generated rows. Each check must hold exactly; the seed
+        # fails loudly rather than shipping an inconsistent snapshot.
+        if book_records is not None:
+            _ext = LOAN_RENEWAL_EXTENSION_DAYS
+            _grace = SEED_FINE_GRACE_DAYS
+            _window = (day - timedelta(
+                days=GENERATED_RETURNED_SPAN_DAYS)).isoformat()
+            _checks = [
+                ("one active loan per copy",
+                 "SELECT COUNT(*) FROM (SELECT copy_id FROM loans "
+                 "WHERE returned_on IS NULL GROUP BY copy_id "
+                 "HAVING COUNT(*) > 1)", (), 0),
+                ("at most 5 active loans per member",
+                 "SELECT COUNT(*) FROM (SELECT member_id FROM loans "
+                 "WHERE returned_on IS NULL GROUP BY member_id "
+                 f"HAVING COUNT(*) > {MAX_ACTIVE_LOANS_PER_MEMBER})", (), 0),
+                ("generated on_loan iff active loan",
+                 "SELECT COUNT(*) FROM copies c WHERE c.id > 90 AND ("
+                 "(c.status = 'on_loan' AND NOT EXISTS (SELECT 1 FROM "
+                 "loans l WHERE l.copy_id = c.id AND l.returned_on IS NULL)) "
+                 "OR (c.status <> 'on_loan' AND EXISTS (SELECT 1 FROM "
+                 "loans l WHERE l.copy_id = c.id "
+                 "AND l.returned_on IS NULL)))", (), 0),
+                ("generated held iff ready hold",
+                 "SELECT COUNT(*) FROM copies c WHERE c.id > 90 AND ("
+                 "(c.status = 'held' AND NOT EXISTS (SELECT 1 FROM "
+                 "holds h WHERE h.copy_id = c.id AND h.status = 'ready')) "
+                 "OR (c.status <> 'held' AND EXISTS (SELECT 1 FROM "
+                 "holds h WHERE h.copy_id = c.id "
+                 "AND h.status = 'ready')))", (), 0),
+                ("ready holds == held copies",
+                 "SELECT (SELECT COUNT(*) FROM holds WHERE status = 'ready') "
+                 "- (SELECT COUNT(*) FROM copies WHERE status = 'held')",
+                 (), 0),
+                ("lifecycle copies loan/hold-free",
+                 "SELECT COUNT(*) FROM copies c WHERE c.id > 90 AND "
+                 "c.status IN ('damaged', 'lost', 'withdrawn') AND ("
+                 "EXISTS (SELECT 1 FROM loans l WHERE l.copy_id = c.id "
+                 "AND l.returned_on IS NULL) OR EXISTS (SELECT 1 FROM "
+                 "holds h WHERE h.copy_id = c.id "
+                 "AND h.status = 'ready'))", (), 0),
+                ("lifecycle/held stamps present",
+                 "SELECT COUNT(*) FROM copies WHERE id > 90 AND "
+                 "status IN ('damaged', 'lost', 'withdrawn', 'held') AND "
+                 "(status_changed_on IS NULL "
+                 "OR status_changed_by IS NULL)", (), 0),
+                ("generated available/on_loan stamps NULL",
+                 "SELECT COUNT(*) FROM copies WHERE id > 90 AND "
+                 "status IN ('available', 'on_loan') AND "
+                 "(status_changed_on IS NOT NULL "
+                 "OR status_changed_by IS NOT NULL)", (), 0),
+                ("canonical copies untouched",
+                 "SELECT COUNT(*) FROM copies WHERE id <= 90 AND "
+                 "(status NOT IN ('available', 'on_loan') "
+                 "OR status_changed_on IS NOT NULL "
+                 "OR status_changed_by IS NOT NULL)", (), 0),
+                ("generated loan dates ordered and in window",
+                 "SELECT COUNT(*) FROM loans WHERE member_id > 25 AND "
+                 "(due_on <= borrowed_on OR (returned_on IS NOT NULL AND "
+                 "(returned_on <= borrowed_on OR returned_on > ? "
+                 "OR borrowed_on < ?)))",
+                 (_iso(day), _window), 0),
+                ("renewal arithmetic consistent",
+                 "SELECT COUNT(*) FROM loans WHERE member_id > 25 AND "
+                 "(renewal_count NOT BETWEEN 0 AND 2 OR "
+                 "CAST(julianday(due_on) - julianday(borrowed_on) "
+                 f"AS INTEGER) - {_ext} * renewal_count NOT IN (7, 14, 21))",
+                 (), 0),
+                ("generated per-copy timelines never overlap",
+                 "SELECT COUNT(*) FROM (SELECT borrowed_on, LAG("
+                 "COALESCE(returned_on, due_on)) OVER (PARTITION BY "
+                 "copy_id ORDER BY borrowed_on, id) AS prev_end "
+                 "FROM loans WHERE member_id > 25) "
+                 "WHERE prev_end IS NOT NULL AND borrowed_on < prev_end",
+                 (), 0),
+                ("ready hold shape and pickup window",
+                 "SELECT COUNT(*) FROM holds WHERE status = 'ready' AND "
+                 "(copy_id IS NULL OR ready_on IS NULL OR expires_on IS NULL "
+                 "OR CAST(julianday(expires_on) - julianday(ready_on) "
+                 "AS INTEGER) != 7 OR placed_on > ready_on "
+                 "OR expires_on < ?)", (_iso(day),), 0),
+                ("queued holds carry no copy",
+                 "SELECT COUNT(*) FROM holds WHERE status = 'queued' AND "
+                 "(copy_id IS NOT NULL OR ready_on IS NOT NULL "
+                 "OR expires_on IS NOT NULL)", (), 0),
+                ("historical hold dates ordered",
+                 "SELECT COUNT(*) FROM holds WHERE status IN "
+                 "('fulfilled', 'expired') AND (ready_on IS NULL "
+                 "OR expires_on IS NULL OR placed_on > ready_on "
+                 "OR CAST(julianday(expires_on) - julianday(ready_on) "
+                 "AS INTEGER) != 7)", (), 0),
+                ("expired holds ended before seed day",
+                 "SELECT COUNT(*) FROM holds WHERE status = 'expired' "
+                 "AND expires_on >= ?", (_iso(day),), 0),
+                ("at most 3 active holds per member",
+                 "SELECT COUNT(*) FROM (SELECT member_id FROM holds "
+                 "WHERE status IN ('queued', 'ready') GROUP BY member_id "
+                 f"HAVING COUNT(*) > {MAX_ACTIVE_HOLDS_PER_MEMBER})", (), 0),
+                ("no duplicate active hold per member/title",
+                 "SELECT COUNT(*) FROM (SELECT member_id, book_id "
+                 "FROM holds WHERE status IN ('queued', 'ready') "
+                 "GROUP BY member_id, book_id HAVING COUNT(*) > 1)", (), 0),
+                ("holds total and generated members only",
+                 "SELECT (SELECT COUNT(*) FROM holds) "
+                 "+ (SELECT COUNT(*) FROM holds WHERE member_id <= 25)",
+                 (), scale.holds_target),
+                ("fines count == computed returned-overdue",
+                 "SELECT (SELECT COUNT(*) FROM fines) - "
+                 "(SELECT COUNT(*) FROM loans WHERE member_id > 25 "
+                 "AND returned_on IS NOT NULL "
+                 "AND CAST(julianday(returned_on) - julianday(due_on) "
+                 f"AS INTEGER) > {_grace})", (), 0),
+                ("fines only on generated returned-overdue loans",
+                 "SELECT COUNT(*) FROM fines f JOIN loans l "
+                 "ON l.id = f.loan_id WHERE l.member_id <= 25 "
+                 "OR l.returned_on IS NULL OR CAST(julianday(l.returned_on) "
+                 f"- julianday(l.due_on) AS INTEGER) <= {_grace}", (), 0),
+                ("fine arithmetic matches loan rows",
+                 "SELECT COUNT(*) FROM fines f JOIN loans l "
+                 "ON l.id = f.loan_id WHERE f.billable_days != "
+                 "CAST(julianday(l.returned_on) - julianday(l.due_on) "
+                 f"AS INTEGER) - {_grace} OR f.assessed_cents != "
+                 "f.billable_days * f.rate_cents OR f.rate_cents != ? "
+                 "OR f.member_id != l.member_id "
+                 "OR f.assessed_on != l.returned_on",
+                 (fine_rate_cents,), 0),
+                ("fine payments+waivers bounded by assessed",
+                 "SELECT COUNT(*) FROM (SELECT f.id FROM fines f "
+                 "LEFT JOIN fine_transactions t ON t.fine_id = f.id "
+                 "GROUP BY f.id HAVING COALESCE(SUM(t.amount_cents), 0) "
+                 "> f.assessed_cents)", (), 0),
+                ("fine transactions dated within assessed..seed day",
+                 "SELECT COUNT(*) FROM fine_transactions t JOIN fines f "
+                 "ON f.id = t.fine_id WHERE t.created_on < f.assessed_on "
+                 "OR t.created_on > ?", (_iso(day),), 0),
+            ]
+            for _label, _sql, _params, _expected in _checks:
+                _got = conn.execute(_sql, _params).fetchone()[0]
+                assert _got == _expected, (_label, _got, _expected)
 
         conn.commit()
     finally:

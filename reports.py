@@ -15,15 +15,23 @@ HAVING COUNT(CASE WHEN c.status = 'available' THEN 1 END) = 0
 ORDER BY title;
 """.strip()
 
+# PR-S6 (Decision D-S6-7): pre-aggregated LEFT JOIN form. The
+# correlated-subquery form scanned loans once per book (181.6s at
+# FULL scale, measured); a direct LEFT JOIN still scans loans per
+# copy (24.4s, no usable copy_id index for returned loans). Counting
+# per book in one loans pass preserves identical columns/rows/order
+# (zero-loan books included via COALESCE) and runs in milliseconds.
 TOP_FIVE_SQL = """
 SELECT b.id AS book_id,
        b.title,
-       (SELECT COUNT(*)
-        FROM loans l
-        WHERE l.copy_id IN (
-            SELECT c.id FROM copies c WHERE c.book_id = b.id
-        )) AS times_borrowed
+       COALESCE(t.times_borrowed, 0) AS times_borrowed
 FROM books b
+LEFT JOIN (
+    SELECT c.book_id AS book_id, COUNT(*) AS times_borrowed
+    FROM loans l
+    JOIN copies c ON c.id = l.copy_id
+    GROUP BY c.book_id
+) t ON t.book_id = b.id
 ORDER BY times_borrowed DESC, b.title ASC
 LIMIT 5;
 """.strip()

@@ -515,7 +515,7 @@ numbers live here.
 - [x] PR-S4a Real book dataset
 - [x] PR-S4b Wire the catalog
 - [x] PR-S5 Members, students, staff at scale
-- [ ] PR-S6 Circulation history at scale
+- [x] PR-S6 Circulation history at scale
 - [ ] PR-S7 Scale-proof Insights & recommendations (S7a/S7b if split)
 - [ ] PR-S8 Docs + full-scale gate
 
@@ -1090,3 +1090,146 @@ numbers live here.
   seed.py + app.py + support.py + templates/login.html -- under
   the ~250 gate;
   check.py/screenshots/log exempt.
+
+### PR-S6
+
+- Branch: `scale-s6-circulation`, based on clean `origin/main`
+  (`b13ef8a`, Merge PR #43).
+- Base verification (untouched tree): `python check.py` ->
+  249/249 passed, 0 failed.
+- PR: [#44 Seed 16,000-loan circulation history with holds and
+  fines](https://github.com/not-wowmagic/libdesk/pull/44).
+  Sol-loop: 2 rounds, session-default
+  model, APPROVE; round-1 nits -- S1 (historical hold copy_id
+  realism) declined with evidence (no caller reads
+  fulfilled/expired copy_id), S2 (report rows compared as
+  returned) and S3 (battery fine-count computed in SQL) fixed,
+  round-2 APPROVE with all ids resolved. Merge commit: reported
+  in the final answer to the lead, per the standing
+  no-direct-push-to-main rule.
+- Circulation wired: generated loans 16,000 (12,000 returned over
+  3 years + 4,000 active, due -40d..+21d) + canonical 40 = 16,040
+  total (D-S1-5 arithmetic). Generator-computed overdue-active =
+  2,547 generated (+12 canonical = 2,559), asserted from the
+  generated rows in seed and recomputed in check. Holds exactly
+  900: queued 270 / ready 90 / fulfilled 270 / expired 135 /
+  cancelled 135. Fines 1,453 = the independently computed
+  returned-overdue generated count; assessed 3,903,000c, paid
+  1,952,450c, waived 844,948c, balance 1,105,602c (full 789 /
+  partial 517 / unpaid 147). Copy flips: generated available
+  21,176 -> on_loan 4,000 + held 90, leaving final totals
+  available 17,148 / on_loan 4,028 / held 90 / damaged 655 /
+  lost 461 / withdrawn 660 of 23,042 (available 74.4% of all
+  copies -- the prompt's ~55% narrative does not hold for the
+  S4b-derived pool; exact counts above are the contract).
+  Notifications/announcements: still zero seeded rows; lazy
+  generation proven for generated member 26 (0 seeded -> 4 rows:
+  overdue x2, hold_expired, fine_assessed) on a fresh FULL build.
+- Decision D-S6-1 (renewal arithmetic): each renewal extends
+  due_on by the default_loan_days setting (14 on a fresh seed),
+  mirroring app.py renew_loan, so due = borrowed + length +
+  14 * renewal_count with length in {7,14,21}, renewals 0-2.
+  seed_data.LOAN_RENEWAL_EXTENSION_DAYS carries the 14; check.py
+  asserts it equals the settings row and every other seed mirror
+  (grace/cap/limits/pickup window) equals the app constant.
+- Decision D-S6-2 (fine late window): generated returned-overdue
+  loans are returned 4-13 days after due (billable 1-10), so
+  assessed == billable_days * rate_cents EXACTLY and also equals
+  the app's capped formula min(billable,10)*rate. Rate is read
+  from the seeded settings row (fine_per_day 5.00 -> 500c), never
+  hardcoded. Seeded fines are FULL-seed demo history only (code
+  comment in seed.py); SMALL and real DBs keep starts-empty.
+- Decision D-S6-3 (disjoint copy pools): active-loan copies,
+  ready-held copies and returned-history copies are disjoint
+  subsets of the S4b available pool (in that generation order).
+  Per-copy timelines therefore cannot overlap (asserted with a
+  LAG window; a self-join measured 7.6s and was rewritten to
+  0.03s), returned-loan copies end available, lifecycle copies
+  stay loan-free. All generated loans/holds/fines involve
+  generated members (26-1500) only.
+- Decision D-S6-4 (copy stamps on flips): generated on_loan
+  copies keep NULL stamps (status-only UPDATE, mirroring
+  canonical active copies and the app borrow path). Held copies
+  carry status_changed_on = ready_on + status_changed_by =
+  generated staff username per Decision 8 -- note the app desk
+  assign path (_assign_copy_to_first_queued) sets status only;
+  the seed stamp is demo provenance for the snapshot.
+- Decision D-S6-5 (hold date/copy shapes): queued = placed within
+  60d, copy/ready/expires NULL (queued books are sampled without
+  a shelf-availability condition); ready = ready_on within 3d,
+  expires = ready_on+7 (app HOLD_PICKUP_DAYS); fulfilled/expired
+  carry a historical generated copy_id with ordered
+  placed<=ready, expires=ready+7 (expired expires < seed day);
+  cancelled = queued-path shape. No member+book repeats across
+  all 900; active holds respect <=3/member and never duplicate
+  an actively loaned title (app place_hold rules).
+- Decision D-S6-6 (migration v6): appended step 6 adds
+  loans(returned_on,due_on), loans(member_id,returned_on),
+  holds(book_id,status), holds(member_id,status),
+  fines(member_id) as idx_fines_member_id, users(role). The step
+  is table-existence-guarded (holds/fines/users are created by
+  support defaults after migrations on fresh DBs) and
+  ensure_support_schema re-asserts all six unguarded afterwards
+  (S4b convergence pattern). idx_fines_member_id duplicates the
+  older idx_fines_member coverage; both names stay (Decision 10
+  set explicit/stable). The two loans indexes also join seed.py
+  SCHEMA_SQL. _ensure_copy_lifecycle_statuses now preserves
+  copies indexes GENERICALLY (captures live index DDL, replays
+  after rename; explicit trio backstops) -- regression leg with
+  a custom pre-existing index proves it.
+- Decision D-S6-7 (top-5 report rewrite, drive-by): measured at
+  FULL scale the correlated-subquery TOP_FIVE_SQL took 181.6s
+  (SCAN loans per book) and check.py's reports record paid that
+  twice. Rewritten as a pre-aggregated LEFT JOIN (identical
+  columns/rows/order incl. zero-loan books via COALESCE): 0.02s,
+  top-5 rows byte-identical. A direct LEFT JOIN rewrite measured
+  24.4s (no copy_id index usable for returned loans) and was
+  rejected. reports.py is otherwise untouched.
+- Decision D-S6-8 (check build topology): counts/invariants/fines
+  run on a PRISTINE S6 FULL build (seed day 2026-01-15), not the
+  shared _full -- S4b/S5 page hits call expire_ready_holds under
+  the real clock and expire the shared build's seed-day ready
+  holds (observed: ready 90 -> 2). Clock-facing records (reports
+  recomputation, circulation overdue timing/pagination, lazy
+  notifications) run on a fresh real-today FULL build. The S5
+  determinism record already iterates ALL tables dynamically
+  (verified in its detail output: loans/holds/fines/
+  fine_transactions included), so it covers the new tables with
+  no change.
+- Decision D-S6-9 (warning): kept, now precise -- catalog, copies,
+  members, dev users (PR-S5) and generated loans/holds/fines
+  (PR-S6) wired; Insights scoping remains for PR-S7. SMALL silent.
+  S1/S4b warning assertions and the S2/S4b SCHEMA_VERSION==5
+  assertions updated in place (now 6); the S4b generated-statuses
+  record now expects the post-flip distribution (available
+  17,086 generated).
+- Measured numbers (Python 3.12.10, machine "Gab", this worktree):
+  base `check.py` 249/249; after PR-S6 `check.py` 256/256 in
+  523s on the frozen tree (7 new PR-S6 records; the pre-rewrite
+  run measured ~13min dominated by 2x181.6s top-5 report
+  executions, eliminated by D-S6-7). FULL seed:
+  5.74s in-check pristine build (5.81/5.76s determinism builds,
+  5.97s CLI live seed; budget 120s). Reports recomputed:
+  overdue list 2,559 rows first loan 4 / last loan 3949,
+  summary (2559, 51367 days), top-5 [(8387 Lean UX 9), (3666
+  Pattern cutting and making up 9), (6340 Richard Long 9),
+  (2279 The Old Curiosity Shop 9), (9920 United States History
+  I 9)] -- all match independent SQL. Circulation overdue filter:
+  2,559 total / 171 pages, page1 0.273s, last page (9 rows)
+  0.262s, ids equal independent SQL on both pages; plan
+  verbatim: SEARCH l USING INDEX idx_loans_returned_on_due_on
+  (returned_on=? AND due_on<?) -- the app query shape already
+  uses the v6 index, no app query change needed. Live probes
+  (throwaway LIBDESK_DBs, ports 5206 SMALL / 5207 FULL): FULL
+  overdue page goto 1.548s, member detail + reports load,
+  browser console 0 errors on all pages. Screenshots:
+  `screenshots/upgrade/scale-s6-before-circulation.png` (SMALL,
+  canonical-only: 28 open / 12 overdue / Page 1 of 1),
+  `scale-s6-after-circulation-overdue.png` (FULL: 4,028 open /
+  2,559 overdue / Page 1 of 171). Logic lines: 531 non-blank
+  insertions (459 excluding comment-only) across seed.py (407)
+  + seed_data.py (11) + support.py (34) + reports.py (7) --
+  OVER the ~250 gate, reported honestly: ~120 of seed.py's lines
+  are the mandated set-based invariant battery SQL (prompt item
+  7) and ~200 the Decision 8 generator; compressing further
+  means one-line SQL strings. check.py/screenshots/log exempt.
