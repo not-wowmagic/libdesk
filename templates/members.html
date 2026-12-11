@@ -86,6 +86,7 @@
             <th>Year</th>
             <th>Open loans</th>
             <th>Status</th>
+            <th>Portal</th>
             <th class="actions-col"></th>
           </tr>
         </thead>
@@ -118,6 +119,13 @@
                   <span class="badge green">Borrowing</span>
                 {% else %}
                   <span class="badge grey">Clear</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if member.portal_username %}
+                  <span class="badge green">{{ member.portal_username }}</span>
+                {% else %}
+                  <span class="badge grey">No portal account</span>
                 {% endif %}
               </td>
               <td>

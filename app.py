@@ -18,8 +18,10 @@ from __future__ import annotations
 import csv
 import io
 import os
+import secrets
 import sqlite3
 from collections import defaultdict
+from hmac import compare_digest
 from datetime import date, timedelta
 from functools import wraps
 from pathlib import Path
@@ -57,6 +59,12 @@ _support_ready: set[str] = set()
 
 LOAN_LENGTHS = tuple(dm.LOAN_LENGTH_DAYS)
 REPORT_BY_NUMBER = {report["number"]: report for report in REPORTS}
+
+# Portal-admin temporary passwords follow the PR-6 self-service policy
+# (12+ characters; a reset must differ from the current password) ahead
+# of its merge in the chain. Keep one definition when PR-6 lands.
+MIN_PASSWORD_LENGTH = 12
+MAX_PORTAL_USERNAME_LENGTH = 64
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +244,21 @@ def librarian_required(view):
     return wrapped
 
 
+def _portal_csrf_token() -> str:
+    # Scoped to portal-admin POSTs here; PR-7 later protects every POST
+    # globally (same session key). Keep-both at merge; then redundant.
+    if "_csrf_token" not in session:
+        session["_csrf_token"] = secrets.token_urlsafe(32)
+    return session["_csrf_token"]
+
+
+def _require_portal_csrf() -> None:
+    expected = session.get("_csrf_token") or ""
+    supplied = request.form.get("csrf_token") or ""
+    if not expected or not compare_digest(expected.encode(), supplied.encode()):
+        abort(400)
+
+
 @app.context_processor
 def inject_layout() -> dict:
     db = get_db()
@@ -254,6 +277,7 @@ def inject_layout() -> dict:
         "overdue_badge": overdue_badge,
         "today": date.today(),
         "loan_lengths": LOAN_LENGTHS,
+        "csrf_token": _portal_csrf_token(),
     }
 
 
@@ -625,7 +649,9 @@ def member_rows(
                SUM(CASE WHEN l.returned_on IS NULL THEN 1 ELSE 0 END) AS active_loans,
                SUM(CASE WHEN l.returned_on IS NULL
                         AND l.due_on < date('now', 'localtime')
-                        THEN 1 ELSE 0 END) AS overdue
+                        THEN 1 ELSE 0 END) AS overdue,
+               (SELECT u.username FROM users u
+                WHERE u.member_id = m.id ORDER BY u.id LIMIT 1) AS portal_username
         FROM members m
         LEFT JOIN loans l ON l.member_id = m.id
         WHERE {" AND ".join(where)}
@@ -1096,9 +1122,7 @@ def members():
     )
 
 
-@app.get("/members/<int:member_id>")
-@librarian_required
-def member_detail(member_id: int):
+def _member_detail_page(member_id: int, portal_old=None, portal_field=None):
     db = get_db()
     member = db.execute(
         "SELECT * FROM members WHERE id = ?", (member_id,)
@@ -1125,7 +1149,9 @@ def member_detail(member_id: int):
     pairs = dm.candidate_pairs(db)
     eligible = [pair for pair in pairs["after"] if pair[0] == member_id]
     account = db.execute(
-        "SELECT username FROM users WHERE member_id = ?", (member_id,)
+        "SELECT id, username, role FROM users WHERE member_id = ? "
+        "ORDER BY id LIMIT 1",
+        (member_id,),
     ).fetchone()
 
     return render_template(
@@ -1140,7 +1166,16 @@ def member_detail(member_id: int):
         eligible_count=len(eligible),
         product_count=pairs["product_count"],
         account=account,
+        portal_old=portal_old or {},
+        portal_field=portal_field,
+        min_password_length=MIN_PASSWORD_LENGTH,
     )
+
+
+@app.get("/members/<int:member_id>")
+@librarian_required
+def member_detail(member_id: int):
+    return _member_detail_page(member_id)
 
 
 @app.post("/members/add")
@@ -1233,6 +1268,137 @@ def delete_member(member_id: int):
 
     flash(f"Removed member {member['name']}.", "success")
     return redirect(url_for("members"))
+
+
+# ---------------------------------------------------------------------------
+# Portal account admin (librarian-only; student accounts linked to members)
+# ---------------------------------------------------------------------------
+
+def _portal_account(db, member_id: int):
+    return db.execute(
+        "SELECT id, username, role, password_hash FROM users "
+        "WHERE member_id = ? ORDER BY id LIMIT 1",
+        (member_id,),
+    ).fetchone()
+
+
+def _portal_refused(member_id: int, message: str, field=None, username: str = ""):
+    # PR-22-style: re-render keeping the typed username and marking the
+    # culprit field; passwords are never passed to the template.
+    flash(message, "error")
+    return _member_detail_page(member_id, {"username": username}, field)
+
+
+@app.post("/members/<int:member_id>/portal/create")
+@librarian_required
+def create_portal_account(member_id: int):
+    _require_portal_csrf()
+    db = get_db()
+    member = db.execute(
+        "SELECT id, name FROM members WHERE id = ?", (member_id,)
+    ).fetchone()
+    if member is None:
+        abort(404)
+
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    confirm = request.form.get("confirm_password") or ""
+
+    if _portal_account(db, member_id) is not None:
+        return _portal_refused(member_id, f"Create refused: {member['name']} already has a portal account.", username=username)
+    if not username:
+        return _portal_refused(member_id, "Create refused: a username is required.", "username", username)
+    if len(username) > MAX_PORTAL_USERNAME_LENGTH:
+        return _portal_refused(member_id, f"Create refused: username must be at most {MAX_PORTAL_USERNAME_LENGTH} characters.", "username", username)
+    if any(char.isspace() for char in username):
+        return _portal_refused(member_id, "Create refused: username cannot contain spaces.", "username", username)
+    taken = db.execute(
+        "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (username,)
+    ).fetchone()
+    if taken is not None:
+        return _portal_refused(member_id, "Create refused: that username is already taken.", "username", username)
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return _portal_refused(member_id, f"Create refused: use at least {MIN_PASSWORD_LENGTH} characters.", "password", username)
+    if password != confirm:
+        return _portal_refused(member_id, "Create refused: the passwords do not match.", "confirm_password", username)
+
+    try:
+        db.execute(
+            "INSERT INTO users (username, password_hash, role, member_id, "
+            "display_name) VALUES (?, ?, 'student', ?, ?)",
+            (
+                username,
+                generate_password_hash(password, method="pbkdf2:sha256"),
+                member_id,
+                member["name"],
+            ),
+        )
+    except sqlite3.IntegrityError:
+        return _portal_refused(member_id, "Create refused: that username is already taken.", "username", username)
+
+    flash(f"Portal account created for {member['name']} ({username}). They can sign in with the temporary password now.", "success")
+    return redirect(url_for("member_detail", member_id=member_id))
+
+
+@app.post("/members/<int:member_id>/portal/reset")
+@librarian_required
+def reset_portal_password(member_id: int):
+    _require_portal_csrf()
+    db = get_db()
+    member = db.execute(
+        "SELECT id, name FROM members WHERE id = ?", (member_id,)
+    ).fetchone()
+    if member is None:
+        abort(404)
+    account = _portal_account(db, member_id)
+    if account is None:
+        return _portal_refused(member_id, f"Reset refused: {member['name']} has no portal account.", "password")
+    if account["role"] != "student":
+        return _portal_refused(member_id, "Reset refused: this surface manages student portal accounts only.", "password")
+
+    password = request.form.get("password") or ""
+    confirm = request.form.get("confirm_password") or ""
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return _portal_refused(member_id, f"Reset refused: use at least {MIN_PASSWORD_LENGTH} characters.", "password")
+    if password != confirm:
+        return _portal_refused(member_id, "Reset refused: the passwords do not match.", "confirm_password")
+    if check_password_hash(account["password_hash"], password):
+        return _portal_refused(member_id, "Reset refused: the new password must differ from the current one.", "password")
+
+    # Cookie sessions have no version/epoch: existing sessions stay valid
+    # until expiry; new logins need the new password. No cheap invalidation.
+    db.execute(
+        "UPDATE users SET password_hash = ? WHERE id = ?",
+        (generate_password_hash(password, method="pbkdf2:sha256"), account["id"]),
+    )
+    flash(f"Temporary password reset for {account['username']}. The old password no longer works.", "success")
+    return redirect(url_for("member_detail", member_id=member_id))
+
+
+@app.post("/members/<int:member_id>/portal/remove")
+@librarian_required
+def remove_portal_account(member_id: int):
+    _require_portal_csrf()
+    db = get_db()
+    member = db.execute(
+        "SELECT id, name FROM members WHERE id = ?", (member_id,)
+    ).fetchone()
+    if member is None:
+        abort(404)
+    account = _portal_account(db, member_id)
+    if account is None:
+        return _portal_refused(member_id, f"Remove refused: {member['name']} has no portal account.")
+    if account["id"] == g.user["id"]:
+        return _portal_refused(member_id, "Remove refused: you cannot remove your own account.")
+    if account["role"] != "student":
+        # Never deletes librarian accounts, so the last librarian is safe here.
+        return _portal_refused(member_id, "Remove refused: librarian accounts are not removed from a member record.")
+
+    # Deleting the row ends that login (load_current_user re-reads users
+    # by id and clears dead sessions); member and loans are untouched.
+    db.execute("DELETE FROM users WHERE id = ?", (account["id"],))
+    flash(f"Removed the portal account for {member['name']}. Their member record and loan history remain.", "success")
+    return redirect(url_for("member_detail", member_id=member_id))
 
 
 # ---------------------------------------------------------------------------
