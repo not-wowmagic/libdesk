@@ -9784,9 +9784,10 @@ def main() -> int:
                     else:
                         os.environ[key] = value
             # FULL in PR-S6: catalog + generated copies/members,
-            # dev-mode users and generated circulation wired; only
-            # Insights scoping (PR-S7) outstanding, warning even with
-            # verbose=False (sol-loop S1-3) -- never silent.
+            # dev-mode users and generated circulation wired; Insights
+            # scoped in PR-S7a and only the member-detail scoping
+            # (PR-S7b) outstanding, warning even with verbose=False
+            # (sol-loop S1-3) -- never silent.
             import contextlib as _contextlib
 
             full_err = io.StringIO()
@@ -9808,7 +9809,10 @@ def main() -> int:
                 "dev-mode users are wired (PR-S5)" in full_warn_text
                 and "generated loans (16000), holds (900) and fines "
                 "are wired (PR-S6)" in full_warn_text
-                and "Insights scoping remains for PR-S7" in full_warn_text
+                and "Insights renders a labelled scoped slice (PR-S7a)"
+                in full_warn_text
+                and "member-detail ready-to-borrow and recommendations "
+                "scoping remains for PR-S7b" in full_warn_text
                 and "remain canonical-only" not in full_warn_text
             )
             full_file_books = len(seed_data.load_seed_books(
@@ -10164,6 +10168,76 @@ def main() -> int:
         run_test("borrow missing member marks member_id", test_borrow_missing_member_culprit)
         run_test("borrow missing copy marks copy_id", test_borrow_missing_copy_culprit)
         run_test("populated seeded co-borrow snapshot is unchanged", test_populated_relation_snapshot)
+        def test_s7a_small_insights_parity():
+            # At SMALL (25 members / 40 books) the default slice covers the
+            # whole dataset, so the scoped payload must equal the math core
+            # called directly on the full SMALL inputs -- no record moves.
+            small_conn = sqlite3.connect(db_path)
+            small_conn.row_factory = sqlite3.Row
+            try:
+                direct_relation = dm.borrow_relation(small_conn)
+                direct_co = dm.co_borrow_relation(small_conn, direct_relation)
+                direct_shortage = dm.shortage_cases(small_conn)
+                direct_closure = dm.author_transitive_closure(small_conn)
+                direct_product = dm.product_rule(small_conn)
+                direct_properties = dm.relation_properties(
+                    direct_co["matrix"], direct_co["member_ids"])
+                try:
+                    scoped = app_module.insights_data(small_conn)
+                finally:
+                    app_module._insights_drop_temp(small_conn)
+                leftover = small_conn.execute(
+                    "SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0]
+                members_total = small_conn.execute(
+                    "SELECT COUNT(*) FROM members").fetchone()[0]
+                books_total = small_conn.execute(
+                    "SELECT COUNT(*) FROM books").fetchone()[0]
+            finally:
+                small_conn.close()
+            scope = scoped["scope"]
+            problems = [
+                name for name, equal in (
+                    ("grid", scoped["relation"]["matrix"]
+                     == direct_relation["matrix"]),
+                    ("pairs", scoped["relation"]["pairs"]
+                     == direct_relation["pairs"]),
+                    ("ones", scoped["relation"]["ones"]
+                     == direct_relation["ones"]),
+                    ("connections", scoped["co_relation"]["matrix"]
+                     == direct_co["matrix"]),
+                    ("properties", scoped["properties"] == direct_properties),
+                    ("shortage", scoped["shortage"] == direct_shortage),
+                    ("closure", scoped["closure"]["matrix"]
+                     == direct_closure["matrix"]),
+                    ("closure_pairs", scoped["closure"]["new_pairs"]
+                     == direct_closure["new_pairs"]),
+                    ("product", scoped["product"]["count"]
+                     == direct_product["count"]),
+                ) if not equal
+            ]
+            ok = (
+                not problems
+                and members_total <= app_module.INSIGHTS_MEMBER_SLICE
+                and books_total <= app_module.INSIGHTS_BOOK_SLICE
+                and scope["members_shown"] == scope["members_total"]
+                == members_total
+                and scope["books_shown"] == scope["books_total"] == books_total
+                and len(scoped["closure"]["authors"])
+                == len(direct_closure["authors"])
+                and leftover == 0
+            )
+            return ok, (
+                f"SMALL slice {scope['members_shown']}x{scope['books_shown']} "
+                f"covers all {scope['members_total']}x{scope['books_total']} "
+                f"| grid ones={scoped['relation']['ones']} connections="
+                f"{scoped['co_relation']['off_diagonal_ones']} closure nodes="
+                f"{len(scoped['closure']['authors'])} | mismatches={problems} "
+                f"temp_tables_left={leftover}"
+            )
+        run_test(
+            "PR-S7a SMALL insights equal direct math on full inputs",
+            test_s7a_small_insights_parity,
+        )
         run_test("insights renders with members but no books", test_empty_books_insights)
 
         # ------------------------------------------------------------------
@@ -14232,6 +14306,483 @@ def main() -> int:
         run_test(
             "PR-S6 migration v6 + legacy index preservation + fresh sets",
             test_s6_migration_v6_and_indexes,
+        )
+
+        # ------------------------------------------------------------------
+        # PR-S7a: Insights renders a bounded, labelled slice (Decision 9).
+        # Every expectation here is recomputed from the raw tables with plain
+        # Python -- no libdesk_math call and no app helper. The seam is
+        # app_module.insights_data (the caller helper /insights renders) plus
+        # the HTML the route itself emits, so a payload that never reaches the
+        # page cannot pass.
+        # ------------------------------------------------------------------
+        _s7a_caps = {
+            "members": app_module.INSIGHTS_MEMBER_SLICE,
+            "books": app_module.INSIGHTS_BOOK_SLICE,
+            "authors": app_module.INSIGHTS_AUTHOR_CAP,
+        }
+
+        def _s7a_like(term: str) -> str:
+            # The escaped-LIKE rule, restated here so the check owns it.
+            return "%" + (
+                term.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            ) + "%"
+
+        def _s7a_where(columns, term):
+            if not term:
+                return "", []
+            like = _s7a_like(term)
+            return (
+                " WHERE " + " OR ".join(
+                    f"{column} LIKE ? ESCAPE '\\'" for column in columns
+                ),
+                [like] * len(columns),
+            )
+
+        def _s7a_expect(conn, member_q="", book_q=""):
+            """Independent slice ids, totals and every view's expected data."""
+            mwhere, mparams = _s7a_where(["name"], member_q)
+            bwhere, bparams = _s7a_where(["title", "author"], book_q)
+            members = [r[0] for r in conn.execute(
+                "SELECT id FROM members" + mwhere + " ORDER BY id LIMIT ?",
+                [*mparams, _s7a_caps["members"]])]
+            books = [r[0] for r in conn.execute(
+                "SELECT id FROM books" + bwhere + " ORDER BY id LIMIT ?",
+                [*bparams, _s7a_caps["books"]])]
+            titles = {r[0]: r[1] for r in conn.execute(
+                "SELECT id, title FROM books")}
+            totals = {
+                "members": conn.execute(
+                    "SELECT COUNT(*) FROM members").fetchone()[0],
+                "books": conn.execute("SELECT COUNT(*) FROM books").fetchone()[0],
+                "authors": conn.execute(
+                    "SELECT COUNT(DISTINCT author) FROM books").fetchone()[0],
+                "copies": conn.execute(
+                    "SELECT COUNT(*) FROM copies").fetchone()[0],
+                "members_matched": conn.execute(
+                    "SELECT COUNT(*) FROM members" + mwhere,
+                    mparams).fetchone()[0],
+                "books_matched": conn.execute(
+                    "SELECT COUNT(*) FROM books" + bwhere,
+                    bparams).fetchone()[0],
+            }
+            marks = ",".join("?" * len(books))
+            member_marks = ",".join("?" * len(members))
+            active = {(r[0], r[1]) for r in conn.execute(
+                "SELECT DISTINCT l.member_id, c.book_id FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id WHERE l.returned_on IS NULL "
+                f"AND c.book_id IN ({marks}) AND l.member_id IN ({member_marks})",
+                [*books, *members])} if books and members else set()
+            grid = [[1 if (member, book) in active else 0 for book in books]
+                    for member in members]
+            # Reader connections: the math core scans one column per reader,
+            # so the reachable width of the slice is min(members, books).
+            width = min(len(members), len(books))
+            co = [[1 if any(grid[i][k] and grid[j][k] for k in range(width))
+                   else 0 for j in range(len(members))]
+                  for i in range(len(members))]
+            # Demand vs free copies, per sliced title.
+            demand = {r[0]: r[1] for r in conn.execute(
+                "SELECT c.book_id, COUNT(DISTINCT l.member_id) FROM loans l "
+                "JOIN copies c ON c.id = l.copy_id "
+                f"WHERE c.book_id IN ({marks}) GROUP BY c.book_id", books,
+            )} if books else {}
+            free = {r[0]: r[1] for r in conn.execute(
+                "SELECT book_id, COUNT(*) FROM copies WHERE status = 'available' "
+                f"AND book_id IN ({marks}) GROUP BY book_id", books,
+            )} if books else {}
+            cases = sorted(
+                ((book, demand.get(book, 0), free.get(book, 0)) for book in books),
+                key=lambda row: (-(row[1] - row[2]), titles[row[0]]))
+            cases = [
+                {"book_id": book, "demand": want, "available": have,
+                 "shortfall": want - have}
+                for book, want, have in cases if want > have
+            ]
+            slice_copies = conn.execute(
+                f"SELECT COUNT(*) FROM copies WHERE book_id IN ({marks})",
+                books).fetchone()[0] if books else 0
+            # Author closure: capped author set, then reachability (>=1 edge).
+            # The cap rule picks by name (COLLATE NOCASE), but the math core
+            # re-reads its temp table ORDER BY author (BINARY), so sort the
+            # selected set that way before comparing node for node.
+            authors = sorted(r[0] for r in conn.execute(
+                "SELECT DISTINCT author FROM books" + bwhere
+                + " ORDER BY author COLLATE NOCASE, author LIMIT ?",
+                [*bparams, _s7a_caps["authors"]]))
+            author_marks = ",".join("?" * len(authors))
+            member_authors = {}
+            if authors:
+                for member_id, author in conn.execute(
+                    "SELECT DISTINCT l.member_id, b.author FROM loans l "
+                    "JOIN copies c ON c.id = l.copy_id "
+                    "JOIN books b ON b.id = c.book_id "
+                    f"WHERE b.author IN ({author_marks})", authors,
+                ):
+                    member_authors.setdefault(member_id, set()).add(author)
+            index = {author: position for position, author in enumerate(authors)}
+            edges = [set() for _ in authors]
+            for borrowed in member_authors.values():
+                for first in borrowed:
+                    for second in borrowed:
+                        edges[index[first]].add(index[second])
+            closure = []
+            for start in range(len(authors)):
+                seen = set(edges[start])          # a path needs >= 1 edge
+                stack = list(seen)
+                while stack:
+                    node = stack.pop()
+                    for neighbour in edges[node]:
+                        if neighbour not in seen:
+                            seen.add(neighbour)
+                            stack.append(neighbour)
+                closure.append([1 if j in seen else 0 for j in range(len(authors))])
+            direct = sum(len(row) for row in edges)
+            new_pairs = sorted(
+                (authors[i], authors[j]) for i in range(len(authors))
+                for j in range(i + 1, len(authors))
+                if closure[i][j] and j not in edges[i])
+            return {
+                "members": members, "books": books, "totals": totals,
+                "grid": grid, "co": co, "width": width, "cases": cases,
+                "slice_copies": slice_copies, "authors": authors,
+                "closure": closure, "direct_ones": direct,
+                "closure_ones": sum(map(sum, closure)),
+                "new_pairs": new_pairs,
+            }
+
+        def _s7a_payload(conn, member_q="", book_q="", timings=None):
+            try:
+                return app_module.insights_data(
+                    conn, member_q, book_q, timings=timings)
+            finally:
+                # Always drop the shadow, even when a view raises: the shared
+                # FULL connection is reused by the records that follow.
+                app_module._insights_drop_temp(conn)
+
+        def _s7a_payload_matches(data, expect):
+            """Compare every scoped view against the independent expectation."""
+            problems = []
+            if data["relation"]["matrix"] != expect["grid"]:
+                problems.append("grid")
+            if [row["id"] for row in data["relation"]["members"]] != expect["members"]:
+                problems.append("grid_members")
+            if [row["id"] for row in data["relation"]["books"]] != expect["books"]:
+                problems.append("grid_books")
+            if data["co_relation"]["matrix"] != expect["co"]:
+                problems.append("connections")
+            view_cases = [
+                {"book_id": case["book_id"], "demand": case["demand"],
+                 "available": case["available"], "shortfall": case["shortfall"]}
+                for case in data["shortage"]["cases"]
+            ]
+            if view_cases != expect["cases"]:
+                problems.append("demand")
+            if data["product"]["copy_count"] != expect["slice_copies"]:
+                problems.append("state_space")
+            if data["closure"]["authors"] != expect["authors"]:
+                problems.append("closure_authors")
+            if data["closure"]["closure"] != expect["closure"]:
+                problems.append("closure")
+            if data["closure"]["original_ones"] != expect["direct_ones"]:
+                problems.append("closure_direct")
+            if data["closure"]["closure_ones"] != expect["closure_ones"]:
+                problems.append("closure_ones")
+            if [(pair["a"], pair["b"]) for pair in data["closure"]["new_pairs"]] \
+                    != expect["new_pairs"]:
+                problems.append("closure_new_pairs")
+            return problems
+
+        def test_s7a_full_timings():
+            import time as _time
+
+            conn = _full_setup()["conn"]
+            timings = {}
+            started = _time.perf_counter()
+            _s7a_payload(conn, timings=timings)
+            total = _time.perf_counter() - started
+            c, saved = _full_login_client()
+            try:
+                t0 = _time.perf_counter()
+                page = c.get("/insights")
+                page_secs = _time.perf_counter() - t0
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            views = ("grid", "connections", "state_space", "demand", "closure")
+            missing = [view for view in views if view not in timings]
+            ok = (
+                page.status_code == 200
+                and not missing
+                and page_secs < 3.0
+                and total < 3.0
+                and all(timings[view] < 3.0 for view in views)
+            )
+            shown = ", ".join(f"{view} {timings.get(view, 0):.3f}s"
+                              for view in views)
+            return ok, (
+                f"page {page_secs:.3f}s HTTP {page.status_code} payload "
+                f"{total:.3f}s | {shown} | missing={missing} (budget 3.0s)"
+            )
+
+        def test_s7a_scope_labels():
+            conn = _full_setup()["conn"]
+            expect = _s7a_expect(conn)
+            data = _s7a_payload(conn)
+            totals = expect["totals"]
+            members_label = f"{totals['members']:,} members"
+            books_label = f"{totals['books']:,} books"
+            authors_label = f"{totals['authors']:,} authors"
+            copies_label = f"{totals['copies']:,} copies"
+            c, saved = _full_login_client()
+            try:
+                page = c.get("/insights")
+                html = " ".join(page.get_data(as_text=True).split())
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            labels = {
+                "banner": f"Showing {len(expect['members'])} of {members_label}",
+                "banner_books": f"{len(expect['books'])} of {books_label}",
+                "grid": f"Showing {len(expect['members'])} of {members_label}",
+                "connections": (
+                    f"Showing {len(expect['members'])} of {members_label} —"),
+                "connections_scan": (
+                    f"reads the first {expect['width']} of those "
+                    f"{len(expect['books'])} titles"),
+                "demand": (
+                    f"Showing demand for {len(expect['books'])} of {books_label}"),
+                "state_space": (
+                    f"Copies of {len(expect['books'])} of {books_label}: "
+                    f"{expect['slice_copies']} of {copies_label} in the "
+                    "library"),
+                "closure": (
+                    f"Showing {len(expect['authors'])} of {authors_label}"),
+                "closure_cap": (
+                    f"the cap is {_s7a_caps['authors']}"),
+                "scope_hint": "narrow with search",
+                "mappings": "Whole library, not the slice",
+            }
+            if expect["cases"]:
+                # The template prints this clause only when a shortage exists.
+                labels["demand_top"] = (
+                    f"Top {min(7, len(expect['cases']))} of "
+                    f"{len(expect['cases'])} short titles are listed below")
+            missing = [name for name, text in labels.items() if text not in html]
+            # Totals must be the real table counts, and nothing generic.
+            ok = (
+                page.status_code == 200
+                and not missing
+                and "Showing 0 of" not in html
+                and data["scope"]["members_total"] == totals["members"]
+                and data["scope"]["books_total"] == totals["books"]
+                and data["scope"]["authors_total"] == totals["authors"]
+                and data["scope"]["copies_total"] == totals["copies"]
+                and data["scope"]["members_shown"] == len(expect["members"])
+                and data["scope"]["books_shown"] == len(expect["books"])
+            )
+            return ok, (
+                f"HTTP {page.status_code} labels={len(labels) - len(missing)}/"
+                f"{len(labels)} missing={missing} totals="
+                f"{data['scope']['members_total']}/{data['scope']['books_total']}"
+                f" authors={data['scope']['authors_total']} copies="
+                f"{data['scope']['copies_total']}"
+            )
+
+        def test_s7a_search_narrowing():
+            conn = _full_setup()["conn"]
+            # A surname that matches fewer than the cap, found by SQL alone.
+            surname, matches = "", 0
+            for (name,) in conn.execute(
+                    "SELECT name FROM members ORDER BY id LIMIT 200"):
+                token = name.split()[-1]
+                if not token.isalpha() or len(token) < 3:
+                    continue
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM members WHERE name LIKE ? ESCAPE '\\'",
+                    (_s7a_like(token),)).fetchone()[0]
+                if 1 <= count < _s7a_caps["members"]:
+                    surname, matches = token, count
+                    break
+            book_term, book_matches = "", 0
+            for (title,) in conn.execute(
+                    "SELECT title FROM books ORDER BY id LIMIT 300"):
+                token = title.split()[0].strip(".,:;'\"")
+                if not token.isalpha() or len(token) < 5:
+                    continue
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM books WHERE title LIKE ? ESCAPE '\\' "
+                    "OR author LIKE ? ESCAPE '\\'",
+                    (_s7a_like(token),) * 2).fetchone()[0]
+                if 1 <= count < _s7a_caps["books"]:
+                    book_term, book_matches = token, count
+                    break
+            c, saved = _full_login_client()
+            try:
+                member_page = c.get(f"/insights?member_q={surname}")
+                book_page = c.get(f"/insights?book_q={book_term}")
+                both_page = c.get(
+                    f"/insights?member_q={surname}&book_q={book_term}")
+                member_html = member_page.get_data(as_text=True)
+                book_html = book_page.get_data(as_text=True)
+                both_html = " ".join(
+                    both_page.get_data(as_text=True).split())
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            member_scope = _s7a_payload(conn, member_q=surname)["scope"]
+            book_scope = _s7a_payload(conn, book_q=book_term)["scope"]
+            both_scope = _s7a_payload(
+                conn, member_q=surname, book_q=book_term)["scope"]
+            # Independent author count for the book_q page's closure label.
+            book_authors_matched = conn.execute(
+                "SELECT COUNT(DISTINCT author) FROM books"
+                + _s7a_where(["title", "author"], book_term)[0],
+                _s7a_where(["title", "author"], book_term)[1],
+            ).fetchone()[0]
+            # Intersection: members that match the surname AND books that
+            # match the term, each capped -- recomputed by SQL here.
+            both_expect = _s7a_expect(conn, surname, book_term)
+            problems = (
+                _s7a_payload_matches(
+                    _s7a_payload(conn, member_q=surname),
+                    _s7a_expect(conn, surname))
+                + _s7a_payload_matches(
+                    _s7a_payload(conn, book_q=book_term),
+                    _s7a_expect(conn, book_q=book_term))
+                + _s7a_payload_matches(
+                    _s7a_payload(conn, member_q=surname, book_q=book_term),
+                    both_expect)
+            )
+            ok = (
+                member_page.status_code == 200
+                and book_page.status_code == 200
+                and both_page.status_code == 200
+                and surname != "" and book_term != ""
+                and member_scope["members_shown"] == min(
+                    matches, _s7a_caps["members"])
+                and member_scope["members_matched"] == matches
+                and member_scope["books_shown"] == len(_s7a_expect(
+                    conn, member_q=surname)["books"])
+                and book_scope["books_shown"] == min(
+                    book_matches, _s7a_caps["books"])
+                and book_scope["books_matched"] == book_matches
+                and both_scope["members_shown"] == member_scope["members_shown"]
+                and both_scope["books_shown"] == book_scope["books_shown"]
+                and not problems
+                and f'value="{surname}"' in member_html
+                and f'value="{book_term}"' in book_html
+                and f'value="{surname}"' in both_html
+                and f'value="{book_term}"' in both_html
+                and f"({matches} match" in " ".join(member_html.split())
+                and f"({book_matches} match" in " ".join(book_html.split())
+                and f"authors ({book_authors_matched} match" in " ".join(
+                    book_html.split())
+                and book_authors_matched == book_scope["authors_matched"]
+                and f"Showing {both_scope['members_shown']} of" in both_html
+            )
+            return ok, (
+                f"member_q={surname!r} {member_scope['members_shown']} of "
+                f"{member_scope['members_total']} (SQL count {matches}) | "
+                f"book_q={book_term!r} {book_scope['books_shown']} of "
+                f"{book_scope['books_total']} (SQL count {book_matches}) | "
+                f"combined {both_scope['members_shown']}x"
+                f"{both_scope['books_shown']} | mismatches={problems} | "
+                f"params reflected={f'value=\"{surname}\"' in member_html}"
+            )
+
+        def test_s7a_brute_force_default_slice():
+            conn = _full_setup()["conn"]
+            expect = _s7a_expect(conn)
+            timings = {}
+            data = _s7a_payload(conn, timings=timings)
+            problems = _s7a_payload_matches(data, expect)
+            c, saved = _full_login_client()
+            try:
+                html = " ".join(
+                    c.get("/insights").get_data(as_text=True).split())
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            # The page must carry the same numbers the payload computed.
+            ones = sum(map(sum, expect["grid"]))
+            off_diagonal = sum(
+                1 for i in range(len(expect["members"]))
+                for j in range(len(expect["members"]))
+                if i != j and expect["co"][i][j])
+            html_bound = (
+                f'<span class="badge navy">{ones} of '
+                f'{len(expect["members"]) * len(expect["books"])}</span>' in html
+                and f"{off_diagonal} between different readers" in html
+                and f"<strong>{len(expect['cases'])}</strong>" in html
+                and f"<strong>{expect['slice_copies'] * len(dm.LOAN_LENGTH_DAYS)}"
+                f"</strong>" in html
+            )
+            ok = (
+                not problems
+                and len(expect["members"]) == _s7a_caps["members"]
+                and len(expect["books"]) == _s7a_caps["books"]
+                and len(expect["authors"]) == _s7a_caps["authors"]
+                and expect["width"] == _s7a_caps["books"]
+                and html_bound
+            )
+            return ok, (
+                f"default slice {len(expect['members'])}x{len(expect['books'])}"
+                f" grid ones={ones} connections={off_diagonal} demand_cases="
+                f"{len(expect['cases'])} closure nodes={len(expect['authors'])} "
+                f"ones={expect['closure_ones']} new_pairs="
+                f"{len(expect['new_pairs'])} copies={expect['slice_copies']} | "
+                f"mismatches={problems} html_bound={html_bound}"
+            )
+
+        def test_s7a_brute_force_narrowed_slice():
+            conn = _full_setup()["conn"]
+            term = conn.execute(
+                "SELECT title FROM books WHERE id = 5000").fetchone()[0]
+            term = term.split()[0].strip(".,:;'\"") or term
+            member_term = conn.execute(
+                "SELECT name FROM members WHERE id = 700").fetchone()[0]
+            member_term = member_term.split()[-1]
+            detail, reduced, problems = [], False, []
+            for member_q, book_q in ((member_term, term), ("", term),
+                                     (member_term, "")):
+                expect = _s7a_expect(conn, member_q, book_q)
+                data = _s7a_payload(conn, member_q, book_q)
+                found = _s7a_payload_matches(data, expect)
+                problems.extend(f"{member_q!r}/{book_q!r}:{name}"
+                                for name in found)
+                if (len(expect["members"]) < _s7a_caps["members"]
+                        or len(expect["books"]) < _s7a_caps["books"]):
+                    reduced = True
+                detail.append(
+                    f"{member_q!r}/{book_q!r} "
+                    f"{len(expect['members'])}x{len(expect['books'])} "
+                    f"width={expect['width']} nodes={len(expect['authors'])} "
+                    f"cases={len(expect['cases'])}")
+            return (
+                not problems and reduced,
+                "independently recomputed on narrowed slices: "
+                + " | ".join(detail) + f" | mismatches={problems} "
+                f"reduced={reduced}",
+            )
+
+        run_test(
+            "PR-S7a FULL insights scoped: every view under 3s",
+            test_s7a_full_timings,
+        )
+        run_test(
+            "PR-S7a scope labels show real totals on every view",
+            test_s7a_scope_labels,
+        )
+        run_test(
+            "PR-S7a member_q/book_q narrowing vs independent SQL",
+            test_s7a_search_narrowing,
+        )
+        run_test(
+            "PR-S7a default slice equals brute-force recomputation",
+            test_s7a_brute_force_default_slice,
+        )
+        run_test(
+            "PR-S7a narrowed slices equal brute-force recomputation",
+            test_s7a_brute_force_narrowed_slice,
         )
         if _s6live:
             _s6live["conn"].close()

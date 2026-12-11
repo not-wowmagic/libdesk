@@ -516,7 +516,8 @@ numbers live here.
 - [x] PR-S4b Wire the catalog
 - [x] PR-S5 Members, students, staff at scale
 - [x] PR-S6 Circulation history at scale
-- [ ] PR-S7 Scale-proof Insights & recommendations (S7a/S7b if split)
+- [ ] PR-S7 Scale-proof Insights & recommendations (split: S7a
+      Insights landed; S7b member detail/recommendations pending)
 - [ ] PR-S8 Docs + full-scale gate
 
 ### PR-S1
@@ -1233,3 +1234,148 @@ numbers live here.
   are the mandated set-based invariant battery SQL (prompt item
   7) and ~200 the Decision 8 generator; compressing further
   means one-line SQL strings. check.py/screenshots/log exempt.
+
+### PR-S7a (Insights half of Decision 9)
+
+- Branch: `scale-s7a-insights`, based on clean `origin/main`
+  (`aa91a59`, Merge PR #44).
+- Base verification (untouched detached worktree at `aa91a59`):
+  `python check.py` -> 256/256 passed, 0 failed, 542s.
+- Split (pre-authorized): S7a covers ALL five Insights views --
+  borrowing grid, reader connections, author closure,
+  demand-vs-supply, loan state space. **S7b remainder:** member
+  detail "ready to borrow" + recommendations (SQL-filtered,
+  policy exclusions in SQL, 15-row pagination). This PR does not
+  reduce S7b's size.
+- Audit before the change (FULL build, Python 3.12.10, machine
+  "Gab"): one `/insights` route called every math function on
+  whole tables through the live connection. Complexity at FULL
+  (books 10,000 / members 1,500 / copies 23,042 / loans 16,040 /
+  distinct authors 7,412):
+  - borrowing grid `borrow_relation`: 1,500 x 10,000 = 15M matrix
+    cells, each a dict membership test.
+  - reader connections `co_borrow_relation`: a 1,500 x 1,500
+    induced matrix whose cells each scan min(members, books) =
+    1,500 title columns, ~3.4e9 shared-title probes (the same
+    scan-width cap D-S7a-6 depends on).
+  - author closure `author_transitive_closure`: 7,412^2 = 54.9M
+    cells in two matrices (~900 MB) plus Warshall ~4.07e11
+    inner steps.
+  - demand vs supply `shortage_cases`: 3 queries per book over
+    10,000 books -- measured 3.43s.
+  - "Most borrowed" `popular_books(db, limit=5)` inside the same
+    route: measured 28.93s (full-table aggregate).
+  - loan state space `product_rule`: 23,042 x 3 = 69,126 states,
+    measured 0.02s (linear).
+  - data model checks: `copy_to_book` 0.04s,
+    `member_to_active_loans` 0.01s.
+  Bounded before-measurements (timeouts; never an unbounded
+  closure on a box with 1.5 GB free): grid and connections were
+  cut off at 120s each; the closure was not attempted and is
+  recorded as ~900 MB of matrices plus ~4.07e11 Warshall steps,
+  i.e. minutes to hours -- the timeout IS the before-measurement.
+- Decision D-S7a-1 (scoping mechanism): the caller shadows
+  `members`, `books`, `copies` and `loans` with TEMP tables on
+  the request's connection; SQLite resolves an unqualified name
+  in `temp` before `main`, so every unchanged math call sees only
+  the slice. Chosen over adding optional parameters to
+  libdesk_math (signature changes are out of bounds) and over
+  fetching whole tables then slicing in Python (the fetch is the
+  bottleneck). `libdesk_math.py` has an empty diff.
+- Decision D-S7a-2 (default slice): first 100 members x first 100
+  books by id, named once as `INSIGHTS_MEMBER_SLICE` /
+  `INSIGHTS_BOOK_SLICE`; `?member_q=` (name) and `?book_q=`
+  (title or author, catalog semantics) narrow them with the
+  app's escaped-LIKE rule, and the slice is min(matches, cap).
+- Decision D-S7a-3 (author cap): 120, inside Decision 9's
+  250-node ceiling, chosen after timing the untouched Warshall
+  core: 120 nodes measures 0.015s in the page, while 250 nodes
+  is 15.6M inner steps for no extra demo value. Authors are
+  chosen deterministically by name (COLLATE NOCASE, then the raw
+  author), then the books of those authors -- this is why the
+  closure is an author network rather than the grid's 100 books.
+- Decision D-S7a-4 (per-view loan scope): the grid and
+  connections use the sliced members' loans; demand-vs-supply,
+  "Most borrowed" and the closure widen loans to every member's
+  loans of the scoped titles, because demand and co-borrowing are
+  per-title facts and restricting them to 100 readers would
+  under-report. `member_to_active_loans` runs before the slice so
+  that card stays whole-library.
+- Decision D-S7a-5 (what stays whole-library): the two data-model
+  mapping cards (linear, 0.05s at FULL) and the population
+  totals. `popular_books` is scoped -- it was the 28.93s offender
+  inside the route and is shared with the dashboard, so the fix
+  is the caller's slice rather than a rewrite of a shared query.
+- Decision D-S7a-6 (scan width, no silent truncation): the
+  untouched `co_borrow_relation` scans one title column per
+  member (`min(members, books)`), which at the default FULL slice
+  is all 100 books but bites when a search narrows members below
+  the book count. It is kept as-is (the SMALL expected values
+  45/20 depend on it) and the card now says which titles it read
+  ("reads the first X of those Y titles"); the checker recomputes
+  the relation over exactly that width.
+- Decision D-S7a-7 (labels): every view carries the exact
+  pattern "Showing X of 1,500 members x Y of 10,000 books --
+  narrow with search" with thousands separators and totals from
+  `COUNT(*)`; with a search active each count gains "(N match
+  ...)". State space adds "N of 23,042 copies in the library";
+  the closure says "Showing 120 of 7,412 authors -- the cap is
+  120 ..."; the mapping card says "Whole library, not the slice".
+  Nothing is truncated without saying so.
+- Measured numbers (Python 3.12.10, this worktree): base
+  `check.py` 256/256 in 542s; after PR-S7a `check.py` 262/262
+  (6 new records: per-view FULL timings, scope labels,
+  member_q/book_q narrowing, default-slice brute force,
+  narrowed-slice brute force, SMALL parity). The five FULL
+  records fail without the change (no labels, whole-table slices;
+  the unbounded route was probed with a 120s timeout instead of
+  being allowed to hang the run).
+- Per-view FULL timings after (check record, 100x100 default
+  slice): page 0.295s HTTP 200; payload 0.217s -- grid 0.003s,
+  connections 0.105s, state_space 0.003s, demand 0.005s,
+  closure 0.017s; narrowed search (member_q=Ramos x
+  book_q=Discrete) 8x30. Live server: default page 445ms,
+  narrowed 134ms.
+- Brute-force equality (independent SQL + plain Python in
+  check.py, no libdesk_math call): default slice 100x100 --
+  grid ones 29, connections 20 off-diagonal, demand 26 cases,
+  state space 235 copies x 3 = 705, closure 120 nodes / 146
+  direct / 172 closure / 13 new pairs -- all equal to the view,
+  and the HTML carries the same numbers. Narrowed slices
+  ('Marquez'/'Logic' 9x60, ''/'Logic' 100x60, 'Marquez'/'' 9x100)
+  recomputed the same way, all equal.
+- Search narrowing vs independent SQL: member_q='Ramos' -> 8 of
+  1,500 (SQL count 8), book_q='Discrete' -> 30 of 10,000 (SQL
+  count 30), combined 8x30 with both params reflected in the
+  form; member_q='Cruz', book_q='History' -> 15 of 1,500
+  (294 match "History", 100 shown) on the live server.
+- SMALL regression: at 25 members / 40 books the slice covers
+  everything, and grid matrix/pairs/ones, connections matrix and
+  properties, shortage cases, closure matrix and new pairs, and
+  the product count all equal `libdesk_math` called directly on
+  the full SMALL inputs; no SMALL expectation moved; no temp
+  table survives the request.
+- Live probes (throwaway LIBDESK_DBs, ports 5311 SMALL base tree
+  / 5312 FULL this tree): every covered view loads in the
+  browser, narrowed URLs work, browser console 0 errors on all
+  pages. Screenshots: `scale-s7a-before-insights.png` (SMALL,
+  base tree: no scope labels, 28 pairs / 20 connections / 270
+  states), `scale-s7a-after-insights-grid.png` (FULL: "Showing
+  100 of 1,500 members x 100 of 10,000 books"),
+  `scale-s7a-after-insights-connections.png`,
+  `scale-s7a-after-insights-demand.png` ("Showing demand for 100
+  of 10,000 books"),
+  `scale-s7a-after-insights-state-space.png` ("235 of 23,042
+  copies"), `scale-s7a-after-insights-closure.png` ("Showing 120
+  of 7,412 authors"), `scale-s7a-after-insights-narrowed.png`
+  (book_q=Discrete -> 30 of 10,000 books, 219 states). The
+  unscoped FULL page is NOT screenshotted by design: its closure
+  needs ~900 MB and hours, so the before shot is SMALL and the
+  FULL timeout is recorded above.
+- Logic lines: 203 non-blank non-comment insertions in `app.py`
+  (250 added incl. comments/blank, 21 removed) + 81 inserted
+  lines of presentation markup in `templates/insights.html`
+  (84/1 with blanks); `seed.py` warning text 6/3. The gate is
+  ~250 lines of behavior code, so `app.py` sits at 203 logic
+  lines (250 is the raw added count, not a second budget) and
+  the template is markup, like `staff.html` in PR-S3.
