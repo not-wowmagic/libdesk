@@ -5075,6 +5075,508 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Portal account admin (librarian creates/resets/removes the
+        # student login linked to a member). These records log in for
+        # real, so TESTING is off inside each one (the auto-librarian
+        # bypass would otherwise mask anon/student refusals) and restored
+        # in finally. Passwords are fake fixtures for this throwaway DB.
+        # Run order matters: create -> refusals -> reset -> remove.
+        # ------------------------------------------------------------------
+        PORTAL_MEMBER = 2  # Benjie Cruz: seeded member with no account
+        PORTAL_USERNAME = "benjie.cruz"
+        PORTAL_PW1 = "temporary-pass-12"
+        PORTAL_PW2 = "replacement-pass-9"
+        PORTAL_SHORT_PW = "x9!un1que"
+
+        def _portal_token(c, path):
+            page = c.get(path)
+            match = re.search(
+                r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True)
+            )
+            return match.group(1) if match else ""
+
+        def _portal_login(c, username, password):
+            # CSRF seam adopted: fetch the session token before posting.
+            token = _portal_token(c, "/login")
+            return c.post(
+                "/login",
+                data={
+                    "username": username,
+                    "password": password,
+                    "csrf_token": token,
+                },
+                follow_redirects=True,
+            )
+
+        def _portal_lib_client():
+            c = app_module.app.test_client()
+            _portal_login(c, "librarian", "library123")
+            return c
+
+        def _portal_row(member_id):
+            return conn.execute(
+                "SELECT id, username, password_hash, role, display_name "
+                "FROM users WHERE member_id = ? ORDER BY id LIMIT 1",
+                (member_id,),
+            ).fetchone()
+
+        def test_portal_admin_refuses_anon_and_student():
+            app_module.app.config["TESTING"] = False
+            try:
+                before = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                anon = app_module.app.test_client()
+                anon_get = anon.get(f"/members/{PORTAL_MEMBER}")
+                anon_post = anon.post(
+                    f"/members/{PORTAL_MEMBER}/portal/create",
+                    data={
+                        "username": "anontry1",
+                        "password": "anon-fixture-12",
+                        "confirm_password": "anon-fixture-12",
+                        "csrf_token": _portal_token(anon, "/login"),
+                    },
+                )
+                student = app_module.app.test_client()
+                _portal_login(student, "student", "student123")
+                student_get = student.get("/members")
+                with student.session_transaction() as sess:
+                    sess["_csrf_token"] = "student-fixture-token"
+                student_posts = [
+                    student.post(
+                        f"/members/{PORTAL_MEMBER}/portal/{action}",
+                        data={"csrf_token": "student-fixture-token"},
+                    )
+                    for action in ("create", "reset", "remove")
+                ]
+                after = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                ok = (
+                    anon_get.status_code == 302
+                    and "/login" in anon_get.headers.get("Location", "")
+                    and anon_post.status_code == 302
+                    and "/login" in anon_post.headers.get("Location", "")
+                    and student_get.status_code == 302
+                    and all(r.status_code == 302 for r in student_posts)
+                    and after == before
+                )
+                return ok, (
+                    f"anon GET={anon_get.status_code} POST={anon_post.status_code} "
+                    f"-> login; student GET={student_get.status_code}, "
+                    f"POSTs={[r.status_code for r in student_posts]} -> refused, "
+                    f"users {before}->{after}"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_portal_create_happy_path_and_scoped_login():
+            app_module.app.config["TESTING"] = False
+            try:
+                lib = _portal_lib_client()
+                page = lib.get(f"/members/{PORTAL_MEMBER}")
+                page_text = page.get_data(as_text=True)
+                token = _portal_token(lib, f"/members/{PORTAL_MEMBER}")
+                created = lib.post(
+                    f"/members/{PORTAL_MEMBER}/portal/create",
+                    data={
+                        "username": PORTAL_USERNAME,
+                        "password": PORTAL_PW1,
+                        "confirm_password": PORTAL_PW1,
+                        "csrf_token": token,
+                    },
+                    follow_redirects=True,
+                )
+                created_text = created.get_data(as_text=True)
+                row = _portal_row(PORTAL_MEMBER)
+                row_ok = (
+                    row is not None
+                    and row["username"] == PORTAL_USERNAME
+                    and row["role"] == "student"
+                    and row["display_name"] == "Benjie Cruz"
+                    and row["password_hash"].startswith("pbkdf2:")
+                    and PORTAL_PW1 not in row["password_hash"]
+                )
+                student = app_module.app.test_client()
+                _portal_login(student, PORTAL_USERNAME, PORTAL_PW1)
+                loans_text = student.get("/my-loans").get_data(as_text=True)
+                own_ok = (
+                    "Discrete Mathematics and Its Applications" in loans_text
+                    and "Database System Concepts" in loans_text
+                )
+                other_absent = "Mathematics for Computer Science" not in loans_text
+                list_text = lib.get("/members").get_data(as_text=True)
+                ok = (
+                    "No portal account" in page_text
+                    and "Portal account created" in created_text
+                    and row_ok
+                    and own_ok
+                    and other_absent
+                    and PORTAL_USERNAME in list_text
+                )
+                return ok, (
+                    f"member {PORTAL_MEMBER} had no account, created "
+                    f"{PORTAL_USERNAME} (role/display from member row, hashed); "
+                    f"new student sees own loans only on /my-loans; "
+                    f"members list shows the username"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_portal_create_refusals_preserve_without_password():
+            app_module.app.config["TESTING"] = False
+            try:
+                lib = _portal_lib_client()
+                token = _portal_token(lib, "/members/3")
+                dup_pw = "do-not-show-123"
+                dup = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "BENJIE.CRUZ",
+                        "password": dup_pw,
+                        "confirm_password": dup_pw,
+                        "csrf_token": token,
+                    },
+                )
+                dup_text = dup.get_data(as_text=True)
+                linked = lib.post(
+                    f"/members/{PORTAL_MEMBER}/portal/create",
+                    data={
+                        "username": "someoneelse",
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
+                short = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "carla.d",
+                        "password": PORTAL_SHORT_PW,
+                        "confirm_password": PORTAL_SHORT_PW,
+                        "csrf_token": token,
+                    },
+                )
+                short_text = short.get_data(as_text=True)
+                mismatch = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "carla.d",
+                        "password": "valid-pass-12345",
+                        "confirm_password": "valid-pass-99999",
+                        "csrf_token": token,
+                    },
+                )
+                linked_text = linked.get_data(as_text=True)
+                bad_name = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "",
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
+                spaced = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "bad name",
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
+                long_name = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "x" * 65,
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
+                # Locked DB: BEGIN IMMEDIATE fails after the busy timeout;
+                # the refusal must stay graceful (200), never a 500 from an
+                # unguarded ROLLBACK with no transaction active.
+                lock_conn = sqlite3.connect(db_path, isolation_level=None)
+                try:
+                    lock_conn.execute("BEGIN IMMEDIATE")
+                    locked = lib.post(
+                        "/members/3/portal/create",
+                        data={
+                            "username": "carla.d",
+                            "password": "valid-fixture-12",
+                            "confirm_password": "valid-fixture-12",
+                            "csrf_token": token,
+                        },
+                    )
+                finally:
+                    if lock_conn.in_transaction:
+                        lock_conn.execute("ROLLBACK")
+                    lock_conn.close()
+                locked_ok = (
+                    locked.status_code == 200
+                    and "database rejected" in locked.get_data(as_text=True)
+                )
+                ok = (
+                    "already taken" in dup_text
+                    and 'value="BENJIE.CRUZ"' in dup_text
+                    and dup_pw not in dup_text
+                    and "already has a portal account" in linked_text
+                    and "someoneelse" in linked_text
+                    and "at least 12" in short_text
+                    and 'value="carla.d"' in short_text
+                    and PORTAL_SHORT_PW not in short_text
+                    and "do not match" in mismatch.get_data(as_text=True)
+                    and "username is required" in bad_name.get_data(as_text=True)
+                    and "cannot contain spaces" in spaced.get_data(as_text=True)
+                    and "at most 64" in long_name.get_data(as_text=True)
+                    and locked_ok
+                    and _portal_row(3) is None
+                )
+                return ok, (
+                    "duplicate (case-insensitive), already-linked (attempted "
+                    "username named in refusal), empty/spaced/over-64 username, "
+                    "short, mismatched and locked-DB creates refused gracefully; "
+                    "username preserved, typed passwords absent, none created"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_portal_reset_old_fails_new_works():
+            app_module.app.config["TESTING"] = False
+            try:
+                lib = _portal_lib_client()
+                token = _portal_token(lib, f"/members/{PORTAL_MEMBER}")
+                before_hash = _portal_row(PORTAL_MEMBER)["password_hash"]
+                short = lib.post(
+                    f"/members/{PORTAL_MEMBER}/portal/reset",
+                    data={
+                        "password": PORTAL_SHORT_PW,
+                        "confirm_password": PORTAL_SHORT_PW,
+                        "csrf_token": token,
+                    },
+                )
+                short_ok = (
+                    "at least 12" in short.get_data(as_text=True)
+                    and _portal_row(PORTAL_MEMBER)["password_hash"] == before_hash
+                )
+                reuse = lib.post(
+                    f"/members/{PORTAL_MEMBER}/portal/reset",
+                    data={
+                        "password": PORTAL_PW1,
+                        "confirm_password": PORTAL_PW1,
+                        "csrf_token": token,
+                    },
+                )
+                reuse_ok = (
+                    "must differ" in reuse.get_data(as_text=True)
+                    and _portal_row(PORTAL_MEMBER)["password_hash"] == before_hash
+                )
+                reset = lib.post(
+                    f"/members/{PORTAL_MEMBER}/portal/reset",
+                    data={
+                        "password": PORTAL_PW2,
+                        "confirm_password": PORTAL_PW2,
+                        "csrf_token": token,
+                    },
+                    follow_redirects=True,
+                )
+                reset_ok = (
+                    "Temporary password reset" in reset.get_data(as_text=True)
+                    and _portal_row(PORTAL_MEMBER)["password_hash"] != before_hash
+                )
+                old_client = app_module.app.test_client()
+                old_login = _portal_login(old_client, PORTAL_USERNAME, PORTAL_PW1)
+                old_fails = "Invalid username or password" in old_login.get_data(
+                    as_text=True
+                )
+                new_client = app_module.app.test_client()
+                _portal_login(new_client, PORTAL_USERNAME, PORTAL_PW2)
+                new_text = new_client.get("/my-loans").get_data(as_text=True)
+                new_works = "Database System Concepts" in new_text
+                ok = short_ok and reuse_ok and reset_ok and old_fails and new_works
+                return ok, (
+                    "short and reused resets refused (hash unchanged); valid "
+                    "reset: old password rejected at login, new one reaches "
+                    "the member's own loans"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_portal_remove_keeps_member_and_loans():
+            app_module.app.config["TESTING"] = False
+            try:
+                loans_before = conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE member_id = ?",
+                    (PORTAL_MEMBER,),
+                ).fetchone()[0]
+                lib = _portal_lib_client()
+                token = _portal_token(lib, f"/members/{PORTAL_MEMBER}")
+                removed = lib.post(
+                    f"/members/{PORTAL_MEMBER}/portal/remove",
+                    data={"csrf_token": token},
+                    follow_redirects=True,
+                )
+                member_row = conn.execute(
+                    "SELECT id, name FROM members WHERE id = ?",
+                    (PORTAL_MEMBER,),
+                ).fetchone()
+                loans_after = conn.execute(
+                    "SELECT COUNT(*) FROM loans WHERE member_id = ?",
+                    (PORTAL_MEMBER,),
+                ).fetchone()[0]
+                gone_client = app_module.app.test_client()
+                gone_login = _portal_login(gone_client, PORTAL_USERNAME, PORTAL_PW2)
+                ok = (
+                    "Removed the portal account" in removed.get_data(as_text=True)
+                    and _portal_row(PORTAL_MEMBER) is None
+                    and member_row is not None
+                    and member_row["name"] == "Benjie Cruz"
+                    and loans_after == loans_before
+                    and "Invalid username or password" in gone_login.get_data(
+                        as_text=True
+                    )
+                )
+                return ok, (
+                    f"account deleted and its login fails; member row intact, "
+                    f"loans for member {PORTAL_MEMBER} stayed {loans_before}"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_portal_remove_guards_and_link_evidence():
+            from werkzeug.security import generate_password_hash
+
+            app_module.app.config["TESTING"] = False
+            try:
+                # Seeded accounts only: earlier merged records legitimately
+                # add unlinked fixture students to this shared DB.
+                unlinked_roles = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT role FROM users WHERE member_id IS NULL "
+                        "AND username IN ('librarian', 'student') ORDER BY id"
+                    )
+                ]
+                # Evidence for skipping link UI: the only unlinked seeded
+                # user is the librarian; no unlinked student account exists
+                # to link (remove deletes the row, it never unlinks).
+                # Precondition: seeded entry points create member 1 before
+                # the support schema, so the seeded student starts linked;
+                # a database seeded without member 1 would leave it
+                # unlinked with no UI remedy — accepted on this branch.
+                evidence_ok = unlinked_roles == ["librarian"]
+                conn.execute(
+                    "INSERT INTO users (username, password_hash, role, "
+                    "member_id, display_name) VALUES (?, ?, 'librarian', 3, "
+                    "'Second Librarian')",
+                    (
+                        "librarian2",
+                        generate_password_hash(
+                            "second-fixture-12", method="pbkdf2:sha256"
+                        ),
+                    ),
+                )
+                lib = _portal_lib_client()
+                # Token from a student-account page: the librarian-linked
+                # member 3 card renders no forms (asserted below).
+                token3 = _portal_token(lib, "/members/1")
+                page3_text = lib.get("/members/3").get_data(as_text=True)
+                ui_ok = (
+                    "Reset temporary password" not in page3_text
+                    and "Remove portal account" not in page3_text
+                    and "not changed from a member record" in page3_text
+                )
+                librarian_try = lib.post(
+                    "/members/3/portal/remove", data={"csrf_token": token3}
+                )
+                librarian_reset = lib.post(
+                    "/members/3/portal/reset",
+                    data={
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token3,
+                    },
+                )
+                librarian_ok = (
+                    "librarian accounts are not removed"
+                    in librarian_try.get_data(as_text=True)
+                    and "student portal accounts only"
+                    in librarian_reset.get_data(as_text=True)
+                    and _portal_row(3)["username"] == "librarian2"
+                )
+                conn.execute("DELETE FROM users WHERE username = 'librarian2'")
+                conn.execute(
+                    "UPDATE users SET member_id = 4 WHERE username = 'librarian'"
+                )
+                librarian_count = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'librarian'"
+                ).fetchone()[0]
+                token4 = _portal_token(lib, "/members/1")
+                self_try = lib.post(
+                    "/members/4/portal/remove", data={"csrf_token": token4}
+                )
+                self_ok = (
+                    "your own account" in self_try.get_data(as_text=True)
+                    and conn.execute(
+                        "SELECT COUNT(*) FROM users WHERE username = 'librarian'"
+                    ).fetchone()[0]
+                    == 1
+                )
+                conn.execute(
+                    "UPDATE users SET member_id = NULL WHERE username = 'librarian'"
+                )
+                ok = (
+                    evidence_ok
+                    and ui_ok
+                    and librarian_ok
+                    and self_ok
+                    and librarian_count == 1
+                )
+                return ok, (
+                    f"unlinked seeded roles={unlinked_roles} (no unlinked "
+                    f"student to link); librarian card shows no reset/remove "
+                    f"forms and direct POSTs are refused; sole librarian "
+                    f"(count={librarian_count}) self-removal refused, remains"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        def test_portal_tokenless_posts_are_400():
+            app_module.app.config["TESTING"] = False
+            try:
+                lib = _portal_lib_client()
+                _portal_token(lib, "/members/3")  # session holds a token;
+                # the POSTs below simply omit the field.
+                create = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "carla.d",
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                    },
+                )
+                reset = lib.post(
+                    "/members/1/portal/reset",
+                    data={
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                    },
+                )
+                remove = lib.post("/members/1/portal/remove", data={})
+                ok = (
+                    create.status_code == 400
+                    and reset.status_code == 400
+                    and remove.status_code == 400
+                    and _portal_row(3) is None
+                    and _portal_row(1) is not None
+                )
+                return ok, (
+                    f"tokenless create={create.status_code}, "
+                    f"reset={reset.status_code}, remove={remove.status_code}; "
+                    f"no account created, reset, or removed"
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -5365,7 +5867,9 @@ def main() -> int:
         spare_loan_id = conn.execute(
             "SELECT id FROM loans WHERE returned_on IS NULL "
             "AND copy_id <> (SELECT copy_id FROM loans WHERE id = ?) "
-            "AND member_id <> 1 ORDER BY id LIMIT 1",
+            # Member 2 excluded: the later portal-admin records assert
+            # member 2's seeded loans by title on /my-loans.
+            "AND member_id <> 1 AND member_id <> 2 ORDER BY id LIMIT 1",
             (target_loan_id,),
         ).fetchone()[0]
         # A second, always-eligible member-1 loan keeps a Renew form (and
@@ -5584,9 +6088,11 @@ def main() -> int:
                 "SELECT 1 FROM users WHERE username = 'otherstudent'"
             ).fetchone()
             if not exists:
+                # Linked to member 25, not 2: in campaign order the later
+                # portal-admin records need member 2 account-free.
                 conn.execute(
                     "INSERT INTO users (username, password_hash, role, "
-                    "member_id, display_name) VALUES (?, ?, 'student', 2, ?)",
+                    "member_id, display_name) VALUES (?, ?, 'student', 25, ?)",
                     (
                         "otherstudent",
                         app_module.generate_password_hash(
@@ -5676,6 +6182,31 @@ def main() -> int:
         run_test("out-of-range pages clamp and empty sets render", test_pagination_edges)
         run_test("edit deep link lands on the row's page", test_edit_deep_link_page)
         run_test("member stat tiles count the filtered set, not the page", test_members_tile_counts)
+        run_test(
+            "portal admin refuses anon and student GET and POSTs",
+            test_portal_admin_refuses_anon_and_student,
+        )
+        run_test(
+            "portal create happy path and scoped student login",
+            test_portal_create_happy_path_and_scoped_login,
+        )
+        run_test(
+            "portal create refusals preserve username, never password",
+            test_portal_create_refusals_preserve_without_password,
+        )
+        run_test(
+            "portal reset: old password fails, new one works",
+            test_portal_reset_old_fails_new_works,
+        )
+        run_test(
+            "portal remove keeps member record and loans",
+            test_portal_remove_keeps_member_and_loans,
+        )
+        run_test(
+            "portal remove guards librarian and self; no unlinked student",
+            test_portal_remove_guards_and_link_evidence,
+        )
+        run_test("portal tokenless POSTs are 400", test_portal_tokenless_posts_are_400)
 
         conn.close()
 

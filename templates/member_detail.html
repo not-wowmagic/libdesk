@@ -96,6 +96,101 @@
   </section>
 </div>
 
+<section class="card" id="portal-account">
+  <div class="card-head">
+    <div>
+      <h2>Portal account</h2>
+      <p>The online account this member signs in with, if they have one.</p>
+    </div>
+    {% if account %}
+      <span class="badge green">{{ account.username }}</span>
+    {% else %}
+      <span class="badge grey">No portal account</span>
+    {% endif %}
+  </div>
+
+  {% if account %}
+    <p class="form-note">Signed in as <span class="mono">{{ account.username }}</span>
+      ({{ "Student" if account.role == "student" else "Librarian" }}).</p>
+
+    {% if account.role == "student" %}
+    <form class="stack-form" method="post"
+          action="{{ url_for('reset_portal_password', member_id=member.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <p class="form-note" id="portal-password-hint">
+        Set a new temporary password (at least {{ min_password_length }} characters).
+        The old password stops working for new sign-ins.
+      </p>
+      <div class="field-row">
+        <div class="field">
+          <label for="reset_new_password">New temporary password</label>
+          <input id="reset_new_password" name="password" type="password"
+                 minlength="{{ min_password_length }}" required
+                 autocomplete="new-password"
+                 aria-describedby="portal-password-hint"
+                 {% if portal_field == "password" %}aria-invalid="true"{% endif %}>
+        </div>
+        <div class="field">
+          <label for="reset_confirm_password">Confirm new password</label>
+          <input id="reset_confirm_password" name="confirm_password" type="password"
+                 minlength="{{ min_password_length }}" required
+                 autocomplete="new-password"
+                 {% if portal_field == "confirm_password" %}aria-invalid="true"{% endif %}>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="btn secondary" type="submit">{{ icon("settings") }} Reset temporary password</button>
+      </div>
+    </form>
+
+    <form method="post"
+          action="{{ url_for('remove_portal_account', member_id=member.id) }}"
+          data-confirm="Remove the portal account for {{ member.name }}? Their member record and loan history stay.">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn secondary" type="submit">{{ icon("trash") }} Remove portal account</button>
+    </form>
+    {% else %}
+    <p class="form-note">This surface manages student portal accounts only; librarian accounts are not changed from a member record.</p>
+    {% endif %}
+  {% else %}
+    <p class="form-note" id="portal-password-hint">
+      This member has no portal account yet. Create one with a username and a
+      temporary password (at least {{ min_password_length }} characters); they
+      can sign in with it right away and then change it in their profile.
+    </p>
+    <form class="stack-form" method="post"
+          action="{{ url_for('create_portal_account', member_id=member.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field">
+        <label for="portal_username">Username</label>
+        <input id="portal_username" name="username" type="text" required
+               value="{{ portal_old.get('username', '') }}"
+               aria-describedby="portal-password-hint"
+               {% if portal_field == "username" %}aria-invalid="true"{% endif %}>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="portal_new_password">Temporary password</label>
+          <input id="portal_new_password" name="password" type="password"
+                 minlength="{{ min_password_length }}" required
+                 autocomplete="new-password"
+                 {% if portal_field == "password" %}aria-invalid="true"{% endif %}>
+        </div>
+        <div class="field">
+          <label for="portal_confirm_password">Confirm temporary password</label>
+          <input id="portal_confirm_password" name="confirm_password" type="password"
+                 minlength="{{ min_password_length }}" required
+                 autocomplete="new-password"
+                 {% if portal_field == "confirm_password" %}aria-invalid="true"{% endif %}>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="btn primary" type="submit">{{ icon("plus") }} Create portal account</button>
+      </div>
+    </form>
+  {% endif %}
+</section>
+
 <section class="section-block">
   <div class="section-head">
     <div>
