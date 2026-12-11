@@ -714,8 +714,13 @@ numbers live here.
   (`0bd5004`, Merge PR #40).
 - Base verification (untouched tree): `python check.py` ->
   236/236 passed, 0 failed.
-- PR: (link recorded here when the PR is opened, before merge).
-  Merge commit: reported in the final answer to the lead.
+- PR: [#41 Seed a library-scale catalog of 10,000 real books
+  from Open Library and Gutenberg](https://github.com/not-wowmagic/libdesk/pull/41)
+  (sol-loop: 3 rounds, session-default model, APPROVE; round-1
+  shoulds + nits fixed with dataset regeneration, round-2
+  APPROVE with martial-arts/nits fixed, round-3 APPROVE).
+  Merge commit: reported in the final answer to the lead, per the
+  standing no-direct-push-to-main rule.
 - Sources actually used (probed live before writing the fetcher):
   Open Library `search.json` (`?subject=`/`?q=`, fields incl.
   `isbn,subject,language,ddc,edition_count,ratings_*`; deep offsets
