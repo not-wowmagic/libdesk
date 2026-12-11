@@ -20,6 +20,28 @@
   </div>
 </div>
 
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Import members from CSV</h2>
+      <p>Header: <code>name,course,year_level</code> — an exported members
+        file also works unchanged. Max 1 MiB and 1000 rows; every row is
+        checked first, and if any row is bad nothing is imported. Creates
+        member records only — no portal accounts.</p>
+    </div>
+  </header>
+  <div class="dialog-body">
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('import_members') }}">
+    <input type="hidden" name="csrf_token" value="{{ import_csrf_token }}">
+    <div class="field">
+      <label for="members-csv-file">Members CSV file</label>
+      <input id="members-csv-file" type="file" name="csv_file" accept=".csv,text/csv" required>
+    </div>
+    <button class="btn secondary" type="submit">{{ icon("download") }} Import members</button>
+  </form>
+  </div>
+</section>
+
 <div class="stat-grid three">
   <article class="mini-stat">
     <span class="stat-icon navy">{{ icon("users") }}</span>

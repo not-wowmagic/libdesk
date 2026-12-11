@@ -123,6 +123,24 @@ MAX_FINE_PER_DAY = 1000.0
 # policy defined with the login-throttle/password-policy block below.
 MAX_PORTAL_USERNAME_LENGTH = 64
 
+# CSV import caps and header contracts. Canonical headers mirror the PR-32
+# export column names where fields overlap; the export headers themselves
+# are also accepted verbatim so an export file re-imports unchanged
+# (book_id / loan-count columns are identity or derived state and ignored).
+MAX_IMPORT_FILE_BYTES = 1024 * 1024
+MAX_IMPORT_ROWS = 1000
+MAX_IMPORT_ERRORS_SHOWN = 20
+BOOK_IMPORT_HEADERS = ["title", "author", "isbn", "category", "copies"]
+BOOK_EXPORT_HEADERS = [
+    "book_id", "title", "author", "isbn", "category",
+    "total_copies", "available_copies", "on_loan_copies",
+]
+MEMBER_IMPORT_HEADERS = ["name", "course", "year_level"]
+MEMBER_EXPORT_HEADERS = [
+    "member_id", "name", "course", "year_level",
+    "total_loans", "active_loans", "overdue_loans",
+]
+
 
 # ---------------------------------------------------------------------------
 # Database
@@ -1937,6 +1955,7 @@ def catalog():
         book_edit_old=book_edit_old,
         book_edit_field=book_edit_field,
         book_edit_id=book_edit_id,
+        import_csrf_token=generate_csrf_token(),
     )
 
 
@@ -2329,6 +2348,7 @@ def members():
         member_edit_old=member_edit_old,
         member_edit_field=member_edit_field,
         member_edit_id=member_edit_id,
+        import_csrf_token=generate_csrf_token(),
     )
 
 
@@ -3046,6 +3066,257 @@ def cancel_hold(hold_id: int):
         "success",
     )
     return back
+
+
+# CSV import: books and members
+# ---------------------------------------------------------------------------
+# Librarian-only multipart uploads (separate routes mirror /catalog/add and
+# /members/add, and the PR-32 export routes). Every row is validated before
+# anything is written, then all rows insert in one transaction: any bad row
+# refuses the whole file and nothing is imported. Decoded as utf-8-sig so a
+# BOM is tolerated. Cells are stored as literal data; nothing is executed
+# (spreadsheet formula safety belongs to the export side, PR-10 / PR-32).
+
+def _read_import(raw: bytes, accepted_headers, canonical):
+    """Return (layout, rows, errors) for an uploaded CSV body.
+
+    layout maps canonical names to cell indexes (``copies`` resolves to the
+    export header's ``total_copies``); rows are (line_number, stripped
+    cells) for non-blank data rows (blank rows are skipped); errors holds
+    fatal whole-file refusals and per-row column-count errors.
+    """
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return {}, [], ["file is not valid UTF-8 text."]
+    expected = ",".join(canonical)
+    reader = csv.reader(io.StringIO(text, newline=""))
+    try:
+        header = next(reader, None)
+        if header is None:
+            return {}, [], [f'line 1: expected header "{expected}".']
+        header = [cell.strip() for cell in header]
+        if header not in accepted_headers:
+            return {}, [], [f'line 1: expected header "{expected}".']
+        layout = {name: header.index(name) for name in canonical if name != "copies"}
+        if "copies" in canonical:
+            layout["copies"] = header.index(
+                "copies" if "copies" in header else "total_copies"
+            )
+        rows, errors, seen_rows = [], [], 0
+        prev_line_num = reader.line_num
+        for row in reader:
+            # Start line of this record (line_num is its last physical line,
+            # which differs only for quoted multiline fields).
+            line_no = prev_line_num + 1
+            prev_line_num = reader.line_num
+            cells = [cell.strip() for cell in row]
+            if not cells or not any(cells):
+                continue
+            seen_rows += 1
+            if seen_rows > MAX_IMPORT_ROWS:
+                return layout, [], errors + [
+                    f"file has more than {MAX_IMPORT_ROWS} data rows "
+                    f"(limit {MAX_IMPORT_ROWS})."
+                ]
+            if len(row) != len(header):
+                errors.append(
+                    f"line {line_no}: expected {len(header)} columns, "
+                    f"found {len(row)}."
+                )
+                continue
+            rows.append((line_no, cells))
+    except csv.Error:
+        return {}, [], [f"line {reader.line_num}: could not parse CSV."]
+    return layout, rows, errors
+
+
+def _prepare_import(accepted_headers, canonical):
+    upload = request.files.get("csv_file")
+    if upload is None or not upload.filename:
+        return {}, [], ["choose a CSV file to upload."]
+    raw = upload.read(MAX_IMPORT_FILE_BYTES + 1)
+    if len(raw) > MAX_IMPORT_FILE_BYTES:
+        return {}, [], [
+            f"file exceeds the {MAX_IMPORT_FILE_BYTES // 1024} KiB limit."
+        ]
+    return _read_import(raw, accepted_headers, canonical)
+
+
+def _import_refusal(errors) -> None:
+    shown = errors[:MAX_IMPORT_ERRORS_SHOWN]
+    detail = "; ".join(shown)
+    if len(errors) > len(shown):
+        detail += f"; ... and {len(errors) - len(shown)} more"
+    flash(f"Import refused: nothing was imported. {detail}", "error")
+
+
+def _validate_book_rows(db, layout, rows):
+    parsed, errors = [], []
+    existing = {row[0] for row in db.execute("SELECT isbn FROM books")}
+    seen = set()
+    for line_no, cells in rows:
+        title, author, isbn, category = (
+            cells[layout["title"]], cells[layout["author"]],
+            cells[layout["isbn"]], cells[layout["category"]],
+        )
+        missing = next(
+            (name for name, value in (
+                ("title", title), ("author", author),
+                ("isbn", isbn), ("category", category),
+            ) if not value),
+            "",
+        )
+        if missing:
+            errors.append(f"line {line_no}: {missing} is required.")
+            continue
+        field_error = book_field_error(title, author, isbn, category)
+        if field_error:
+            errors.append(f"line {line_no}: {field_error}")
+            continue
+        try:
+            copies = int(cells[layout["copies"]])
+        except ValueError:
+            copies = 0
+        if not 1 <= copies <= 20:
+            errors.append(
+                f"line {line_no}: copies must be a whole number "
+                "between 1 and 20."
+            )
+            continue
+        if isbn in existing or isbn in seen:
+            errors.append(f"line {line_no}: ISBN {isbn} already exists.")
+            continue
+        seen.add(isbn)
+        parsed.append((title, author, isbn, category, copies))
+    return parsed, errors
+
+
+def _validate_member_rows(layout, rows):
+    parsed, errors = [], []
+    for line_no, cells in rows:
+        name, course = cells[layout["name"]], cells[layout["course"]]
+        missing = next(
+            (name_ for name_, value in (("name", name), ("course", course))
+             if not value),
+            "",
+        )
+        if missing:
+            errors.append(f"line {line_no}: {missing} is required.")
+            continue
+        field_error = member_field_error(name, course)
+        if field_error:
+            errors.append(f"line {line_no}: {field_error}")
+            continue
+        try:
+            year_level = int(cells[layout["year_level"]])
+        except ValueError:
+            year_level = 0
+        if year_level not in (1, 2, 3, 4):
+            errors.append(f"line {line_no}: year_level must be 1, 2, 3, or 4.")
+            continue
+        parsed.append((name, course, year_level))
+    return parsed, errors
+
+
+@app.post("/catalog/import")
+@librarian_required
+def import_books():
+    db = get_db()
+    layout, rows, errors = _prepare_import(
+        [BOOK_IMPORT_HEADERS, BOOK_EXPORT_HEADERS], BOOK_IMPORT_HEADERS
+    )
+    parsed, validation_errors = _validate_book_rows(db, layout, rows)
+    errors += validation_errors
+    if errors:
+        _import_refusal(errors)
+        return redirect(url_for("catalog"))
+    if not parsed:
+        _import_refusal(["no data rows found."])
+        return redirect(url_for("catalog"))
+
+    copies_total, first_id, last_id = 0, None, None
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        next_copy_id = db.execute(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM copies"
+        ).fetchone()[0]
+        for title, author, isbn, category, copies in parsed:
+            cursor = db.execute(
+                "INSERT INTO books (title, author, isbn, category) "
+                "VALUES (?, ?, ?, ?)",
+                (title, author, isbn, category),
+            )
+            book_id = cursor.lastrowid
+            first_id = first_id or book_id
+            last_id = book_id
+            for offset in range(copies):
+                copy_id = next_copy_id + copies_total + offset
+                db.execute(
+                    "INSERT INTO copies (id, book_id, accession_no, status) "
+                    "VALUES (?, ?, ?, 'available')",
+                    (copy_id, book_id, f"A{copy_id:04d}"),
+                )
+            copies_total += copies
+        db.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        _import_refusal(["the database rejected the file (duplicate ISBN?)."])
+        return redirect(url_for("catalog"))
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        _import_refusal(["the database rejected the file."])
+        return redirect(url_for("catalog"))
+
+    flash(
+        f"Imported {len(parsed)} book(s) with {copies_total} copies "
+        f"(new book ids {first_id}-{last_id}).",
+        "success",
+    )
+    return redirect(url_for("catalog"))
+
+
+@app.post("/members/import")
+@librarian_required
+def import_members():
+    # Member rows only: creating members never creates portal accounts.
+    layout, rows, errors = _prepare_import(
+        [MEMBER_IMPORT_HEADERS, MEMBER_EXPORT_HEADERS], MEMBER_IMPORT_HEADERS
+    )
+    parsed, validation_errors = _validate_member_rows(layout, rows)
+    errors += validation_errors
+    if errors:
+        _import_refusal(errors)
+        return redirect(url_for("members"))
+    if not parsed:
+        _import_refusal(["no data rows found."])
+        return redirect(url_for("members"))
+
+    db = get_db()
+    first_id, last_id = None, None
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        for name, course, year_level in parsed:
+            cursor = db.execute(
+                "INSERT INTO members (name, course, year_level) VALUES (?, ?, ?)",
+                (name, course, year_level),
+            )
+            first_id = first_id or cursor.lastrowid
+            last_id = cursor.lastrowid
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        _import_refusal(["the database rejected the file."])
+        return redirect(url_for("members"))
+
+    flash(
+        f"Imported {len(parsed)} member(s) (new member ids {first_id}-{last_id}).",
+        "success",
+    )
+    return redirect(url_for("members"))
 
 
 # ---------------------------------------------------------------------------
