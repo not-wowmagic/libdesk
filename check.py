@@ -685,6 +685,8 @@ def main() -> int:
                 if first.status_code != 200:
                     problems.append(f"{path} status={first.status_code}")
                     continue
+                if not first.data.startswith(b"\xef\xbb\xbf"):
+                    problems.append(f"{path} missing UTF-8 BOM")
                 content_type = first.headers.get("Content-Type", "")
                 if not content_type.startswith("text/csv"):
                     problems.append(f"{path} content-type={content_type}")
@@ -804,6 +806,15 @@ def main() -> int:
                     "INSERT INTO loans VALUES "
                     "(9001, 9001, 9001, '2026-01-01', '2026-01-15', '2026-01-10')"
                 )
+                # Report 01 (titles with no free copy) must also neutralize
+                # the formula-led title of book 9002.
+                conn.execute(
+                    "INSERT INTO copies VALUES (9002, 9002, 'A9002', 'on_loan')"
+                )
+                conn.execute(
+                    "INSERT INTO loans VALUES "
+                    "(9002, 9002, 9001, '2026-01-01', '2027-01-15', NULL)"
+                )
 
                 catalog = _csv_rows(client.get("/catalog/export"))
                 by_isbn = {row[3]: row for row in catalog[1:]}
@@ -831,6 +842,23 @@ def main() -> int:
                                 problems.append(
                                     f"unsafe cell in {path}: {cell!r}"
                                 )
+                report_rows = _csv_rows(client.get("/reports/01/export"))
+                report_titles = [
+                    row[1] for row in report_rows[1:] if len(row) > 1
+                ]
+                if not any(
+                    title.startswith("'=") for title in report_titles
+                ):
+                    problems.append(
+                        "report export title not neutralized: "
+                        f"{report_titles!r}"
+                    )
+                for row in report_rows:
+                    for cell in row:
+                        if cell.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@"):
+                            problems.append(
+                                f"unsafe cell in /reports/01/export: {cell!r}"
+                            )
                 members = _csv_rows(client.get("/members/export"))
                 evil = [row for row in members[1:] if row[0] == "9001"]
                 if (
@@ -842,8 +870,8 @@ def main() -> int:
                         f"member formula cells not neutralized: {evil!r}"
                     )
             finally:
-                conn.execute("DELETE FROM loans WHERE id = 9001")
-                conn.execute("DELETE FROM copies WHERE id = 9001")
+                conn.execute("DELETE FROM loans WHERE id IN (9001, 9002)")
+                conn.execute("DELETE FROM copies WHERE id IN (9001, 9002)")
                 conn.execute(
                     "DELETE FROM books WHERE id BETWEEN 9001 AND 9008"
                 )
