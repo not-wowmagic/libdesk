@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon, avatar %}
+{% from "pagination.html" import page_nav %}
 {% block title %}Members{% endblock %}
 {% block breadcrumb %}Members{% endblock %}
 {% block content %}
@@ -24,14 +25,14 @@
   <article class="mini-stat">
     <span class="stat-icon green">{{ icon("bookmark") }}</span>
     <div>
-      <strong>{{ members|selectattr("active_loans", "gt", 0)|list|length }}</strong>
+      <strong>{{ members_open_loans }}</strong>
       <span>With open loans in this view</span>
     </div>
   </article>
   <article class="mini-stat">
     <span class="stat-icon red">{{ icon("alert") }}</span>
     <div>
-      <strong>{{ members|selectattr("overdue", "gt", 0)|list|length }}</strong>
+      <strong>{{ members_overdue }}</strong>
       <span>With overdue items in this view</span>
     </div>
   </article>
@@ -155,6 +156,8 @@
     </div>
   {% endif %}
 </section>
+
+{{ page_nav('members', pager, 'Members pages', {'q': query, 'course': course, 'year': year_level, 'status': status}) }}
 
 <dialog class="dialog" id="add-member-dialog" aria-labelledby="add-member-title">
   <form method="post" action="{{ url_for('add_member') }}">

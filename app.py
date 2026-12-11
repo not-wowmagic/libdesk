@@ -56,6 +56,7 @@ app.config.update(
 _support_ready: set[str] = set()
 
 LOAN_LENGTHS = tuple(dm.LOAN_LENGTH_DAYS)
+PAGE_SIZE = 15
 REPORT_BY_NUMBER = {report["number"]: report for report in REPORTS}
 
 
@@ -310,13 +311,32 @@ def logout():
 # Query helpers
 # ---------------------------------------------------------------------------
 
-def loan_rows(
-    db: sqlite3.Connection,
-    member_id: int | None = None,
-    query: str = "",
-    status: str = "all",
-    limit: int | None = None,
-) -> list[sqlite3.Row]:
+def _requested_page() -> int:
+    return max(request.args.get("page", type=int) or 1, 1)
+
+
+def paginate(total: int, requested: int) -> dict:
+    total_pages = max(1, -(-total // PAGE_SIZE))
+    page = min(max(requested, 1), total_pages)
+    return {
+        "page": page,
+        "total_pages": total_pages,
+        "total": total,
+        "offset": (page - 1) * PAGE_SIZE,
+        "has_prev": page > 1,
+        "has_next": page < total_pages,
+    }
+
+
+def _page_for_id(ordered_ids: list[int], target_id: int | None, requested: int) -> int:
+    if target_id is None or target_id not in ordered_ids:
+        return requested
+    return ordered_ids.index(target_id) // PAGE_SIZE + 1
+
+
+def _loan_clauses(
+    member_id: int | None, query: str, status: str
+) -> tuple[str, list[object]]:
     clauses = ["l.returned_on IS NULL"]
     params: list[object] = []
 
@@ -341,6 +361,19 @@ def loan_rows(
     elif status == "current":
         clauses.append("l.due_on >= date('now', 'localtime')")
 
+    return " AND ".join(clauses), params
+
+
+def loan_rows(
+    db: sqlite3.Connection,
+    member_id: int | None = None,
+    query: str = "",
+    status: str = "all",
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    where, params = _loan_clauses(member_id, query, status)
+
     sql = f"""
         SELECT l.id, l.copy_id, l.member_id, l.borrowed_on, l.due_on,
                m.name AS member_name, m.course,
@@ -352,12 +385,25 @@ def loan_rows(
         JOIN copies c ON c.id = l.copy_id
         JOIN books b ON b.id = c.book_id
         JOIN members m ON m.id = l.member_id
-        WHERE {" AND ".join(clauses)}
+        WHERE {where}
         ORDER BY l.due_on, l.id
     """
     if limit is not None:
-        sql += f" LIMIT {int(limit)}"
+        sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
     return db.execute(sql, params).fetchall()
+
+
+def loan_count(
+    db: sqlite3.Connection,
+    member_id: int | None = None,
+    query: str = "",
+    status: str = "all",
+) -> int:
+    where, params = _loan_clauses(member_id, query, status)
+    sql = ("SELECT COUNT(*) FROM loans l JOIN copies c ON c.id = l.copy_id "
+           "JOIN books b ON b.id = c.book_id JOIN members m ON m.id = l.member_id "
+           f"WHERE {where}")
+    return db.execute(sql, params).fetchone()[0]
 
 
 def history_rows(
@@ -531,21 +577,15 @@ def recommendations_for_member(
     return results
 
 
-def catalog_rows(
-    db: sqlite3.Connection,
-    query: str = "",
-    category: str = "",
-    availability: str = "",
-    sort: str = "title",
-) -> list[sqlite3.Row]:
+def _catalog_query(
+    query: str, category: str, availability: str, sort: str
+) -> tuple[str, str, str, list[object]]:
     where = ["1 = 1"]
     params: list[object] = []
 
     if query:
         like = f"%{query}%"
-        where.append(
-            "(b.title LIKE ? OR b.author LIKE ? OR b.isbn LIKE ?)"
-        )
+        where.append("(b.title LIKE ? OR b.author LIKE ? OR b.isbn LIKE ?)")
         params.extend([like, like, like])
     if category:
         where.append("b.category = ?")
@@ -560,35 +600,67 @@ def catalog_rows(
         having = "HAVING available > 0 AND available <= 1"
 
     order = {
-        "title": "b.title COLLATE NOCASE",
-        "author": "b.author COLLATE NOCASE",
+        "title": "b.title COLLATE NOCASE, b.id",
+        "author": "b.author COLLATE NOCASE, b.id",
         "newest": "b.id DESC",
-        "available": "available DESC, b.title COLLATE NOCASE",
-    }.get(sort, "b.title COLLATE NOCASE")
+        "available": "available DESC, b.title COLLATE NOCASE, b.id",
+    }.get(sort, "b.title COLLATE NOCASE, b.id")
 
-    return db.execute(
-        f"""
-        SELECT b.id, b.title, b.author, b.isbn, b.category,
-               COUNT(c.id) AS owned,
-               SUM(CASE WHEN c.status = 'available' THEN 1 ELSE 0 END) AS available
+    return " AND ".join(where), having, order, params
+
+
+_CATALOG_COLUMNS = ("b.id, b.title, b.author, b.isbn, b.category, COUNT(c.id) AS owned,"
+                    " SUM(CASE WHEN c.status = 'available' THEN 1 ELSE 0 END) AS available")
+
+
+def catalog_rows(
+    db: sqlite3.Connection,
+    query: str = "",
+    category: str = "",
+    availability: str = "",
+    sort: str = "title",
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    where, having, order, params = _catalog_query(query, category, availability, sort)
+    sql = f"""
+        SELECT {_CATALOG_COLUMNS}
         FROM books b
         LEFT JOIN copies c ON c.book_id = b.id
-        WHERE {" AND ".join(where)}
+        WHERE {where}
         GROUP BY b.id
         {having}
         ORDER BY {order}
-        """,
-        params,
-    ).fetchall()
+    """
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params = [*params, int(limit), int(offset)]
+    return db.execute(sql, params).fetchall()
 
 
-def member_rows(
+def catalog_count(
     db: sqlite3.Connection,
     query: str = "",
-    course: str = "",
-    year_level: int = 0,
-    status: str = "all",
-) -> list[sqlite3.Row]:
+    category: str = "",
+    availability: str = "",
+) -> int:
+    where, having, _order, params = _catalog_query(query, category, availability, "title")
+    sql = (f"SELECT COUNT(*) FROM (SELECT {_CATALOG_COLUMNS} FROM books b "
+           f"LEFT JOIN copies c ON c.book_id = b.id WHERE {where} GROUP BY b.id {having})")
+    return db.execute(sql, params).fetchone()[0]
+
+
+def _catalog_ids(db, query="", category="", availability="", sort="title"):
+    where, having, order, params = _catalog_query(query, category, availability, sort)
+    sql = ("SELECT b.id, SUM(CASE WHEN c.status = 'available' THEN 1 ELSE 0 END) "
+           f"AS available FROM books b LEFT JOIN copies c ON c.book_id = b.id "
+           f"WHERE {where} GROUP BY b.id {having} ORDER BY {order}")
+    return [row[0] for row in db.execute(sql, params)]
+
+
+def _member_query(
+    query: str, course: str, year_level: int, status: str
+) -> tuple[str, str, list[object]]:
     where = ["1 = 1"]
     params: list[object] = []
 
@@ -605,36 +677,67 @@ def member_rows(
 
     having = ""
     if status == "active":
-        having = (
-            "HAVING SUM(CASE WHEN l.returned_on IS NULL THEN 1 ELSE 0 END) > 0"
-        )
+        having = "HAVING SUM(CASE WHEN l.id IS NOT NULL AND l.returned_on IS NULL THEN 1 ELSE 0 END) > 0"
     elif status == "overdue":
         having = (
-            "HAVING SUM(CASE WHEN l.returned_on IS NULL "
+            "HAVING SUM(CASE WHEN l.id IS NOT NULL AND l.returned_on IS NULL "
             "AND l.due_on < date('now', 'localtime') THEN 1 ELSE 0 END) > 0"
         )
     elif status == "none":
-        having = (
-            "HAVING SUM(CASE WHEN l.returned_on IS NULL THEN 1 ELSE 0 END) = 0"
-        )
+        having = "HAVING SUM(CASE WHEN l.id IS NOT NULL AND l.returned_on IS NULL THEN 1 ELSE 0 END) = 0"
 
-    return db.execute(
-        f"""
-        SELECT m.id, m.name, m.course, m.year_level,
-               COUNT(l.id) AS total_loans,
-               SUM(CASE WHEN l.returned_on IS NULL THEN 1 ELSE 0 END) AS active_loans,
-               SUM(CASE WHEN l.returned_on IS NULL
-                        AND l.due_on < date('now', 'localtime')
-                        THEN 1 ELSE 0 END) AS overdue
+    return " AND ".join(where), having, params
+
+
+_MEMBER_COLUMNS = ("m.id, m.name, m.course, m.year_level, COUNT(l.id) AS total_loans,"
+                   " SUM(CASE WHEN l.id IS NOT NULL AND l.returned_on IS NULL THEN 1 ELSE 0 END) AS active_loans,"
+                   " SUM(CASE WHEN l.id IS NOT NULL AND l.returned_on IS NULL AND l.due_on < date('now', 'localtime')"
+                   " THEN 1 ELSE 0 END) AS overdue")
+
+
+def member_rows(
+    db: sqlite3.Connection,
+    query: str = "",
+    course: str = "",
+    year_level: int = 0,
+    status: str = "all",
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    where, having, params = _member_query(query, course, year_level, status)
+    sql = f"""
+        SELECT {_MEMBER_COLUMNS}
         FROM members m
         LEFT JOIN loans l ON l.member_id = m.id
-        WHERE {" AND ".join(where)}
+        WHERE {where}
         GROUP BY m.id
         {having}
-        ORDER BY m.name COLLATE NOCASE
-        """,
-        params,
-    ).fetchall()
+        ORDER BY m.name COLLATE NOCASE, m.id
+    """
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params = [*params, int(limit), int(offset)]
+    return db.execute(sql, params).fetchall()
+
+
+def member_count(
+    db: sqlite3.Connection,
+    query: str = "",
+    course: str = "",
+    year_level: int = 0,
+    status: str = "all",
+) -> int:
+    where, having, params = _member_query(query, course, year_level, status)
+    sql = (f"SELECT COUNT(*) FROM (SELECT {_MEMBER_COLUMNS} FROM members m "
+           f"LEFT JOIN loans l ON l.member_id = m.id WHERE {where} GROUP BY m.id {having})")
+    return db.execute(sql, params).fetchone()[0]
+
+
+def _member_ids(db, query="", course="", year_level=0, status="all"):
+    where, having, params = _member_query(query, course, year_level, status)
+    sql = (f"SELECT m.id FROM members m LEFT JOIN loans l ON l.member_id = m.id "
+           f"WHERE {where} GROUP BY m.id {having} ORDER BY m.name COLLATE NOCASE, m.id")
+    return [row[0] for row in db.execute(sql, params)]
 
 
 def dashboard_stats(db: sqlite3.Connection) -> dict:
@@ -809,7 +912,14 @@ def catalog():
     availability = (request.args.get("availability") or "").strip()
     sort = (request.args.get("sort") or "title").strip()
 
-    books = catalog_rows(db, query, category, availability, sort)
+    edit_id = request.args.get("edit", type=int)
+    ids = _catalog_ids(db, query, category, availability, sort) if edit_id else []
+    pager = paginate(catalog_count(db, query, category, availability),
+                     _page_for_id(ids, edit_id, _requested_page()))
+    books = catalog_rows(
+        db, query, category, availability, sort,
+        limit=PAGE_SIZE, offset=pager["offset"],
+    )
     categories = [
         row[0]
         for row in db.execute(
@@ -827,6 +937,7 @@ def catalog():
         availability=availability,
         sort=sort,
         total_titles=total_titles,
+        pager=pager,
         is_librarian=g.user["role"] == "librarian",
     )
 
@@ -1076,7 +1187,24 @@ def members():
     year_level = request.args.get("year", type=int) or 0
     status = (request.args.get("status") or "all").strip()
 
-    rows = member_rows(db, query, course, year_level, status)
+    edit_id = request.args.get("edit", type=int)
+    ids = _member_ids(db, query, course, year_level, status) if edit_id else []
+    pager = paginate(member_count(db, query, course, year_level, status),
+                     _page_for_id(ids, edit_id, _requested_page()))
+    rows = member_rows(
+        db, query, course, year_level, status,
+        limit=PAGE_SIZE, offset=pager["offset"],
+    )
+    where, having, tile_params = _member_query(query, course, year_level, status)
+    tile_sub = (
+        f"SELECT {_MEMBER_COLUMNS} FROM members m LEFT JOIN loans l "
+        f"ON l.member_id = m.id WHERE {where} GROUP BY m.id {having}"
+    )
+    tile_row = db.execute(
+        "SELECT COALESCE(SUM(active_loans > 0), 0), "
+        f"COALESCE(SUM(overdue > 0), 0) FROM ({tile_sub})",
+        tile_params,
+    ).fetchone()
     courses = [
         row[0]
         for row in db.execute(
@@ -1092,6 +1220,9 @@ def members():
         course=course,
         year_level=year_level,
         status=status,
+        pager=pager,
+        members_open_loans=tile_row[0],
+        members_overdue=tile_row[1],
         total_members=db.execute("SELECT COUNT(*) FROM members").fetchone()[0],
     )
 
@@ -1281,7 +1412,10 @@ def circulation():
             None,
         )
 
-    loans = loan_rows(db, query=query, status=status)
+    pager = paginate(loan_count(db, query=query, status=status), _requested_page())
+    loans = loan_rows(
+        db, query=query, status=status, limit=PAGE_SIZE, offset=pager["offset"]
+    )
     stats = db.execute(
         """
         SELECT
@@ -1304,6 +1438,7 @@ def circulation():
         stats=stats,
         query=query,
         status=status,
+        pager=pager,
     )
 
 

@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon %}
+{% from "pagination.html" import page_nav %}
 {% block title %}Catalog{% endblock %}
 {% block breadcrumb %}Catalog{% endblock %}
 {% block content %}
@@ -50,7 +51,7 @@
 </form>
 
 <div class="result-line">
-  <span>{{ books|length }} of {{ total_titles }} titles</span>
+  <span>{{ pager.total }} of {{ total_titles }} titles</span>
   {% if query %}<span class="muted">matching “{{ query }}”</span>{% endif %}
 </div>
 
@@ -142,6 +143,8 @@
     </div>
   {% endif %}
 </section>
+
+{{ page_nav('catalog', pager, 'Catalog pages', {'q': query, 'category': category, 'availability': availability, 'sort': sort}) }}
 
 {% if is_librarian %}
 <dialog class="dialog" id="add-book-dialog" aria-labelledby="add-book-title">
