@@ -18,6 +18,8 @@ import sqlite3
 
 from werkzeug.security import generate_password_hash
 
+from seed_data import dev_password_hash
+
 # Demo accounts exist only in local dev mode. LIBDESK_DEV=1 is the ONLY
 # switch that seeds them or shows the login demo box; every other value
 # (including unset) is production mode.
@@ -521,6 +523,11 @@ def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
         )
 
     user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    # Dev-seeded demo cohorts ONLY (Decision 5 hash-once): one PBKDF2
+    # computation per distinct demo password, hash string reused for
+    # the cohort. UI-created accounts and bootstrap_first_librarian
+    # always get a fresh full-cost hash -- never this cache.
+    dev_hash_cache: dict[str, str] = {}
     if user_count == 0 and dev_mode_enabled():
         has_members = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'members'"
@@ -540,7 +547,7 @@ def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
                 """,
                 (
                     username,
-                    generate_password_hash(password, method="pbkdf2:sha256"),
+                    dev_password_hash(password, dev_hash_cache),
                     role,
                     linked_member,
                     display_name,
