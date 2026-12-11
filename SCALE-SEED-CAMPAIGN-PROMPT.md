@@ -512,7 +512,7 @@ numbers live here.
 - [x] PR-S1 Generator core + scale profiles (no visible change)
 - [x] PR-S2 Admin role + migration v4 + permission matrix
 - [x] PR-S3 Staff page (admin)
-- [ ] PR-S4a Real book dataset
+- [x] PR-S4a Real book dataset
 - [ ] PR-S4b Wire the catalog
 - [ ] PR-S5 Members, students, staff at scale
 - [ ] PR-S6 Circulation history at scale
@@ -707,3 +707,115 @@ numbers live here.
   is 112 lines of presentation markup following
   `member_detail.html` -- logic count under the ~250 gate by either
   reading that excludes markup.
+
+### PR-S4a
+
+- Branch: `scale-s4a-book-dataset`, based on clean `origin/main`
+  (`0bd5004`, Merge PR #40).
+- Base verification (untouched tree): `python check.py` ->
+  236/236 passed, 0 failed.
+- PR: [#41 Seed a library-scale catalog of 10,000 real books
+  from Open Library and Gutenberg](https://github.com/not-wowmagic/libdesk/pull/41)
+  (sol-loop: 3 rounds, session-default model, APPROVE; round-1
+  shoulds + nits fixed with dataset regeneration, round-2
+  APPROVE with martial-arts/nits fixed, round-3 APPROVE).
+  Merge commit: reported in the final answer to the lead, per the
+  standing no-direct-push-to-main rule.
+- Sources actually used (probed live before writing the fetcher):
+  Open Library `search.json` (`?subject=`/`?q=`, fields incl.
+  `isbn,subject,language,ddc,edition_count,ratings_*`; deep offsets
+  to 10000+ verified) and `subjects/<term>.json` (limit/offset);
+  Project Gutenberg bulk catalog at its successor URL
+  `https://gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz`
+  (79,769 rows). Dead paths (also in the manifest): legacy
+  `.../cache/resources/feeds/pg_catalog.csv[.rdf.bz2]` and
+  `.../metadata/catalog/pg_catalog.csv` all HTTP 404; Gutendex
+  `?topic=`/`?ids=` respond but at 40-105s per request, so downloads
+  were enriched only from bounded popular pages (16 pages en+es,
+  cached; first run 13/16 ok, re-run 16/16, 508 download counts
+  matched). The current CSV successor carries NO download-count
+  field (columns verified: Text#,Type,Issued,Title,Language,
+  Authors,Subjects,LoCC,Bookshelves).
+- Dataset: 10,000 records (canonical 40 first, then 9,611
+  `open_library` + 349 `project_gutenberg`), all 102 taxonomy
+  categories survive, min category 30 (General Knowledge &
+  Miscellany), max share 1.13% (Computer Science, 113). Real
+  ISBN-13: 9,565/10,000 (95.7%). Anonymous: 8 (0.08%, only where
+  the source says so). Mapped pool 82,982; unmapped excluded
+  1,048; dedupe dropped 2,473 (work-key) + 27 canonical
+  duplicates; exclusions: OL language 816, OL records with no
+  language evidence 5,930 (subjects-endpoint-only candidates,
+  D-S4a-6), missing author 295, PG non-text 1,251, PG language
+  15,408, PG periodical-only 3,586.
+- Merge (0): deeper booster paging (offsets vary per round,
+  D-S4a-6) lifted every category to >=25 mapped books (thinnest
+  pools: General Knowledge & Miscellany 30, Careers & Work 36,
+  Translation Studies 42). No merges needed; no category padded.
+- Canonical ISBNs: 38/40 verified real ISBN-13s from Open Library
+  title+author search with the work key as `source_id`
+  (source=`canonical`); 2 unverified with `isbn13: null` +
+  `CANON-16`/`CANON-17` (Bawden, Laudon -- zero OL hits even on
+  broad q= search; per-title outcomes in the manifest). Legacy
+  sequential ISBNs are NOT carried into the dataset.
+- Decision D-S4a-1 (canonical categories): seed.BOOKS legacy
+  categories outside the taxonomy are remapped once (Set Theory/
+  Proofs -> Mathematics; Databases/Algorithms/Networks/OS/Data
+  Science -> Computer Science; Information Systems -> Information
+  Science; Software Engineering/Python -> Programming & Software
+  Development; Statistics -> Statistics & Probability; Study
+  Skills -> Study Skills & Learning; Writing -> Writing &
+  Communication). Titles/authors unchanged; ids stay 1-40 by order
+  when S4b wires the file. Table in the fetcher.
+- Decision D-S4a-2 (canonical provenance): `source=canonical`
+  with the verified OL work key as `source_id` (S1 validator
+  allows either; the work key keeps every canonical record
+  re-derivable). `CANON-<nn>` only where no OL work matched.
+- Decision D-S4a-3 (Gutenberg ranking): CSV has no downloads, so
+  ranking is download_count where Gutendex popular-page enrichment
+  matched (508 of 63,110 kept texts -- the popular head), else
+  authored/subject-rich/Text# fallback. ISBN-bearing OL rank
+  precedes PG in selection (ISBN-share gate), which is why the
+  final PG share is 349 records despite a 63k PG candidate pool;
+  PG concentrates where OL is thin (see the manifest's
+  per-category source counts).
+- Decision D-S4a-4 (validator canonical handling): no seed_data
+  change. The S1 validator rejects records duplicating a canonical
+  book, so check.py validates the whole file with `canonical=()`
+  and asserts canonical-first-40 identity plus tail exclusion
+  separately. Corrupted-copy sub-assertions (duplicated last
+  record, truncated to 1000) must produce validator errors.
+- Decision D-S4a-5 (cache): raw responses cache under
+  `.fetch-cache/` (added to .gitignore); nothing raw is committed.
+- Decision D-S4a-6 (sol-loop round 1 fixes): PG fallback ranking
+  sign/order corrected (subject-rich first, numeric Text#
+  tie-break); PG author cleaning strips lifedate/parenthetical
+  tokens per comma-part (open-ended years, BCE ranges, `ca.`);
+  OL candidates with no language evidence (subjects-endpoint-only)
+  are excluded in finalize; the fetcher now runs the S1 validator
+  over the assembled dataset BEFORE writing either output and
+  withholds both on failure (merge loop gained a cycle guard);
+  booster rounds page deeper (offsets vary per round) instead of
+  repeating cached URLs; per-category Gutenberg yields are counted
+  and recorded (`pg_query_yields`); the bare `art` subject needle
+  matches whole tokens only. Dataset regenerated from cache after
+  the fixes; numbers above are post-fix.
+- Measured numbers (Python 3.12.10, this worktree): base
+  `check.py` 236/236; after PR-S4a `check.py` 237/237. Fetch:
+  first run wall 3034.5s (516 HTTP requests, 9 retries, Gutendex
+  13/16 pages); canonical-matcher re-run from cache wall 398.6s
+  (558 cache hits, 6 requests); post-sol-loop regeneration wall
+  335.2s (72 requests, 546 cache hits) -- manifest records the
+  final run that produced the committed file. Independent audit
+  recount agrees with the validator (0 errors; 10,000 lines, 102
+  categories, ISBN 95.65%, sources canonical 40 / OL 9,611 /
+  PG 349, anonymous 8). Live probe (throwaway LIBDESK_DBs, ports
+  5195/5196, base tree vs this tree): catalog loads identical on
+  both (40/40 titles), browser console 0 errors; screenshots
+  `screenshots/upgrade/scale-s4a-before-catalog.png` and
+  `scale-s4a-after-catalog.png` (identical -- data-only PR, zero
+  behavior change). Lines: dataset exempt; fetcher script 1,327
+  lines total (~440 lines of per-category query + mapping data
+  tables; ~790 lines of fetch/filter/map/select logic including
+  comments) + check.py +99 -- mapping logic over the ~250 gate,
+  reported honestly per the S4a brief; no app/seed behavior lines
+  changed (app.py, seed.py, seed_data.py untouched).
