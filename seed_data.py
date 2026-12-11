@@ -479,10 +479,15 @@ def validate_seed_books(records, *, canonical=(), categories=CATEGORIES,
                 errors.append(f"{label}: GUT source_id with source {source!r}")
             if ol and source not in ("open_library", "canonical"):
                 errors.append(f"{label}: OL source_id with source {source!r}")
-            if source_id in seen_source_ids:
+            # Normalize the dedupe key: "OL3W" and "/works/OL3W" are
+            # the same work (sol-loop S2-1).
+            sid_key = source_id.strip()
+            if sid_key.startswith("/works/"):
+                sid_key = sid_key[len("/works/"):]
+            if sid_key in seen_source_ids:
                 errors.append(f"{label}: duplicate source_id {source_id!r}")
             else:
-                seen_source_ids[source_id] = idx
+                seen_source_ids[sid_key] = idx
         raw_isbn = rec.get("isbn13") if isinstance(rec, dict) else None
         if raw_isbn is not None:
             isbn_holders += 1

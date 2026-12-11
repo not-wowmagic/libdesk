@@ -9497,6 +9497,9 @@ def main() -> int:
                     {"title": "Fixture Two", "author": "Roe, Richard",
                      "category": "Logic", "isbn13": None,
                      "source": "open_library", "source_id": "OL3W"},
+                    {"title": "Fixture Three", "author": "Smith, John",
+                     "category": "Logic", "isbn13": None,
+                     "source": "open_library", "source_id": "/works/OL3W"},
                 ],
                 min_per_category=1, max_share=1.0, min_categories=1,
             )
@@ -9519,6 +9522,7 @@ def main() -> int:
                 and any("canonical" in e for e in comma_dup)
                 and any("empty" in e for e in empty_errors)
                 and any("duplicate source_id" in e for e in dup_source)
+                and any("record 3: duplicate source_id" in e for e in dup_source)
             )
             return ok, (
                 f"valid_errors={valid} isbn10_normalizes={isbn10_ok} "
