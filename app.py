@@ -1304,8 +1304,9 @@ def create_portal_account(member_id: int):
     password = request.form.get("password") or ""
     confirm = request.form.get("confirm_password") or ""
 
-    if _portal_account(db, member_id) is not None:
-        return _portal_refused(member_id, f"Create refused: {member['name']} already has a portal account.", username=username)
+    existing = _portal_account(db, member_id)
+    if existing is not None:
+        return _portal_refused(member_id, f"Create refused: {member['name']} already has a portal account ({existing['username']}); '{username}' was not created.", username=username)
     if not username:
         return _portal_refused(member_id, "Create refused: a username is required.", "username", username)
     if len(username) > MAX_PORTAL_USERNAME_LENGTH:
@@ -1323,6 +1324,19 @@ def create_portal_account(member_id: int):
         return _portal_refused(member_id, "Create refused: the passwords do not match.", "confirm_password", username)
 
     try:
+        # Re-check inside the write transaction (add_book pattern):
+        # users.member_id has no uniqueness, so without this two
+        # concurrent creates could both link accounts to one member.
+        db.execute("BEGIN IMMEDIATE")
+        linked_now = _portal_account(db, member_id)
+        taken_now = db.execute(
+            "SELECT id FROM users WHERE username = ? COLLATE NOCASE", (username,)
+        ).fetchone()
+        if linked_now is not None or taken_now is not None:
+            db.execute("ROLLBACK")
+            if linked_now is not None:
+                return _portal_refused(member_id, f"Create refused: {member['name']} already has a portal account ({linked_now['username']}); '{username}' was not created.", username=username)
+            return _portal_refused(member_id, "Create refused: that username is already taken.", "username", username)
         db.execute(
             "INSERT INTO users (username, password_hash, role, member_id, "
             "display_name) VALUES (?, ?, 'student', ?, ?)",
@@ -1333,8 +1347,13 @@ def create_portal_account(member_id: int):
                 member["name"],
             ),
         )
+        db.execute("COMMIT")
     except sqlite3.IntegrityError:
+        db.execute("ROLLBACK")
         return _portal_refused(member_id, "Create refused: that username is already taken.", "username", username)
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        return _portal_refused(member_id, "Create refused: the database rejected the record.", "username", username)
 
     flash(f"Portal account created for {member['name']} ({username}). They can sign in with the temporary password now.", "success")
     return redirect(url_for("member_detail", member_id=member_id))

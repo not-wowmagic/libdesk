@@ -813,22 +813,54 @@ def main() -> int:
                         "csrf_token": token,
                     },
                 )
+                linked_text = linked.get_data(as_text=True)
+                bad_name = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "",
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
+                spaced = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "bad name",
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
+                long_name = lib.post(
+                    "/members/3/portal/create",
+                    data={
+                        "username": "x" * 65,
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token,
+                    },
+                )
                 ok = (
                     "already taken" in dup_text
                     and 'value="BENJIE.CRUZ"' in dup_text
                     and dup_pw not in dup_text
-                    and "already has a portal account"
-                    in linked.get_data(as_text=True)
+                    and "already has a portal account" in linked_text
+                    and "someoneelse" in linked_text
                     and "at least 12" in short_text
                     and 'value="carla.d"' in short_text
                     and PORTAL_SHORT_PW not in short_text
                     and "do not match" in mismatch.get_data(as_text=True)
+                    and "username is required" in bad_name.get_data(as_text=True)
+                    and "cannot contain spaces" in spaced.get_data(as_text=True)
+                    and "at most 64" in long_name.get_data(as_text=True)
                     and _portal_row(3) is None
                 )
                 return ok, (
-                    "duplicate (case-insensitive), already-linked, short and "
-                    "mismatched creates refused; username preserved, typed "
-                    "passwords absent from refusal pages, no account created"
+                    "duplicate (case-insensitive), already-linked (attempted "
+                    "username named in refusal), empty/spaced/over-64 username, "
+                    "short and mismatched creates refused; username preserved, "
+                    "typed passwords absent from refusal pages, none created"
                 )
             finally:
                 app_module.app.config["TESTING"] = True
@@ -949,6 +981,10 @@ def main() -> int:
                 # Evidence for skipping link UI: the only unlinked seeded
                 # user is the librarian; no unlinked student account exists
                 # to link (remove deletes the row, it never unlinks).
+                # Precondition: seeded entry points create member 1 before
+                # the support schema, so the seeded student starts linked;
+                # a database seeded without member 1 would leave it
+                # unlinked with no UI remedy — accepted on this branch.
                 evidence_ok = unlinked_roles == ["librarian"]
                 conn.execute(
                     "INSERT INTO users (username, password_hash, role, "
@@ -962,13 +998,31 @@ def main() -> int:
                     ),
                 )
                 lib = _portal_lib_client()
-                token3 = _portal_token(lib, "/members/3")
+                # Token from a student-account page: the librarian-linked
+                # member 3 card renders no forms (asserted below).
+                token3 = _portal_token(lib, "/members/1")
+                page3_text = lib.get("/members/3").get_data(as_text=True)
+                ui_ok = (
+                    "Reset temporary password" not in page3_text
+                    and "Remove portal account" not in page3_text
+                    and "not changed from a member record" in page3_text
+                )
                 librarian_try = lib.post(
                     "/members/3/portal/remove", data={"csrf_token": token3}
+                )
+                librarian_reset = lib.post(
+                    "/members/3/portal/reset",
+                    data={
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                        "csrf_token": token3,
+                    },
                 )
                 librarian_ok = (
                     "librarian accounts are not removed"
                     in librarian_try.get_data(as_text=True)
+                    and "student portal accounts only"
+                    in librarian_reset.get_data(as_text=True)
                     and _portal_row(3)["username"] == "librarian2"
                 )
                 conn.execute("DELETE FROM users WHERE username = 'librarian2'")
@@ -978,7 +1032,7 @@ def main() -> int:
                 librarian_count = conn.execute(
                     "SELECT COUNT(*) FROM users WHERE role = 'librarian'"
                 ).fetchone()[0]
-                token4 = _portal_token(lib, "/members/4")
+                token4 = _portal_token(lib, "/members/1")
                 self_try = lib.post(
                     "/members/4/portal/remove", data={"csrf_token": token4}
                 )
@@ -992,12 +1046,18 @@ def main() -> int:
                 conn.execute(
                     "UPDATE users SET member_id = NULL WHERE username = 'librarian'"
                 )
-                ok = evidence_ok and librarian_ok and self_ok and librarian_count == 1
+                ok = (
+                    evidence_ok
+                    and ui_ok
+                    and librarian_ok
+                    and self_ok
+                    and librarian_count == 1
+                )
                 return ok, (
                     f"unlinked seeded roles={unlinked_roles} (no unlinked "
-                    f"student to link); librarian-role removal refused; "
-                    f"sole librarian (count={librarian_count}) self-removal "
-                    f"refused and account remains"
+                    f"student to link); librarian card shows no reset/remove "
+                    f"forms and direct POSTs are refused; sole librarian "
+                    f"(count={librarian_count}) self-removal refused, remains"
                 )
             finally:
                 app_module.app.config["TESTING"] = True
@@ -1016,16 +1076,25 @@ def main() -> int:
                         "confirm_password": "valid-fixture-12",
                     },
                 )
+                reset = lib.post(
+                    "/members/1/portal/reset",
+                    data={
+                        "password": "valid-fixture-12",
+                        "confirm_password": "valid-fixture-12",
+                    },
+                )
                 remove = lib.post("/members/1/portal/remove", data={})
                 ok = (
                     create.status_code == 400
+                    and reset.status_code == 400
                     and remove.status_code == 400
                     and _portal_row(3) is None
                     and _portal_row(1) is not None
                 )
                 return ok, (
                     f"tokenless create={create.status_code}, "
-                    f"remove={remove.status_code}; no account created or removed"
+                    f"reset={reset.status_code}, remove={remove.status_code}; "
+                    f"no account created, reset, or removed"
                 )
             finally:
                 app_module.app.config["TESTING"] = True

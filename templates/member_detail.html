@@ -112,6 +112,7 @@
     <p class="form-note">Signed in as <span class="mono">{{ account.username }}</span>
       ({{ "Student" if account.role == "student" else "Librarian" }}).</p>
 
+    {% if account.role == "student" %}
     <form class="stack-form" method="post"
           action="{{ url_for('reset_portal_password', member_id=member.id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -147,6 +148,9 @@
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button class="btn secondary" type="submit">{{ icon("trash") }} Remove portal account</button>
     </form>
+    {% else %}
+    <p class="form-note">This surface manages student portal accounts only; librarian accounts are not changed from a member record.</p>
+    {% endif %}
   {% else %}
     <p class="form-note" id="portal-password-hint">
       This member has no portal account yet. Create one with a username and a
