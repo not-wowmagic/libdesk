@@ -4086,7 +4086,11 @@ def main() -> int:
 
         def test_seed_honors_libdesk_db():
             target = Path(temp_dir) / "seedprobe" / "seeded.db"
+            # CLI default profile is FULL (Decision 2); pin it by
+            # removing any inherited override so the expectation does
+            # not depend on the caller's environment.
             env = dict(os.environ, LIBDESK_DB=str(target))
+            env.pop(seed_data.PROFILE_ENV, None)
             result = subprocess.run(
                 [sys.executable, "seed.py"],
                 cwd=Path(__file__).resolve().parent,
@@ -4103,10 +4107,16 @@ def main() -> int:
                 copies = probe.execute("SELECT COUNT(*) FROM copies").fetchone()[0]
             finally:
                 probe.close()
+            file_books = sum(
+                1 for line in (
+                    Path(__file__).resolve().parent / "seed_books.jsonl"
+                ).read_text(encoding="utf-8").splitlines() if line.strip()
+            )
             return (
-                books == seed_data.SMALL.books_target
-                and copies == seed_data.SMALL.copies_target,
-                f"LIBDESK_DB target rebuilt in temp dir: books={books}, copies={copies}",
+                books == file_books == seed_data.FULL.books_target
+                and 2.2 <= copies / books <= 2.4,
+                f"LIBDESK_DB target rebuilt in temp dir (CLI default "
+                f"FULL): books={books}, copies={copies}",
             )
 
         # ------------------------------------------------------------------
@@ -9773,8 +9783,9 @@ def main() -> int:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
-            # FULL in PR-S1: canonical core only, warning even with
-            # verbose=False (sol-loop S1-3), never silent.
+            # FULL in PR-S4b: catalog + generated copies wired, the
+            # rest canonical-only, warning even with verbose=False
+            # (sol-loop S1-3) -- never silent.
             import contextlib as _contextlib
 
             full_err = io.StringIO()
@@ -9791,12 +9802,20 @@ def main() -> int:
                 ).fetchone()[0]
             finally:
                 full_probe.close()
-            full_warned = "canonical core only" in full_err.getvalue()
+            full_warn_text = full_err.getvalue()
+            full_warned = (
+                "generated copies are wired" in full_warn_text
+                and "canonical-only until PR-S5/PR-S6" in full_warn_text
+                and "canonical core only" not in full_warn_text
+            )
+            full_file_books = len(seed_data.load_seed_books(
+                Path(__file__).resolve().parent / "seed_books.jsonl"
+            ))
             ok = (
                 unset is seed_data.FULL
                 and small_env is seed_data.SMALL
                 and full_warned
-                and full_books == seed_data.SMALL.books_target
+                and full_books == full_file_books == seed_data.FULL.books_target
                 and explicit_wins is seed_data.FULL
                 and bogus_rejected
                 and entrypoints_small
@@ -9808,7 +9827,7 @@ def main() -> int:
                 f"explicit={explicit_wins.name} bogus_rejected={bogus_rejected} "
                 f"entrypoints_small={entrypoints_small} "
                 f"nondev_users={nondev_users} nondev_books={nondev_books} "
-                f"full_unwired_books={full_books} full_warned={full_warned}"
+                f"full_books={full_books} full_warned={full_warned}"
             )
 
         def test_s1_pools_generators_constants():
@@ -11059,8 +11078,8 @@ def main() -> int:
                     "DELETE FROM users WHERE username = 'newadmin'"
                 )
                 ok = (
-                    SCHEMA_VERSION == 4
-                    and version == 4
+                    SCHEMA_VERSION == 5
+                    and version == SCHEMA_VERSION
                     and after == before
                     and "'admin'" in users_sql
                     and roles == ["librarian", "student"]
@@ -11070,7 +11089,7 @@ def main() -> int:
                     and _v3_snapshot(conn_v) == before
                 )
                 roundtrip_detail = (
-                    f"version 3->4={version}; all {len(_V3_TABLES)} "
+                    f"version 3->5={version}; all {len(_V3_TABLES)} "
                     f"tables byte-identical={after == before}; roles="
                     f"{roles}; hashes_verify={old_hashes_ok}; "
                     f"admin_insert_ok={admin_roles == 1}; "
@@ -11115,7 +11134,7 @@ def main() -> int:
                 ensure_support_schema(conn_bad)
                 recovered = (
                     conn_bad.execute("PRAGMA user_version").fetchone()[0]
-                    == 4
+                    == SCHEMA_VERSION
                     and conn_bad.execute(
                         "SELECT username, role, password_hash FROM users"
                     ).fetchall()
@@ -12124,6 +12143,581 @@ def main() -> int:
         if _staff:
             app_module.app.config["DB_PATH"] = _staff["saved_path"]
             _staff["conn"].close()
+
+        # ------------------------------------------------------------------
+        # PR-S4b: FULL catalog wired from seed_books.jsonl (canonical 40
+        # first, generated copies after the canonical 90), Decision 10
+        # books/copies indexes at migration v5. One FULL DB is built
+        # once (_full_setup) and reused by every record below. Expected
+        # counts are recomputed here from the JSONL file (parsed line
+        # by line) and the distribution tables -- the seed helpers
+        # (generated_copy_count/status) are never called by this section.
+        # ------------------------------------------------------------------
+        _full = {}
+
+        def _full_setup():
+            if _full:
+                return _full
+            import contextlib as _contextlib
+            import time as _time
+
+            full_path = Path(temp_dir) / "s4b-full.db"
+            os.environ["LIBDESK_DEV"] = "1"
+            warn = io.StringIO()
+            started = _time.perf_counter()
+            with _contextlib.redirect_stderr(warn):
+                seed.seed_database(
+                    full_path, today=date(2026, 1, 15), verbose=False,
+                    scale=seed_data.FULL,
+                )
+            secs = _time.perf_counter() - started
+            conn_f = sqlite3.connect(full_path)
+            conn_f.row_factory = sqlite3.Row
+            import json as _json
+
+            records = [
+                _json.loads(line)
+                for line in (
+                    Path(__file__).resolve().parent / "seed_books.jsonl"
+                ).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            _full.update(
+                path=full_path, conn=conn_f, secs=secs,
+                warn=warn.getvalue(), records=records,
+            )
+            return _full
+
+        def _s4b_bucket(spec, ident, modulus):
+            import hashlib as _hashlib
+
+            payload = (
+                f"libdesk-{spec}:{seed_data.SEED_RNG_SEED}:{ident}"
+            ).encode("utf-8")
+            return int.from_bytes(
+                _hashlib.sha256(payload).digest()[:8]
+            ) % modulus
+
+        def _s4b_expected_generated():
+            """Independent recomputation of generated copy count and
+            status mix from COPY_COUNT_WEIGHTS / COPY_LIFECYCLE_SHARES."""
+            if "expected_gen" not in _full:
+                weights = seed_data.COPY_COUNT_WEIGHTS
+                total = 0
+                status_counts = {}
+                copy_seq = 90  # canonical copies are ids 1..90
+                for book_id in range(41, len(_full["records"]) + 1):
+                    bucket = _s4b_bucket("s4b-copies", book_id, 100)
+                    edge = 0
+                    count_for_book = max(weights)
+                    for n in sorted(weights):
+                        edge += weights[n]
+                        if bucket < edge:
+                            count_for_book = n
+                            break
+                    for _ in range(count_for_book):
+                        copy_seq += 1
+                        total += 1
+                        s_bucket = _s4b_bucket("s4b-status", copy_seq, 1000)
+                        edge = 0
+                        status = "available"
+                        for st, share in seed_data.COPY_LIFECYCLE_SHARES.items():
+                            edge += round(share * 1000)
+                            if s_bucket < edge:
+                                status = st
+                                break
+                        status_counts[status] = status_counts.get(status, 0) + 1
+                _full.update(expected_gen=total, expected_status=status_counts)
+            return _full["expected_gen"], _full["expected_status"]
+
+        def _full_login_client():
+            s = _full_setup()
+            saved = app_module.app.config.get("DB_PATH")
+            app_module.app.config["DB_PATH"] = str(s["path"])
+            c = app_module.app.test_client()
+            login_with_csrf(c, "librarian", "library123")
+            return c, saved
+
+        def test_s4b_full_counts_and_timing():
+            import platform as _platform
+            import sys as _sys
+
+            s = _full_setup()
+            conn_f, records = s["conn"], s["records"]
+            expected_gen, _exp_status = _s4b_expected_generated()
+            db_rows = conn_f.execute(
+                "SELECT id, title, author, isbn, category FROM books "
+                "ORDER BY id"
+            ).fetchall()
+            file_rows = [
+                (
+                    i, r["title"], r["author"],
+                    r["isbn13"] if r["isbn13"] is not None else r["source_id"],
+                    r["category"],
+                )
+                for i, r in enumerate(records, start=1)
+            ]
+            db_copies = conn_f.execute(
+                "SELECT COUNT(*) FROM copies"
+            ).fetchone()[0]
+            db_categories = {
+                row[0] for row in conn_f.execute(
+                    "SELECT DISTINCT category FROM books"
+                )
+            }
+            file_categories = {r["category"] for r in records}
+            spots = {
+                bid: tuple(db_rows[bid - 1]) for bid in (41, 5000, 10000)
+            }
+            ok = (
+                [tuple(r) for r in db_rows] == file_rows
+                and db_categories == file_categories
+                and db_copies == 90 + expected_gen
+                and 2.2 <= db_copies / len(records) <= 2.4
+                and s["secs"] < 120
+                and "generated copies are wired" in s["warn"]
+                and "canonical-only until PR-S5/PR-S6" in s["warn"]
+            )
+            return ok, (
+                f"books={len(db_rows)} (file={len(records)}) "
+                f"categories={len(db_categories)} copies={db_copies} "
+                f"(canonical 90 + generated {expected_gen}) "
+                f"ratio={db_copies / len(records):.4f} "
+                f"seed_secs={s['secs']:.2f} "
+                f"machine={_platform.node() or 'unknown'} "
+                f"python={_sys.version.split()[0]}; spots={spots}; "
+                f"warning_precise=True"
+            )
+
+        def test_s4b_generated_statuses_and_stamps():
+            s = _full_setup()
+            conn_f = s["conn"]
+            _exp_gen, expected_status = _s4b_expected_generated()
+            gen_status = dict(conn_f.execute(
+                "SELECT status, COUNT(*) FROM copies WHERE id > 90 "
+                "GROUP BY status"
+            ).fetchall())
+            total_gen = sum(gen_status.values())
+            shares = {
+                k: v / total_gen for k, v in gen_status.items()
+            }
+            bands_ok = (
+                0.024 <= shares.get("damaged", 0) <= 0.036
+                and 0.015 <= shares.get("lost", 0) <= 0.025
+                and 0.024 <= shares.get("withdrawn", 0) <= 0.036
+                and 0.90 <= shares.get("available", 0) <= 0.945
+            )
+            staff_set = ["librarian"] + [
+                f"librarian{i:02d}" for i in range(2, 26)
+            ]
+            placeholders = ", ".join("?" for _ in staff_set)
+            bad_stamps = conn_f.execute(
+                "SELECT COUNT(*) FROM copies WHERE id > 90 AND ("
+                " (status IN ('damaged', 'lost', 'withdrawn') AND ("
+                "   status_changed_on IS NULL OR status_changed_on <> ?"
+                f"  OR status_changed_by NOT IN ({placeholders})))"
+                " OR (status = 'available' AND ("
+                "   status_changed_on IS NOT NULL"
+                "   OR status_changed_by IS NOT NULL)))",
+                ("2026-01-15", *staff_set),
+            ).fetchone()[0]
+            canonical_status = dict(conn_f.execute(
+                "SELECT status, COUNT(*) FROM copies WHERE id <= 90 "
+                "GROUP BY status"
+            ).fetchall())
+            canonical_stamps = conn_f.execute(
+                "SELECT COUNT(*) FROM copies WHERE id <= 90 AND ("
+                "status_changed_on IS NOT NULL "
+                "OR status_changed_by IS NOT NULL)"
+            ).fetchone()[0]
+            ok = (
+                gen_status == expected_status
+                and bands_ok
+                and not ({"on_loan", "held"} & set(gen_status))
+                and bad_stamps == 0
+                and canonical_status == {"available": 62, "on_loan": 28}
+                and canonical_stamps == 0
+            )
+            share_text = ", ".join(
+                f"{k}={shares.get(k, 0):.2%}" for k in
+                ("available", "damaged", "lost", "withdrawn")
+            )
+            return ok, (
+                f"generated={total_gen} shares[{share_text}] "
+                f"(bands damaged 2.4-3.6% lost 1.5-2.5% withdrawn "
+                f"2.4-3.6% available 90-94.5%); exact_status_match="
+                f"{gen_status == expected_status} gen_status={gen_status}; "
+                f"bad_stamps={bad_stamps} staff_set={len(staff_set)} "
+                f"canonical={canonical_status} canonical_stamps="
+                f"{canonical_stamps}"
+            )
+
+        def test_s4b_catalog_probes():
+            import time as _time
+            from urllib.parse import quote_plus as _quote
+
+            s = _full_setup()
+            conn_f, records = s["conn"], s["records"]
+            timings = {}
+            checks = {}
+            c, saved = _full_login_client()
+            try:
+                def _get(label, path):
+                    started = _time.perf_counter()
+                    resp = c.get(path)
+                    timings[label] = _time.perf_counter() - started
+                    return resp
+
+                def _totals(text):
+                    m = re.search(r"(\d+) of (\d+) titles", text)
+                    return (
+                        (int(m.group(1)), int(m.group(2))) if m else (None, None)
+                    )
+
+                frag_title = " ".join(records[4999]["title"].split()[2:4])
+                sql_title = conn_f.execute(
+                    "SELECT COUNT(*) FROM books WHERE title LIKE ?",
+                    (f"%{frag_title}%",),
+                ).fetchone()[0]
+                r = _get("title", f"/catalog?q={_quote(frag_title)}")
+                checks["title"] = (
+                    r.status_code == 200
+                    and _totals(r.get_data(as_text=True)) == (sql_title, len(records))
+                    and timings["title"] < 2
+                )
+                frag_author = " ".join(records[4999]["author"].split()[-2:])
+                sql_author = conn_f.execute(
+                    "SELECT COUNT(*) FROM books WHERE author LIKE ?",
+                    (f"%{frag_author}%",),
+                ).fetchone()[0]
+                r = _get("author", f"/catalog?q={_quote(frag_author)}")
+                checks["author"] = (
+                    r.status_code == 200
+                    and _totals(r.get_data(as_text=True)) == (sql_author, len(records))
+                    and timings["author"] < 2
+                )
+                category = "Computer Science"
+                sql_category = sum(
+                    1 for rec in records if rec["category"] == category
+                )
+                r = _get(
+                    "category", f"/catalog?category={_quote(category)}"
+                )
+                checks["category"] = (
+                    r.status_code == 200
+                    and _totals(r.get_data(as_text=True))
+                    == (sql_category, len(records))
+                    and timings["category"] < 2
+                )
+                expected_ids = [
+                    row[0] for row in conn_f.execute(
+                        "SELECT id FROM books WHERE category = ? "
+                        "ORDER BY title COLLATE NOCASE, id",
+                        (category,),
+                    )
+                ]
+                page_total = -(-len(expected_ids) // 15)
+                seen, sizes = [], []
+                for page in range(1, page_total + 1):
+                    r = _get(
+                        f"catpage{page}",
+                        f"/catalog?category={_quote(category)}&page={page}",
+                    )
+                    ids = list(dict.fromkeys(
+                        int(x) for x in re.findall(
+                            r'href="/catalog/(\d+)"',
+                            r.get_data(as_text=True),
+                        )
+                    ))
+                    sizes.append(len(ids))
+                    seen.extend(ids)
+                last_size = len(expected_ids) - 15 * (page_total - 1)
+                checks["pagination"] = (
+                    sizes == [15] * (page_total - 1) + [last_size]
+                    and seen == expected_ids
+                    and len(set(seen)) == len(seen)
+                )
+                deep_page = -(-len(records) // 15)
+                r = _get("deep", f"/catalog?page={deep_page}")
+                deep_ids = list(dict.fromkeys(
+                    int(x) for x in re.findall(
+                        r'href="/catalog/(\d+)"', r.get_data(as_text=True)
+                    )
+                ))
+                checks["deep_page"] = (
+                    r.status_code == 200
+                    and len(deep_ids) == len(records) - 15 * (deep_page - 1)
+                    and _totals(r.get_data(as_text=True))
+                    == (len(records), len(records))
+                    and timings["deep"] < 2
+                )
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            detail_timings = ", ".join(
+                f"{k}={v:.2f}s" for k, v in timings.items()
+                if not k.startswith("catpage")
+            )
+            return all(checks.values()), (
+                f"checks={checks}; title_frag={frag_title!r} "
+                f"sql={sql_title}; author_frag={frag_author!r} "
+                f"sql={sql_author}; category={category} sql={sql_category} "
+                f"pages={page_total} sizes={sizes}; deep_page={deep_page}; "
+                f"timings[{detail_timings}] (each <2s)"
+            )
+
+        def test_s4b_book_detail_arithmetic():
+            import time as _time
+
+            s = _full_setup()
+            conn_f, records = s["conn"], s["records"]
+            details = []
+            ok_all = True
+            c, saved = _full_login_client()
+            try:
+                for bid in (41, 5000, 10000):
+                    counts = dict(conn_f.execute(
+                        "SELECT status, COUNT(*) FROM copies "
+                        "WHERE book_id = ? GROUP BY status",
+                        (bid,),
+                    ).fetchall())
+                    owned = sum(counts.values())
+                    available = counts.get("available", 0)
+                    on_loan = counts.get("on_loan", 0)
+                    unavailable = sum(
+                        counts.get(st, 0) for st in
+                        ("damaged", "lost", "withdrawn", "held")
+                    )
+                    started = _time.perf_counter()
+                    resp = c.get(f"/catalog/{bid}")
+                    secs = _time.perf_counter() - started
+                    page_text = resp.get_data(as_text=True)
+                    shown_owned = re.search(
+                        r"Total copies</dt><dd>(\d+)</dd>", page_text
+                    )
+                    shown_available = re.search(
+                        r"Available now</dt><dd>(\d+)</dd>", page_text
+                    )
+                    arith_ok = (
+                        owned - on_loan - unavailable == available
+                        and shown_owned is not None
+                        and int(shown_owned.group(1)) == owned
+                        and shown_available is not None
+                        and int(shown_available.group(1)) == available
+                        and resp.status_code == 200
+                        and records[bid - 1]["title"] in page_text
+                        and secs < 2
+                    )
+                    ok_all = ok_all and arith_ok
+                    details.append(
+                        f"book{bid}: owned={owned} on_loan={on_loan} "
+                        f"unavailable={unavailable} available={available} "
+                        f"arith={arith_ok} secs={secs:.2f}"
+                    )
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            return ok_all, "; ".join(details)
+
+        def test_s4b_query_plans():
+            s = _full_setup()
+            conn_f, records = s["conn"], s["records"]
+            probes = {
+                "category_eq": (
+                    "SELECT id FROM books WHERE category = ?",
+                    (records[40]["category"],), "idx_books_category",
+                ),
+                "author_eq": (
+                    "SELECT id FROM books WHERE author = ?",
+                    (records[4999]["author"],), "idx_books_author",
+                ),
+                "copies_status": (
+                    "SELECT id FROM copies WHERE status = ?",
+                    ("damaged",), "idx_copies_status",
+                ),
+                "copies_book_status": (
+                    "SELECT id FROM copies WHERE book_id = ? AND status = ?",
+                    (41, "available"), "idx_copies_book_id_status",
+                ),
+                "catalog_category_join": (
+                    "SELECT b.id, COUNT(c.id) FROM books b "
+                    "LEFT JOIN copies c ON c.book_id = b.id "
+                    "WHERE b.category = ? GROUP BY b.id",
+                    (records[40]["category"],), "idx_books_category",
+                ),
+            }
+            plans, ok = {}, True
+            for label, (sql, params, index_name) in probes.items():
+                text = " | ".join(
+                    str(tuple(row)) for row in conn_f.execute(
+                        "EXPLAIN QUERY PLAN " + sql, params
+                    )
+                )
+                plans[label] = text
+                ok = ok and index_name in text
+            # Contains-LIKE cannot use a btree index: recorded honestly
+            # as a scan, never claimed as index-backed.
+            title_plan = " | ".join(
+                str(tuple(row)) for row in conn_f.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM books "
+                    "WHERE title LIKE ?",
+                    ("%Computer Design%",),
+                )
+            )
+            ok = ok and "SCAN books" in title_plan
+            return ok, (
+                f"index-backed: {sorted(probes)}; plans={plans}; "
+                f"title_contains_like={title_plan} (SCAN by design)"
+            )
+
+        def test_s4b_migration_v5_and_indexes():
+            from support import SCHEMA_VERSION
+
+            new_indexes = {
+                "idx_books_category", "idx_books_author",
+                "idx_copies_status", "idx_copies_book_id_status",
+            }
+            conn_v = _make_v3_fixture("s4b-v4.db")
+            try:
+                ensure_support_schema(conn_v)  # real v3 -> v5 state
+                for name in sorted(new_indexes):
+                    conn_v.execute(f"DROP INDEX {name}")
+                conn_v.execute("PRAGMA user_version = 4")
+                before = _v3_snapshot(conn_v)
+                ensure_support_schema(conn_v)  # only step 5 runs
+                after = _v3_snapshot(conn_v)
+                version = conn_v.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                migrated_indexes = {
+                    row[0] for row in conn_v.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' "
+                        "AND tbl_name IN ('books', 'copies')"
+                    )
+                }
+                migration_ok = (
+                    version == 5 == SCHEMA_VERSION
+                    and before == after
+                    and new_indexes <= migrated_indexes
+                )
+            finally:
+                conn_v.close()
+
+            # Legacy leg (sol-loop S4b-1): a pre-lifecycle copies table
+            # is rebuilt by _ensure_copy_lifecycle_statuses during the
+            # same ensure call that applies v5 -- the rebuild must not
+            # silently drop the new copies indexes.
+            legacy = sqlite3.connect(":memory:", isolation_level=None)
+            try:
+                legacy.executescript(
+                    """
+                    CREATE TABLE books (id INTEGER PRIMARY KEY,
+                        title TEXT NOT NULL, author TEXT NOT NULL,
+                        isbn TEXT NOT NULL UNIQUE, category TEXT NOT NULL);
+                    CREATE TABLE copies (id INTEGER PRIMARY KEY,
+                        book_id INTEGER NOT NULL REFERENCES books(id)
+                            ON DELETE CASCADE,
+                        accession_no TEXT NOT NULL UNIQUE,
+                        status TEXT NOT NULL CHECK (status IN
+                            ('available', 'on_loan')));
+                    INSERT INTO books VALUES (1, 'Legacy Title',
+                        'Legacy Author', '978-legacy', 'LegacyCat');
+                    INSERT INTO copies VALUES (1, 1, 'A0001', 'available');
+                    """
+                )
+                ensure_support_schema(legacy)
+                legacy_indexes = {
+                    row[0] for row in legacy.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name IN "
+                        "('books', 'copies')"
+                    )
+                }
+                legacy_version = legacy.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                legacy_row = legacy.execute(
+                    "SELECT id, book_id, accession_no, status "
+                    "FROM copies"
+                ).fetchall()
+                legacy_ok = (
+                    legacy_version == SCHEMA_VERSION
+                    and new_indexes | {"idx_copies_book_id"} <= legacy_indexes
+                    and legacy_row == [(1, 1, "A0001", "available")]
+                )
+            finally:
+                legacy.close()
+
+            def _index_set(path):
+                probe = sqlite3.connect(path)
+                try:
+                    return {
+                        row[0] for row in probe.execute(
+                            "SELECT name FROM sqlite_master "
+                            "WHERE type = 'index' AND tbl_name IN "
+                            "('books', 'copies')"
+                        )
+                    }
+                finally:
+                    probe.close()
+
+            small_path = Path(temp_dir) / "s4b-small.db"
+            seed.seed_database(
+                small_path, today=date(2026, 1, 15), verbose=False,
+                scale=seed_data.SMALL,
+            )
+            expected_indexes = new_indexes | {
+                "idx_copies_book_id",
+                "sqlite_autoindex_books_1",
+                "sqlite_autoindex_copies_1",
+            }
+            small_indexes = _index_set(small_path)
+            full_indexes = _index_set(_full_setup()["path"])
+            # The hand-built v3 fixture never had migration 2's
+            # idx_copies_book_id (its DDL is bare), so the migrated set
+            # is the expected set minus that one pre-existing index;
+            # both fresh seeds carry the full expected set.
+            ok = (
+                migration_ok
+                and legacy_ok
+                and small_indexes == expected_indexes
+                and full_indexes == expected_indexes
+                and migrated_indexes
+                == expected_indexes - {"idx_copies_book_id"}
+            )
+            return ok, (
+                f"v4->v5={version} rows_identical={before == after} "
+                f"legacy_rebuild_ok={legacy_ok} "
+                f"migrated_indexes={sorted(migrated_indexes)} "
+                f"small_fresh={sorted(small_indexes)} "
+                f"full_fresh={sorted(full_indexes)} "
+                f"expected={sorted(expected_indexes)}"
+            )
+
+        run_test(
+            "PR-S4b FULL catalog counts, exact copies, seed timing",
+            test_s4b_full_counts_and_timing,
+        )
+        run_test(
+            "PR-S4b generated copy statuses/stamps, canonical unchanged",
+            test_s4b_generated_statuses_and_stamps,
+        )
+        run_test(
+            "PR-S4b catalog probes at full size (title/author/category/pagination)",
+            test_s4b_catalog_probes,
+        )
+        run_test(
+            "PR-S4b generated-tail book detail arithmetic",
+            test_s4b_book_detail_arithmetic,
+        )
+        run_test(
+            "PR-S4b EXPLAIN QUERY PLAN uses v5 indexes (LIKE scans)",
+            test_s4b_query_plans,
+        )
+        run_test(
+            "PR-S4b migration v5 + fresh SMALL/FULL index sets",
+            test_s4b_migration_v5_and_indexes,
+        )
+        if _full:
+            _full["conn"].close()
 
         conn.close()
 

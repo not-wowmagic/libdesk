@@ -36,7 +36,7 @@ DEFAULT_BOOTSTRAP_DISPLAY_NAME = "Librarian"
 MIN_BOOTSTRAP_PASSWORD_LENGTH = 8
 
 # Bump only by appending a step to MIGRATIONS below.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 class MigrationError(RuntimeError):
@@ -238,6 +238,11 @@ def _ensure_copy_lifecycle_statuses(conn: sqlite3.Connection) -> None:
         "DROP TABLE copies",
         "ALTER TABLE copies_new RENAME TO copies",
         "CREATE INDEX IF NOT EXISTS idx_copies_book_id ON copies(book_id)",
+        # The rebuild replaces copies, so it must also restore the
+        # migration-v5 copies indexes (sol-loop S4b-1).
+        "CREATE INDEX IF NOT EXISTS idx_copies_status ON copies(status)",
+        "CREATE INDEX IF NOT EXISTS idx_copies_book_id_status "
+        "ON copies(book_id, status)",
     )
     # Per-statement, never executescript(): that implicitly COMMITs a
     # caller-owned transaction (seed.py / PR #12's savepoint contract).
@@ -480,11 +485,31 @@ def _migration_4_admin_role(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+# Decision 10, books/copies part (PR-S4b). The same four indexes are
+# in seed.py's fresh SCHEMA_SQL; IF NOT EXISTS makes fresh and existing
+# databases converge. Remaining Decision 10 indexes (loans/holds/
+# fines/users) land in later PRs as their own appended steps.
+BOOK_COPY_INDEX_STATEMENTS = (
+    "CREATE INDEX IF NOT EXISTS idx_books_category ON books(category)",
+    "CREATE INDEX IF NOT EXISTS idx_books_author ON books(author)",
+    "CREATE INDEX IF NOT EXISTS idx_copies_status ON copies(status)",
+    "CREATE INDEX IF NOT EXISTS idx_copies_book_id_status "
+    "ON copies(book_id, status)",
+)
+
+
+def _migration_5_book_copy_indexes(conn: sqlite3.Connection) -> None:
+    """Add the Decision 10 books/copies indexes (4 -> 5), rows untouched."""
+    for statement in BOOK_COPY_INDEX_STATEMENTS:
+        conn.execute(statement)
+
+
 MIGRATIONS = (
     (1, _migration_1_core_tables),
     (2, _migration_2_loans_shape_and_indexes),
     (3, _migration_3_renewal_count),
     (4, _migration_4_admin_role),
+    (5, _migration_5_book_copy_indexes),
 )
 
 
@@ -610,3 +635,8 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
     _run_migrations(conn)
     _ensure_support_defaults(conn)
     _ensure_copy_lifecycle_statuses(conn)
+    # Convergence: a lifecycle rebuild replaces copies, and a DB
+    # already stamped v5 by an earlier build may lack these indexes.
+    # Re-asserting them here (IF NOT EXISTS) heals both cases.
+    for statement in BOOK_COPY_INDEX_STATEMENTS:
+        conn.execute(statement)
