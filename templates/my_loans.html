@@ -21,8 +21,8 @@
       <span class="stat-badge">OPEN</span>
     </div>
     <p class="stat-label">Currently borrowed</p>
-    <p class="stat-value">{{ active_loans|length }}</p>
-    <p class="stat-foot">Items still with you</p>
+    <p class="stat-value">{{ borrow_state.active_loans }}/{{ borrow_state.max_active_loans }}</p>
+    <p class="stat-foot">{% if borrow_state.blocked_reason %}{{ borrow_state.blocked_reason }} — borrowing blocked{% else %}Items still with you{% endif %}</p>
   </article>
   <article class="stat-card">
     <div class="stat-top">

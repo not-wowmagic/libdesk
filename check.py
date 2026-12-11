@@ -13,6 +13,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 import app as app_module
@@ -504,6 +505,15 @@ def main() -> int:
                         AND l.returned_on IS NULL
                         AND c2.book_id = c.book_id
                   )
+                  AND (SELECT COUNT(*) FROM loans al
+                        WHERE al.member_id = m.id
+                          AND al.returned_on IS NULL) < 5
+                  AND NOT EXISTS (
+                      SELECT 1 FROM loans ol
+                      WHERE ol.member_id = m.id
+                        AND ol.returned_on IS NULL
+                        AND ol.due_on < date('now', 'localtime')
+                  )
                 ORDER BY c.id, m.id
                 LIMIT 1
                 """
@@ -631,6 +641,410 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Loan limits (Decision D5): max 5 active loans; no borrowing while
+        # overdue or a fine balance is unpaid. Fixtures use fresh members,
+        # books, and copies on this throwaway DB so seeded rows cannot leak
+        # into a scenario. The fines/holds tables are created here with the
+        # exact PR #28 / PR #27 DDL — this branch itself creates neither.
+        # ------------------------------------------------------------------
+        _limit_seq = [0]
+
+        def _limit_member(tag):
+            cursor = conn.execute(
+                "INSERT INTO members (name, course, year_level) VALUES (?, 'BSIT', 1)",
+                (f"Limit {tag}",),
+            )
+            return cursor.lastrowid
+
+        def _limit_book_copy():
+            _limit_seq[0] += 1
+            n = _limit_seq[0]
+            cursor = conn.execute(
+                "INSERT INTO books (title, author, isbn, category) "
+                "VALUES (?, 'Limit Author', ?, 'Test')",
+                (f"Limit Book {n}", f"978-limit-{n:04d}"),
+            )
+            book_id = cursor.lastrowid
+            cursor = conn.execute(
+                "INSERT INTO copies (book_id, accession_no, status) "
+                "VALUES (?, ?, 'available')",
+                (book_id, f"L{n:04d}"),
+            )
+            return book_id, cursor.lastrowid
+
+        def _limit_loan(member_id, due_on, returned_on=None):
+            _book_id, copy_id = _limit_book_copy()
+            cursor = conn.execute(
+                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (copy_id, member_id, due_on.isoformat(), due_on.isoformat(),
+                 returned_on.isoformat() if returned_on else None),
+            )
+            if returned_on is None:
+                conn.execute(
+                    "UPDATE copies SET status = 'on_loan' WHERE id = ?", (copy_id,)
+                )
+            return cursor.lastrowid, copy_id
+
+        def _limit_borrow(member_id, copy_id, who=None):
+            return (who or client).post(
+                "/borrow",
+                data={"member_id": member_id, "copy_id": copy_id, "days": 14},
+                follow_redirects=True,
+            )
+
+        def _limit_active(member_id):
+            return conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE member_id = ? AND returned_on IS NULL",
+                (member_id,),
+            ).fetchone()[0]
+
+        def _limit_loan_for(copy_id, member_id):
+            return conn.execute(
+                "SELECT id FROM loans WHERE copy_id = ? AND member_id = ? "
+                "AND returned_on IS NULL",
+                (copy_id, member_id),
+            ).fetchone()
+
+        def _limit_copy_status(copy_id):
+            return conn.execute(
+                "SELECT status FROM copies WHERE id = ?", (copy_id,)
+            ).fetchone()[0]
+
+        _today = date.today()
+
+        def test_limit_fifth_borrow_ok_returned_not_counted():
+            member_id = _limit_member("Fifth")
+            for _ in range(3):
+                _limit_loan(member_id, _today - timedelta(days=30),
+                            returned_on=_today - timedelta(days=1))
+            for _ in range(4):
+                _limit_loan(member_id, _today + timedelta(days=14))
+            _book_id, copy_id = _limit_book_copy()
+            response = _limit_borrow(member_id, copy_id)
+            text = response.get_data(as_text=True).lower()
+            fifth_ok = (
+                response.status_code == 200
+                and "borrowed" in text
+                and _limit_loan_for(copy_id, member_id) is not None
+                and _limit_active(member_id) == 5
+                and _limit_copy_status(copy_id) == "on_loan"
+            )
+            _book_id2, copy2_id = _limit_book_copy()
+            sixth = _limit_borrow(member_id, copy2_id)
+            sixth_text = sixth.get_data(as_text=True).lower()
+            sixth_refused = (
+                "limit of 5 active loans" in sixth_text
+                and _limit_loan_for(copy2_id, member_id) is None
+                and _limit_active(member_id) == 5
+            )
+            return fifth_ok and sixth_refused, (
+                f"4 active + 3 returned + borrow=5th ok={fifth_ok}; "
+                f"next borrow refused at cap={sixth_refused}, "
+                f"active={_limit_active(member_id)}"
+            )
+
+        def test_limit_sixth_refused_at_cap():
+            member_id = _limit_member("Capped")
+            for _ in range(5):
+                _limit_loan(member_id, _today + timedelta(days=14))
+            _book_id, copy_id = _limit_book_copy()
+            response = _limit_borrow(member_id, copy_id)
+            text = response.get_data(as_text=True).lower()
+            ok = (
+                response.status_code == 200
+                and "limit of 5 active loans" in text
+                and "refused" in text
+                and _limit_loan_for(copy_id, member_id) is None
+                and _limit_active(member_id) == 5
+                and _limit_copy_status(copy_id) == "available"
+            )
+            return ok, (
+                f"6th borrow at cap: active stayed {_limit_active(member_id)}, "
+                f"copy status={_limit_copy_status(copy_id)}"
+            )
+
+        def test_limit_overdue_by_one_day_blocks():
+            member_id = _limit_member("Overdue")
+            _limit_loan(member_id, _today - timedelta(days=1))
+            _book_id, copy_id = _limit_book_copy()
+            response = _limit_borrow(member_id, copy_id)
+            text = response.get_data(as_text=True).lower()
+            ok = (
+                "overdue" in text
+                and "refused" in text
+                and _limit_loan_for(copy_id, member_id) is None
+                and _limit_active(member_id) == 1
+                and _limit_copy_status(copy_id) == "available"
+            )
+            return ok, f"due yesterday, 1 active: refused={ok}, copy={_limit_copy_status(copy_id)}"
+
+        def test_limit_due_today_does_not_block():
+            member_id = _limit_member("DueToday")
+            _limit_loan(member_id, _today)
+            _book_id, copy_id = _limit_book_copy()
+            response = _limit_borrow(member_id, copy_id)
+            text = response.get_data(as_text=True).lower()
+            due_today_ok = (
+                "borrowed" in text
+                and _limit_loan_for(copy_id, member_id) is not None
+                and _limit_active(member_id) == 2
+            )
+            _limit_loan(member_id, _today - timedelta(days=1))
+            _book_id2, copy2_id = _limit_book_copy()
+            overdue = _limit_borrow(member_id, copy2_id)
+            overdue_text = overdue.get_data(as_text=True).lower()
+            overdue_blocked = (
+                "overdue" in overdue_text
+                and _limit_loan_for(copy2_id, member_id) is None
+            )
+            return due_today_ok and overdue_blocked, (
+                f"due today allows borrow={due_today_ok}; "
+                f"same member blocked once a loan is overdue={overdue_blocked}, "
+                f"active={_limit_active(member_id)}"
+            )
+
+        def test_limit_precedence_copy_on_loan_first():
+            member_id = _limit_member("Prec")
+            for _ in range(5):
+                _limit_loan(member_id, _today + timedelta(days=14))
+            other_id = _limit_member("PrecOther")
+            _loan_id, on_loan_copy = _limit_loan(
+                other_id, _today + timedelta(days=14)
+            )
+            response = _limit_borrow(member_id, on_loan_copy)
+            text = response.get_data(as_text=True).lower()
+            copy_first_ok = (
+                "already on loan" in text
+                and "limit of 5 active loans" not in text
+                and _limit_loan_for(on_loan_copy, member_id) is None
+                and _limit_active(member_id) == 5
+            )
+            _book_id, free_copy = _limit_book_copy()
+            capped = _limit_borrow(member_id, free_copy)
+            capped_text = capped.get_data(as_text=True).lower()
+            cap_ok = (
+                "limit of 5 active loans" in capped_text
+                and _limit_loan_for(free_copy, member_id) is None
+            )
+            return copy_first_ok and cap_ok, (
+                "at-cap member + on-loan copy: copy refusal wins; "
+                f"same member + free copy hits the cap={cap_ok}"
+            )
+
+        def test_limit_other_member_unaffected():
+            capped_id = _limit_member("CapOther")
+            for _ in range(5):
+                _limit_loan(capped_id, _today + timedelta(days=14))
+            other_id = _limit_member("Free")
+            _book_id, copy_id = _limit_book_copy()
+            refused = _limit_borrow(capped_id, copy_id)
+            refused_text = refused.get_data(as_text=True).lower()
+            allowed = _limit_borrow(other_id, copy_id)
+            allowed_text = allowed.get_data(as_text=True).lower()
+            ok = (
+                "limit of 5 active loans" in refused_text
+                and _limit_loan_for(copy_id, capped_id) is None
+                and "borrowed" in allowed_text
+                and _limit_loan_for(copy_id, other_id) is not None
+            )
+            return ok, "same copy: capped member refused, other member borrowed"
+
+        def _ensure_fines_fixture():
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS fines (
+                    id             INTEGER PRIMARY KEY,
+                    loan_id        INTEGER NOT NULL UNIQUE REFERENCES loans(id) ON DELETE CASCADE,
+                    member_id      INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                    assessed_cents INTEGER NOT NULL CHECK (assessed_cents > 0),
+                    rate_cents     INTEGER NOT NULL CHECK (rate_cents > 0),
+                    billable_days  INTEGER NOT NULL CHECK (billable_days > 0),
+                    assessed_on    TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS fine_transactions (
+                    id           INTEGER PRIMARY KEY,
+                    fine_id      INTEGER NOT NULL REFERENCES fines(id) ON DELETE CASCADE,
+                    kind         TEXT NOT NULL CHECK (kind IN ('payment', 'waiver')),
+                    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+                    created_on   TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_fines_member ON fines(member_id);
+                CREATE INDEX IF NOT EXISTS idx_fine_tx_fine ON fine_transactions(fine_id, kind);
+                """
+            )
+
+        def _limit_fine(member_id, assessed_cents=500):
+            loan_id, _copy_id = _limit_loan(
+                member_id, _today - timedelta(days=10), returned_on=_today
+            )
+            cursor = conn.execute(
+                "INSERT INTO fines (loan_id, member_id, assessed_cents, rate_cents, "
+                "billable_days, assessed_on) VALUES (?, ?, ?, 500, 1, ?)",
+                (loan_id, member_id, assessed_cents, _today.isoformat()),
+            )
+            return cursor.lastrowid
+
+        def test_limit_unpaid_fine_blocks_then_paid_unblocks():
+            _ensure_fines_fixture()
+            member_id = _limit_member("FinePaid")
+            fine_id = _limit_fine(member_id, 500)
+            _book_id, copy_id = _limit_book_copy()
+            blocked = _limit_borrow(member_id, copy_id)
+            blocked_text = blocked.get_data(as_text=True).lower()
+            blocked_ok = (
+                "unpaid fines" in blocked_text
+                and "5.00" in blocked_text
+                and _limit_loan_for(copy_id, member_id) is None
+                and _limit_copy_status(copy_id) == "available"
+            )
+            conn.execute(
+                "INSERT INTO fine_transactions (fine_id, kind, amount_cents, created_on) "
+                "VALUES (?, 'payment', 500, ?)",
+                (fine_id, _today.isoformat()),
+            )
+            allowed = _limit_borrow(member_id, copy_id)
+            allowed_text = allowed.get_data(as_text=True).lower()
+            unblocked_ok = (
+                "borrowed" in allowed_text
+                and _limit_loan_for(copy_id, member_id) is not None
+            )
+            return blocked_ok and unblocked_ok, (
+                f"500c unpaid blocks={blocked_ok}; paid to zero unblocks={unblocked_ok}"
+            )
+
+        def test_limit_fine_waived_to_zero_unblocks():
+            _ensure_fines_fixture()
+            member_id = _limit_member("FineWaived")
+            fine_id = _limit_fine(member_id, 500)
+            _book_id, copy_id = _limit_book_copy()
+            blocked = _limit_borrow(member_id, copy_id)
+            blocked_text = blocked.get_data(as_text=True).lower()
+            blocked_ok = (
+                "unpaid fines" in blocked_text
+                and _limit_loan_for(copy_id, member_id) is None
+            )
+            conn.execute(
+                "INSERT INTO fine_transactions (fine_id, kind, amount_cents, created_on) "
+                "VALUES (?, 'waiver', 500, ?)",
+                (fine_id, _today.isoformat()),
+            )
+            allowed = _limit_borrow(member_id, copy_id)
+            allowed_text = allowed.get_data(as_text=True).lower()
+            unblocked_ok = (
+                "borrowed" in allowed_text
+                and _limit_loan_for(copy_id, member_id) is not None
+            )
+            return blocked_ok and unblocked_ok, (
+                f"500c unpaid blocks={blocked_ok}; waived to zero unblocks={unblocked_ok}"
+            )
+
+        def test_limit_overpaid_fine_does_not_cancel_other_fine():
+            _ensure_fines_fixture()
+            member_id = _limit_member("FineClamp")
+            overpaid_id = _limit_fine(member_id, 500)
+            conn.execute(
+                "INSERT INTO fine_transactions (fine_id, kind, amount_cents, created_on) "
+                "VALUES (?, 'payment', 800, ?)",
+                (overpaid_id, _today.isoformat()),
+            )
+            _limit_fine(member_id, 500)
+            _book_id, copy_id = _limit_book_copy()
+            response = _limit_borrow(member_id, copy_id)
+            text = response.get_data(as_text=True).lower()
+            ok = (
+                "unpaid fines" in text
+                and "owes 5.00" in text
+                and _limit_loan_for(copy_id, member_id) is None
+                and _limit_copy_status(copy_id) == "available"
+            )
+            return ok, (
+                f"overpaid fine must not cancel the unpaid 500c fine: "
+                f"refusal names full 5.00={ok}"
+            )
+
+        def test_limit_holder_pickup_also_checked():
+            # PR #27 fixture: ready hold bound to the copy. On this base the
+            # copies CHECK has no 'held' status, so the copy stays
+            # 'available'; PR #27 supplies 'held' + pickup fulfillment at
+            # merge, in this same /borrow transaction the limit check runs
+            # before any fulfillment — a refused pickup leaves the hold ready.
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS holds (
+                    id         INTEGER PRIMARY KEY,
+                    member_id  INTEGER NOT NULL REFERENCES members(id),
+                    book_id    INTEGER NOT NULL REFERENCES books(id),
+                    copy_id    INTEGER REFERENCES copies(id),
+                    status     TEXT NOT NULL CHECK (status IN ('queued', 'ready', 'fulfilled', 'expired', 'cancelled')),
+                    placed_on  TEXT NOT NULL,
+                    ready_on   TEXT,
+                    expires_on TEXT
+                );
+                """
+            )
+            member_id = _limit_member("Holder")
+            for _ in range(5):
+                _limit_loan(member_id, _today + timedelta(days=14))
+            book_id, copy_id = _limit_book_copy()
+            conn.execute(
+                "INSERT INTO holds (member_id, book_id, copy_id, status, placed_on, "
+                "ready_on, expires_on) VALUES (?, ?, ?, 'ready', ?, ?, ?)",
+                (member_id, book_id, copy_id,
+                 _today.isoformat(), _today.isoformat(),
+                 (_today + timedelta(days=7)).isoformat()),
+            )
+            response = _limit_borrow(member_id, copy_id)
+            text = response.get_data(as_text=True).lower()
+            hold_status = conn.execute(
+                "SELECT status FROM holds WHERE copy_id = ?", (copy_id,)
+            ).fetchone()[0]
+            ok = (
+                "limit of 5 active loans" in text
+                and _limit_loan_for(copy_id, member_id) is None
+                and _limit_copy_status(copy_id) == "available"
+                and hold_status == "ready"
+            )
+            return ok, (
+                f"ready-holder at cap: refused={ok}, hold status={hold_status}, "
+                f"copy={_limit_copy_status(copy_id)}"
+            )
+
+        def test_limit_anon_and_role_unchanged():
+            member_id = _limit_member("AnonRole")
+            _book_id, copy_id = _limit_book_copy()
+            app_module.app.config["TESTING"] = False
+            try:
+                anon_response = app_module.app.test_client().post(
+                    "/borrow",
+                    data={"member_id": member_id, "copy_id": copy_id, "days": 14},
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+            anon_ok = (
+                anon_response.status_code in (301, 302)
+                and "/login" in (anon_response.headers.get("Location") or "")
+                and _limit_loan_for(copy_id, member_id) is None
+            )
+            student_user = conn.execute(
+                "SELECT id FROM users WHERE role = 'student' ORDER BY id LIMIT 1"
+            ).fetchone()
+            student_client = app_module.app.test_client()
+            with student_client.session_transaction() as sess:
+                sess["user_id"] = student_user[0]
+            student_response = _limit_borrow(member_id, copy_id, who=student_client)
+            student_text = student_response.get_data(as_text=True).lower()
+            student_ok = (
+                "only library staff" in student_text
+                and _limit_loan_for(copy_id, member_id) is None
+                and _limit_copy_status(copy_id) == "available"
+            )
+            return anon_ok and student_ok, (
+                f"anon->{anon_response.status_code} login, no loan={anon_ok}; "
+                f"student staff-only refusal, no loan={student_ok}"
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +1067,50 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test(
+            "4 active loans + borrow is the 5th; returned loans do not count",
+            test_limit_fifth_borrow_ok_returned_not_counted,
+        )
+        run_test(
+            "6th borrow at 5 active loans is refused with no loan row",
+            test_limit_sixth_refused_at_cap,
+        )
+        run_test(
+            "overdue by one day blocks borrowing at a low count",
+            test_limit_overdue_by_one_day_blocks,
+        )
+        run_test(
+            "a loan due today does not block borrowing",
+            test_limit_due_today_does_not_block,
+        )
+        run_test(
+            "copy-on-loan refusal precedes the loan cap",
+            test_limit_precedence_copy_on_loan_first,
+        )
+        run_test(
+            "another member is unaffected by a capped member",
+            test_limit_other_member_unaffected,
+        )
+        run_test(
+            "unpaid fine blocks; paying to zero unblocks",
+            test_limit_unpaid_fine_blocks_then_paid_unblocks,
+        )
+        run_test(
+            "unpaid fine blocks; waiving to zero unblocks",
+            test_limit_fine_waived_to_zero_unblocks,
+        )
+        run_test(
+            "an overpaid fine does not cancel another unpaid fine",
+            test_limit_overpaid_fine_does_not_cancel_other_fine,
+        )
+        run_test(
+            "ready-holder pickup borrow is also limit-checked; hold stays ready",
+            test_limit_holder_pickup_also_checked,
+        )
+        run_test(
+            "anonymous and non-staff borrow conventions unchanged",
+            test_limit_anon_and_role_unchanged,
+        )
 
         conn.close()
 

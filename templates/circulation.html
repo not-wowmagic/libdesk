@@ -55,6 +55,14 @@
             </option>
           {% endfor %}
         </select>
+        {% if selected_borrow_state %}
+          <p class="form-note">
+            {{ selected_borrow_state.active_loans }}/{{ selected_borrow_state.max_active_loans }} active loans
+            {% if selected_borrow_state.blocked_reason %}
+              · {{ selected_borrow_state.blocked_reason }} — borrowing blocked
+            {% endif %}
+          </p>
+        {% endif %}
       </div>
 
       <div class="field">
@@ -97,8 +105,10 @@
         {{ icon("circulation") }} Issue loan
       </button>
       <p class="form-note">
-        A member cannot hold two copies of the same title. The desk checks
-        availability and the duplicate-title rule before writing the loan.
+        A member cannot hold two copies of the same title, more than
+        {{ max_active_loans }} active loans, or borrow
+        while a loan is overdue or a fine is unpaid. The desk checks these
+        rules before writing the loan.
       </p>
     </form>
   </section>

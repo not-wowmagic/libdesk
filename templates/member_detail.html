@@ -39,7 +39,8 @@
       <div><dt>Member ID</dt><dd>{{ member.id|mid }}</dd></div>
       <div><dt>Course</dt><dd>{{ member.course }}</dd></div>
       <div><dt>Year level</dt><dd>Year {{ member.year_level }}</dd></div>
-      <div><dt>Open loans</dt><dd>{{ active_loans|length }}</dd></div>
+      <div><dt>Open loans</dt><dd>{{ borrow_state.active_loans }}/{{ borrow_state.max_active_loans }} active loans</dd></div>
+      <div><dt>Borrowing</dt><dd>{% if borrow_state.blocked_reason %}{{ borrow_state.blocked_reason }} — borrowing blocked{% else %}Allowed{% endif %}</dd></div>
       <div><dt>Lifetime loans</dt><dd>{{ totals.total_loans }}</dd></div>
       <div><dt>Titles read</dt><dd>{{ totals.books_read }}</dd></div>
     </dl>
@@ -100,9 +101,14 @@
     <div>
       <h2>Ready to borrow</h2>
       <p>
-        {{ eligible_count }} titles can be issued to this member right now.
-        The full member × title list is filtered by titles already held and
-        copies currently free.
+        {% if borrow_state.blocked_reason %}
+          Borrowing is blocked for this member right now ({{ borrow_state.blocked_reason }}).
+          The {{ eligible_count }} titles below are otherwise issuable once that is cleared.
+        {% else %}
+          {{ eligible_count }} titles can be issued to this member right now.
+          The full member × title list is filtered by titles already held and
+          copies currently free.
+        {% endif %}
       </p>
     </div>
     <span class="badge navy">{{ eligible_count }} of {{ product_count }} pairs</span>

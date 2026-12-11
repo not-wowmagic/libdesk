@@ -56,6 +56,11 @@ app.config.update(
 _support_ready: set[str] = set()
 
 LOAN_LENGTHS = tuple(dm.LOAN_LENGTH_DAYS)
+# Decision D5 (2026-12-11): a member holds at most 5 active loans and cannot
+# borrow while any loan is overdue or any fine balance is unpaid. Named here
+# rather than in settings: the settings page would need ranged validation for
+# a new numeric key, and D5 fixes the value at 5.
+MAX_ACTIVE_LOANS = 5
 REPORT_BY_NUMBER = {report["number"]: report for report in REPORTS}
 
 
@@ -358,6 +363,135 @@ def loan_rows(
     if limit is not None:
         sql += f" LIMIT {int(limit)}"
     return db.execute(sql, params).fetchall()
+
+
+def _table_exists(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (name,),
+    ).fetchone() is not None
+
+
+def member_fine_balance_cents(db: sqlite3.Connection, member_id: int) -> int:
+    """Unpaid fine balance in cents per the PR #28 ledger arithmetic.
+
+    Balance is derived, never stored: per fine, assessed_cents minus all
+    fine_transactions (payments and waivers), clamped per fine at 0 so an
+    overpaid fine cannot cancel another fine's unpaid balance. When the
+    fines tables do not
+    exist yet (PR #28 merges before this PR), the balance is vacuously 0 —
+    the same absent-table pattern as PR #24's holds hook.
+    """
+    if not _table_exists(db, "fines"):
+        return 0
+    if not _table_exists(db, "fine_transactions"):
+        row = db.execute(
+            "SELECT COALESCE(SUM(assessed_cents), 0) AS balance "
+            "FROM fines WHERE member_id = ?",
+            (member_id,),
+        ).fetchone()
+        return int(row["balance"] or 0)
+    row = db.execute(
+        """
+        SELECT COALESCE(
+                   SUM(CASE WHEN balance > 0 THEN balance ELSE 0 END), 0
+               ) AS balance FROM (
+            SELECT f.assessed_cents
+                 - COALESCE(SUM(t.amount_cents), 0) AS balance
+            FROM fines f
+            LEFT JOIN fine_transactions t ON t.fine_id = f.id
+            WHERE f.member_id = ?
+            GROUP BY f.id
+        )
+        """,
+        (member_id,),
+    ).fetchone()
+    return int(row["balance"] or 0)
+
+
+def member_borrow_state(db: sqlite3.Connection, member_id: int) -> dict:
+    """Cosmetic mirror of the loan-limit policy for display surfaces.
+
+    The server-side refusal in borrow() re-checks inside the write
+    transaction; this only feeds counters and the blocked reason shown to
+    desk staff. Overdue uses the app-wide boundary: due_on < today (a loan
+    due today does not block, matching PR #24 renewals).
+    """
+    active = db.execute(
+        "SELECT COUNT(*) FROM loans WHERE member_id = ? AND returned_on IS NULL",
+        (member_id,),
+    ).fetchone()[0]
+    overdue = db.execute(
+        """
+        SELECT COUNT(*) FROM loans
+        WHERE member_id = ? AND returned_on IS NULL
+          AND due_on < date('now', 'localtime')
+        """,
+        (member_id,),
+    ).fetchone()[0]
+    fine_cents = member_fine_balance_cents(db, member_id)
+    reason = ""
+    if active >= MAX_ACTIVE_LOANS:
+        reason = f"At the {MAX_ACTIVE_LOANS}-loan limit"
+    elif overdue:
+        reason = "Has an overdue loan"
+    elif fine_cents > 0:
+        reason = f"Owes {fine_cents / 100:,.2f} in unpaid fines"
+    return {
+        "active_loans": active,
+        "max_active_loans": MAX_ACTIVE_LOANS,
+        "overdue_loans": overdue,
+        "fine_balance_cents": fine_cents,
+        "blocked_reason": reason,
+    }
+
+
+def _borrow_limit_refusal(db: sqlite3.Connection, member) -> str | None:
+    """First loan-limit refusal for this member, or None when borrowing is allowed.
+
+    Precedence within the limits: cap, then overdue, then fines. Callers run
+    the existing copy/held/title refusals first (see borrow()), so a copy
+    problem is always reported as that copy problem.
+    """
+    state = member_borrow_state(db, member["id"])
+    name = member["name"]
+    if state["active_loans"] >= MAX_ACTIVE_LOANS:
+        return (
+            f"Borrow refused: {name} has reached the limit of "
+            f"{MAX_ACTIVE_LOANS} active loans "
+            f"({state['active_loans']} active loans). "
+            "Return a loan before borrowing more."
+        )
+    if state["overdue_loans"]:
+        earliest = db.execute(
+            """
+            SELECT b.title, l.due_on
+            FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            JOIN books b ON b.id = c.book_id
+            WHERE l.member_id = ? AND l.returned_on IS NULL
+              AND l.due_on < date('now', 'localtime')
+            ORDER BY l.due_on, l.id
+            LIMIT 1
+            """,
+            (member["id"],),
+        ).fetchone()
+        count = state["overdue_loans"]
+        what = "an overdue loan" if count == 1 else f"{count} overdue loans"
+        detail = ""
+        if earliest is not None:
+            detail = f" Earliest: '{earliest['title']}' due {earliest['due_on']}."
+        return (
+            f"Borrow refused: {name} has {what}.{detail} "
+            "Return overdue loans before borrowing more."
+        )
+    if state["fine_balance_cents"] > 0:
+        owed = state["fine_balance_cents"] / 100
+        return (
+            f"Borrow refused: {name} owes {owed:,.2f} in unpaid fines. "
+            "Settle the fine balance before borrowing more."
+        )
+    return None
 
 
 def history_rows(
@@ -793,6 +927,7 @@ def my_loans():
         member=member,
         active_loans=active_loans,
         history=history,
+        borrow_state=member_borrow_state(db, member["id"]),
     )
 
 
@@ -1135,6 +1270,7 @@ def member_detail(member_id: int):
         history=history,
         recommendations=recommendations,
         totals=totals,
+        borrow_state=member_borrow_state(db, member_id),
         overdue=sum(1 for loan in active_loans if loan["days_late"] > 0),
         eligible=eligible[:4],
         eligible_count=len(eligible),
@@ -1294,9 +1430,17 @@ def circulation():
         """
     ).fetchone()
 
+    selected_state = (
+        member_borrow_state(db, selected_member)
+        if selected_member is not None
+        else None
+    )
+
     return render_template(
         "circulation.html",
         members=member_list,
+        selected_borrow_state=selected_state,
+        max_active_loans=MAX_ACTIVE_LOANS,
         available_by_title=available_by_title,
         selected_member=selected_member,
         selected_copy=selected_copy,
@@ -1413,6 +1557,32 @@ def borrow():
 
     try:
         db.execute("BEGIN IMMEDIATE")
+        # Re-read the copy inside the transaction so the copy refusal keeps
+        # precedence over the limit refusal even if the copy went on loan
+        # after the pre-transaction check above (PR #27 merge: also allow
+        # 'held' here, its ready-holder recheck below governs that case).
+        fresh = db.execute(
+            "SELECT status FROM copies WHERE id = ?", (copy["id"],)
+        ).fetchone()
+        if fresh is None or fresh["status"] != "available":
+            db.execute("ROLLBACK")
+            flash(
+                f"Borrow refused: copy {copy['accession_no']} is already on loan.",
+                "error",
+            )
+            return back
+        # Loan limits (D5) re-check inside the borrow transaction, after the
+        # copy/title refusals above and before any mutation: at the cap, any
+        # overdue loan, or any unpaid fine balance refuses the borrow. PR #27
+        # composition: this is the same transaction that fulfills a ready
+        # hold on pickup, so a refused pickup leaves the hold ready within
+        # its window. Renewals (PR #24) are not new borrows and never come
+        # through here.
+        refusal = _borrow_limit_refusal(db, member)
+        if refusal is not None:
+            db.execute("ROLLBACK")
+            flash(refusal, "error")
+            return back
         changed = db.execute(
             "UPDATE copies SET status = 'on_loan' "
             "WHERE id = ? AND status = 'available'",
