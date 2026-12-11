@@ -1,0 +1,18 @@
+# EXAMPLE ONLY - see deploy/libdesk.service header. Runs backup.py once;
+# libdesk-backup.timer schedules it nightly.
+[Unit]
+Description=LibDesk nightly SQLite backup
+After=network.target
+
+[Service]
+Type=oneshot
+User=libdesk
+Group=libdesk
+WorkingDirectory=/opt/libdesk
+EnvironmentFile=/etc/libdesk/libdesk.env
+ExecStart=/opt/libdesk/venv/bin/python /opt/libdesk/backup.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/libdesk /var/backups/libdesk

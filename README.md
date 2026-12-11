@@ -51,7 +51,7 @@ treating the deployment as non-dev.
 
 ## Run it
 
-Requires Python 3.11 or newer and Flask.
+Requires Python 3.11 or newer (3.12 is pinned in `.python-version`) and the pinned dependencies in `requirements.txt`.
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -96,6 +96,80 @@ file. Never commit real secret values.
 > cold start. Writes are lost when the instance is recycled and are not
 > shared between instances, so the Vercel demo must never be treated as the
 > system of record. Production is a single VM (campaign PR-13).
+
+## Deploy on a VM
+
+Production topology is deliberately boring: **one VM, one process,
+persistent disk.** SQLite stays a single file — never swap it for a server
+database. Vercel is an ephemeral demo only (its database is rebuilt from
+seed in `/tmp` per cold start, see `api/index.py`); never run production
+there, and never point the VM service at Vercel.
+
+The app serves through Waitress as a single process (`python wsgi.py`,
+or any WSGI server importing `application` from `wsgi.py` — that import
+path does not seed, so run `seed.py` with `LIBDESK_DB` set first). One process
+is a hard requirement, not a tuning choice: login throttling and sessions
+live in process memory, and every worker would otherwise contend on the
+same SQLite file with its own view of that state. The process binds to
+loopback only; a TLS reverse proxy in front (example: `deploy/Caddyfile`)
+is the only public exposure. Python 3.12 is pinned in `.python-version`;
+3.11 (the other CI matrix leg) is also supported.
+
+Keep the database outside the repo on the persistent disk, e.g.
+`/var/lib/libdesk/libdesk.db`, and point the service user at it through
+an env file (`deploy/libdesk.env.example` is the template; on the VM it
+lives at `/etc/libdesk/libdesk.env`, mode `0600`, never committed).
+`deploy/libdesk.service` is the matching systemd unit: dedicated
+`libdesk` user, `WorkingDirectory` at the checkout, `ExecStart` via the
+venv's Python running `wsgi.py`, `Restart=on-failure`, and hardening
+that still allows writing the persistent database directory.
+
+Environment variables (names only — values belong in the VM's env file):
+
+| Name | Default | What it does |
+|---|---|---|
+| `LIBDESK_DB` | `libdesk.db` next to the code | SQLite path for the app, `seed.py`, and `backup.py`. Production sets it outside the repo. |
+| `LIBDESK_SECRET` | — | Signs session cookies. Set a long random value on the VM. |
+| `LIBDESK_HOST` | `127.0.0.1` | Bind address for `app.py` and `wsgi.py`. Leave loopback behind the TLS proxy. |
+| `LIBDESK_PORT` | `PORT`, else `5050` | Listen port for `app.py` and `wsgi.py`. |
+| `LIBDESK_BACKUP_DIR` | `<db_dir>/backups` | Where `backup.py` writes timestamped backups. Must be outside the repo. |
+
+First-librarian bootstrap (added by the predecessor hardening PRs in the
+merge chain — see the PR body's merge order): on a fresh production
+database, `LIBDESK_BOOTSTRAP_USERNAME`, `LIBDESK_BOOTSTRAP_PASSWORD`, and
+`LIBDESK_BOOTSTRAP_DISPLAY_NAME` create the first librarian from the env
+instead of seeding demo accounts. Set the password (minimum length
+enforced there) only in the VM env file, and only until the first
+sign-in.
+
+Day-to-day deployment procedures:
+
+```bash
+# Install (once, in a venv at the checkout):
+python -m venv venv && venv/bin/pip install -r requirements.txt
+
+# Seed/rebuild the production database at the env-named path:
+LIBDESK_DB=/var/lib/libdesk/libdesk.db venv/bin/python seed.py
+
+# Serve (systemd example: deploy/libdesk.service):
+venv/bin/python wsgi.py
+```
+
+**Backup, nightly.** `python backup.py` copies the database with
+sqlite3's online backup API (WAL-safe), writes a timestamped
+`<stem>.backup-YYYYMMDD-HHMMSS.db` under `LIBDESK_BACKUP_DIR` or
+`<db_dir>/backups/`, refuses in-repo destinations and overwrites, and
+prints only the backup path after `integrity_check` passes.
+`deploy/libdesk-backup.timer` + `deploy/libdesk-backup.service` schedule
+it nightly under systemd.
+
+**Restore (tested procedure).** Stop the service, copy a verified backup
+over the live `LIBDESK_DB` path, start the service, and confirm sign-in
+and the seed counts (books 40, copies 90, members 25, loans 40 on a
+seeded database). This exact round-trip — seed a throwaway database,
+insert a sentinel row, back it up, open the restored copy, and check the
+counts plus sentinel — is automated in `check.py`
+("backup round-trip preserves seed counts and a sentinel row").
 
 ## What the app does
 
@@ -229,7 +303,7 @@ demo-script.md            2-minute walkthrough
 
 ## Acceptance checks
 
-`python check.py` covers 28 checks:
+`python check.py` covers 70 checks:
 
 - seed counts and the 12-overdue state
 - set difference equals the SQL count of available copies
@@ -251,6 +325,9 @@ demo-script.md            2-minute walkthrough
 - login demo box appears only in dev mode, and demo credentials cannot log in on a non-dev DB
 - first-librarian env bootstrap creates one librarian, never overwrites an existing password, and absent/short passwords create none
 - `python seed.py`, `python app.py`, and the Vercel entrypoint refuse to seed demo data in non-dev mode without a bootstrap password (throwaway subprocess probes)
+- `wsgi.application` is the Flask app, with loopback/port defaults from the env
+- a backup round-trip preserves the seed counts and a sentinel row, refuses in-repo destinations, and never overwrites
+- `seed.py` honors the `LIBDESK_DB` target path
 
 ## Demo
 

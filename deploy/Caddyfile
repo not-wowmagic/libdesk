@@ -1,0 +1,10 @@
+# EXAMPLE ONLY - replace the placeholder domain, adapt to the VM's
+# Caddy install. TLS terminates here; the app itself stays on loopback
+# (127.0.0.1) in the single process behind this proxy.
+library.example.com {
+	reverse_proxy 127.0.0.1:5050
+	encode gzip
+	log {
+		output file /var/log/caddy/libdesk.log
+	}
+}

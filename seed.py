@@ -10,6 +10,7 @@ run, which keeps the overdue set meaningful on demo day.
 
 from __future__ import annotations
 
+import os
 import random
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -22,7 +23,9 @@ from support import (
     ensure_support_schema,
 )
 
-DB_PATH = Path(__file__).resolve().with_name("libdesk.db")
+# LIBDESK_DB names the rebuild target when set (production keeps the
+# database outside the repo); the repo-local libdesk.db is the default.
+DB_PATH = Path(os.environ.get("LIBDESK_DB") or Path(__file__).resolve().with_name("libdesk.db"))
 RANDOM_SEED = 20261124
 
 SCHEMA_SQL = """

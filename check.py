@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
 
 # Testing seam (PR-4 revisits the TESTING bypass): importing the app must not
@@ -3554,6 +3555,141 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Real serving pack: WSGI entrypoint and backup/restore
+        # ------------------------------------------------------------------
+        def test_wsgi_entrypoint():
+            import wsgi
+
+            saved = {
+                name: os.environ.get(name)
+                for name in ("LIBDESK_HOST", "LIBDESK_PORT", "PORT")
+            }
+            try:
+                for name in saved:
+                    os.environ.pop(name, None)
+                default_ok = (
+                    wsgi.application is app_module.app
+                    and wsgi._host() == "127.0.0.1"
+                    and wsgi._port() == 5050
+                )
+                os.environ["LIBDESK_HOST"] = "127.0.0.1"
+                os.environ["LIBDESK_PORT"] = "5099"
+                env_ok = wsgi._host() == "127.0.0.1" and wsgi._port() == 5099
+            finally:
+                for name, value in saved.items():
+                    if value is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = value
+            return (
+                default_ok and env_ok,
+                "application is the Flask app; loopback:5050 by default, "
+                "LIBDESK_HOST/LIBDESK_PORT override",
+            )
+
+        def test_backup_roundtrip():
+            import backup as backup_module
+
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) "
+                "VALUES ('pr13_sentinel', 'survives-restore')"
+            )
+            # Earlier borrow/return checks added one returned loan, so
+            # compare the restored copy against the source as it is now.
+            source_counts = {
+                name: conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+                for name in ("books", "copies", "members", "loans")
+            }
+            fixed_now = datetime(2026, 1, 2, 3, 4, 5)
+            backup_dir = Path(temp_dir) / "backups"
+            produced = backup_module.backup_database(
+                db_path, backup_dir, now=fixed_now
+            )
+            restored = sqlite3.connect(f"file:{produced}?mode=ro", uri=True)
+            try:
+                integrity = restored.execute(
+                    "PRAGMA integrity_check"
+                ).fetchone()[0]
+                counts = {
+                    name: restored.execute(
+                        f"SELECT COUNT(*) FROM {name}"
+                    ).fetchone()[0]
+                    for name in ("books", "copies", "members", "loans")
+                }
+                sentinel = restored.execute(
+                    "SELECT value FROM settings WHERE key = 'pr13_sentinel'"
+                ).fetchone()
+            finally:
+                restored.close()
+            try:
+                backup_module.backup_database(db_path, backup_dir, now=fixed_now)
+                overwrite_refused = False
+            except ValueError:
+                overwrite_refused = True
+            try:
+                backup_module.backup_database(
+                    db_path, Path(__file__).resolve().parent / "backups"
+                )
+                in_repo_refused = False
+            except ValueError:
+                in_repo_refused = True
+            # A "%" in the source name must not break the integrity-check
+            # URI of the produced backup (regression coverage).
+            odd_source = Path(temp_dir) / "my%db.db"
+            odd = sqlite3.connect(odd_source)
+            odd.execute("CREATE TABLE t (x)")
+            odd.execute("INSERT INTO t VALUES (1)")
+            odd.commit()
+            odd.close()
+            odd_backup = backup_module.backup_database(
+                odd_source, Path(temp_dir) / "odd-backups", now=fixed_now
+            )
+            odd_ok = odd_backup.is_file()
+            # No hardcoded seed count here: earlier merged records legitimately
+            # add rows to this shared DB, so equality with the live source
+            # (asserted above) is the round-trip claim.
+            ok = (
+                integrity == "ok"
+                and counts == source_counts
+                and sentinel == ("survives-restore",)
+                and overwrite_refused
+                and in_repo_refused
+                and odd_ok
+                and produced.name == "check.backup-20260102-030405.db"
+            )
+            return (
+                ok,
+                f"backup={produced.name}, integrity={integrity}, "
+                f"restored={counts}, sentinel={'ok' if sentinel else 'MISSING'}, "
+                f"overwrite_refused={overwrite_refused}, "
+                f"in_repo_refused={in_repo_refused}",
+            )
+
+        def test_seed_honors_libdesk_db():
+            target = Path(temp_dir) / "seedprobe" / "seeded.db"
+            env = dict(os.environ, LIBDESK_DB=str(target))
+            result = subprocess.run(
+                [sys.executable, "seed.py"],
+                cwd=Path(__file__).resolve().parent,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode != 0 or not target.is_file():
+                return False, f"seed.py exit={result.returncode}: {result.stderr.strip()}"
+            probe = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+            try:
+                books = probe.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+                copies = probe.execute("SELECT COUNT(*) FROM copies").fetchone()[0]
+            finally:
+                probe.close()
+            return (
+                books == 40 and copies == 90,
+                f"LIBDESK_DB target rebuilt in temp dir: books={books}, copies={copies}",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -3742,6 +3878,9 @@ def main() -> int:
         run_test("locked borrow is refused without state change, then resumes", test_locked_borrow)
         run_test("committed borrow still reports success if count reread fails", test_borrow_success_survives_count_read_failure)
         run_test("locked return is refused without state change, then resumes", test_locked_return)
+        run_test("wsgi.application is the app; host/port from env, loopback default", test_wsgi_entrypoint)
+        run_test("backup round-trip preserves seed counts and a sentinel row", test_backup_roundtrip)
+        run_test("seed.py honors LIBDESK_DB target path", test_seed_honors_libdesk_db)
 
         conn.close()
 
