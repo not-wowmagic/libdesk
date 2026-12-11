@@ -1,0 +1,576 @@
+# LibDesk Massive Seed Campaign — Unattended Multi-PR Prompt
+
+Copy everything in this prompt into a fresh OpenCode/agent session run in a
+clean checkout of https://github.com/not-wowmagic/libdesk (branch `main`,
+all PRs #1–#37 merged). Standing order: grow LibDesk from a 40-book demo
+to a library-scale dataset — 10,000 REAL books across 100+ categories,
+1,500+ users, 25 librarians, and a real admin role — landed as sequential,
+individually verified PRs. Finish the whole campaign without asking the
+user anything, except at the hard stop conditions below.
+
+---
+
+## Mission
+
+- Grow the seed from 40 books / 90 copies / 25 members / 2 demo users to:
+  **~10,000 real published books** (sourced from Open Library and Project
+  Gutenberg — never invented titles), **~22,000 copies, 1,500 members,
+  1,500 student logins, 25 librarians, 3 admins** (1,528 user rows),
+  plus matching circulation history (~16,000 generated loans, ~900 holds,
+  consistent fines). Book records are sourced and verifiable; copies,
+  loans, and fictional demo patrons/staff are deterministically generated
+  by `seed.py` — never a committed `.db`, never a committed generated
+  SQL dump.
+- Add a third role, `admin` (system administrator), as a strict superset
+  of librarian, with staff-account management librarians cannot do.
+- Prove the app stays fast and correct at that scale: catalog/members/
+  circulation search+paging, reports, and Insights (whose member×book
+  matrices and Warshall closures are O(n²)/O(n³) today) must be scoped,
+  indexed, and timing-budgeted — never silently truncated.
+- Land it as sequential PRs **PR-S1, PR-S2, PR-S3, PR-S4a, PR-S4b, PR-S5,
+  PR-S6, PR-S7 (may split S7a/S7b), PR-S8** — each: one concern, branch
+  from clean `origin/main`, `check.py` green with a test that fails
+  without the change, live probes, before/after screenshots, `sol-loop`
+  APPROVE, push, open PR, then merge (authority below) before branching
+  the next PR from updated `main`.
+- Preserve every hardening invariant from PRs #1–#37: fail-closed
+  `LIBDESK_SECRET`; dev-only demo accounts (`LIBDESK_DEV=1` is the ONLY
+  switch); CSRF on every POST; login throttling + timing-safe dummy hash;
+  PBKDF2 for real accounts; escaped LIKE search; CSV formula-prefixing;
+  WAL + busy_timeout; `PRAGMA user_version` migrations that never rewrite
+  user rows; nightly backup; audit log on every desk action; 15-row
+  pagination; offline app, **zero new runtime dependencies** (the book
+  fetch script is build-time only, stdlib urllib).
+
+## Checkable end state (done = all provable)
+
+- **Books:** ≥6,000 sourced real titles (target 10,000 including the
+  canonical 40) across **≥100 categories** (floor 90 only if merges are
+  logged per Decision 3), each surviving category ≥25 books and ≤8% of
+  catalog. 100% of non-canonical records carry a source ID from Open
+  Library or Project Gutenberg; ≥60% carry a checksum-valid real
+  ISBN-13; **zero generated titles/authors** (auditable via
+  `seed_books.provenance.json`); canonical 40 keep ids 1–40 with their
+  ISBNs corrected to verified real ones.
+- **Full seed** (`python seed.py`, full profile, dev) builds in ≤120s
+  (target ≤60s; record measured time + machine + Python version in the
+  PR body): copies ≈2.2× the actual book count (exact number derived
+  from the distribution table over the real dataset size and asserted)
+  · members 1,500 · loans 40,040 (40 canonical + 16,000 generated:
+  4,000 active + 12,000 returned) · users 1,528 (1,500 student +
+  25 librarian + 3 admin) · holds ~900.
+- Re-running the seed twice yields identical table contents row-for-row
+  (excluding `users.password_hash` salts — compare every other column,
+  then verify each sampled hash against its known dev password).
+  Canonical core is stable: books 1–40, members 1–25 (member 1 =
+  Alicia Ramos), the original 28 active / 12 returned loans, flagship
+  logins `librarian`/`library123` and `student`/`student123`. Generated
+  data appends after the canonical core and never overwrites a canonical
+  copy's status or loan.
+- Seed invariants hold as SQL-checkable properties at full scale:
+  one active loan per copy; ≤5 active loans per member; no member holds
+  two copies of one title actively; copy `status` consistent with
+  loans/holds/lifecycle stamps; loan dates ordered, `renewal_count`
+  0–2 consistent with due dates; every fine belongs to a
+  returned-overdue loan, `assessed = billable_days × rate_cents`,
+  payments+waivers ≤ assessed; users: ≤1 student login per member,
+  staff `member_id IS NULL`, usernames unique under `COLLATE NOCASE`,
+  roles ⊆ {student, librarian, admin}.
+- Roles behave exactly per Decision 6. Only admins see `/staff`;
+  librarians and students are refused. Last-admin and self-lockout
+  guards are transactional. Every staff-management action writes an
+  `audit_events` row (`staff.created` / `staff.password_reset` /
+  `staff.deleted`, actor role snapshot included, passwords never in
+  details).
+- Non-dev fresh DB still gets **zero** demo users; the only account
+  created is the env bootstrap, which now creates an **admin**
+  (Decision 7). `check.py` probes prove full-profile non-dev seed
+  creates catalog/members but no user rows, and demo passwords cannot
+  log in against a non-dev DB.
+- Existing databases (schema v3, two-role CHECK) upgrade in place:
+  rows, password hashes, settings, fines, holds, notifications,
+  announcements, audit history byte-identical after migration; old
+  librarian logins keep working; nobody is auto-promoted.
+- Performance at full scale, measured and recorded in PR bodies:
+  catalog search, members page, circulation overdue filter (15-row
+  pages) each <2s; Insights scoped views <3s; full seed ≤120s.
+  `EXPLAIN QUERY PLAN` records in `check.py` prove hot filters use
+  indexes. CI never touches the network.
+- `python check.py` green on Python 3.11 + 3.12: small-profile sections
+  stay fast; ONE full-scale section builds the full DB once, asserts
+  counts/invariants/timing, validates `seed_books.jsonl` offline, and
+  logs in as canonical + generated accounts of every role. README
+  carries the scale table, real-book provenance summary, account
+  patterns, and the bootstrap-admin procedure.
+
+## Decisions already made (do NOT ask — apply, log, move on)
+
+Unattended protocol: this table is the authority. If a question arises
+that is not covered here, write the options, your chosen default, and
+your reasoning into the campaign log (`SCALE-SEED-CAMPAIGN-PROMPT.md`,
+created in PR-S1 and updated in every PR), apply the recommended-feeling
+default, and continue. Never block. Surface all assumptions once, in
+the final report, where the user can veto any of them with a follow-up PR.
+
+1. **Merge authority.** Pasting this prompt IS the user's standing
+   authorization to push branches, open PRs, AND merge each PR into
+   `main` in sequence as its gate passes. Do not wait for per-PR
+   approval between PRs. (Never in scope: deploying anywhere, touching
+   Vercel/production env vars or secrets, touching a real `libdesk.db`
+   outside a throwaway worktree copy.)
+2. **Seed profiles.** Add `LIBDESK_SEED_PROFILE=small|full` selecting a
+   `SeedScale` dataclass. SMALL = today's exact dataset (40/90/25/40,
+   canonical users) — `check.py` bulk sections and the Vercel
+   entrypoint (`api/index.py`) use small explicitly. FULL = the target
+   numbers in this prompt — the `seed.py` CLI default when unset.
+   Programmatic `seed_database(...)` callers pass a scale explicitly;
+   app auto-seed on a missing DB uses small.
+3. **Books (FULL) — REAL books only, library-wide.** 10,000 books means
+   10,000 verifiable published books with real title/author/category
+   pairings and a source ID each. **Generating titles or authors from
+   word pools is forbidden.** (Physical copies, loans, holds, and
+   fictional demo patrons/staff stay synthetic — demo data. Bibliographic
+   records are not demo data.)
+
+   **Taxonomy — at least 100 categories, not ~38.** Flat category list
+   (the existing `books.category` text column), mainly Dewey-hundred
+   subdivisions plus fiction-genre shelving categories. Minimum coverage
+   (agent may add more, may not drop groups):
+   - 000s: Computer Science; Information Science; Library Science;
+     Reference & Encyclopedias; Journalism & Publishing;
+     Books & Reading; General Knowledge & Miscellany
+   - 100s: Philosophy; Ethics; Logic; Psychology; Mind & Cognition;
+     Aesthetics; Self-Help & Personal Development; Religion &
+     Spirituality; Christianity & Bible; World Religions;
+     Mythology & Folklore
+   - 300s: Sociology; Politics & Government; International Relations;
+     Economics; Business, Management & Marketing; Finance & Accounting;
+     Law; Criminology; Education; Social Welfare; Military Science
+   - 400s: Linguistics; English Language & Grammar; Foreign Languages;
+     Rhetoric & Composition; Writing & Communication; Translation Studies
+   - 500s: Mathematics; Discrete Mathematics; Statistics & Probability;
+     Physics; Chemistry; Biology & Life Sciences; Genetics & Evolution;
+     Earth Science; Astronomy; Environment & Nature; Popular Science
+   - 600s: Engineering; Programming & Software Development;
+     Biotechnology; Medicine & Health; Nursing & Public Health;
+     Agriculture; Food, Cooking & Nutrition; Technology & Inventions;
+     Transportation
+   - 700s: Art & Illustration; Architecture; Photography; Music;
+     Film & Media Arts; Performing Arts & Theatre; Design;
+     Sports, Games & Recreation; Gardening, Crafts & Hobbies
+   - 800s: Literature — American; Literature — British;
+     Literature — European; Literature — Asian;
+     Literature — Philippine & Southeast Asian; Classic Literature;
+     Poetry; Drama; Short Stories; Essays, Letters & Criticism;
+     Humor & Satire; Literary Fiction
+   - 900s: World History; Philippine History & Culture; Asian History;
+     European History; American History; Geography & Travel;
+     Biography & Memoir; Military History; Archaeology & Antiquities;
+     Local History & Genealogy
+   - Fiction genres (shelving category wins over Dewey when both fit):
+     Mystery & Detective; Science Fiction; Fantasy; Horror; Romance;
+     Thriller & Suspense; Historical Fiction; Adventure Fiction;
+     War & Spy Fiction; Young Adult Fiction; Children's Literature;
+     Comics & Graphic Novels
+   - Cross-cutting: Study Skills & Learning; Careers & Work;
+     Parenting & Family; Language Arts & Readers
+   Every surviving category ends with **≥25 books and ≤8% of catalog**.
+   A category verifying fewer than 25 real books is merged into its
+   parent group (logged) — never padded with invented titles. If merges
+   drop the count below 100 (floor 90), record the true count in the
+   README and final report; do not fake the number.
+
+   **Sourcing — public bibliographic sources only, fetched at PR-build
+   time (the app itself stays offline):**
+   - (a) Open Library subject/search data — verify live endpoint shapes
+     and available fields (title, author, subjects, ISBN, work key) and
+     use whichever bulk path actually works; (b) Project Gutenberg's
+     published catalog (title, authors, subjects/bookshelves, language,
+     download counts, Gutenberg ID). Suggested canonical endpoints to
+     verify at runtime: `https://openlibrary.org/subjects/<subject>.json`
+     and `https://openlibrary.org/search.json`, and Gutenberg's
+     `pg_catalog` feed — if a path has moved, find its successor and
+     record what you actually used in the manifest.
+   - Filter to English/Filipino/Spanish where the source states a
+     language. Rank Gutenberg by downloads, Open Library by edition
+     count/ratings. Query per category: ≥3 source queries per category
+     (OL subject, OL keyword, Gutenberg subject/bookshelf).
+   - Commit `scripts/fetch_seed_books.py` (stdlib urllib only, polite
+     User-Agent identifying the LibDesk seed dataset, rate-limit +
+     retries; imports the shared taxonomy constant from `seed_data.py`
+     — never duplicate the taxonomy) and its output:
+     `seed_books.jsonl` (one record/line: `title, author, category,
+     isbn13|null, source, source_id` — canonical 40 first when wired)
+     and `seed_books.provenance.json` (source URLs/query templates
+     actually used, retrieval date, per-source/per-category counts,
+     dedupe + exclusion stats, mapping version). The committed JSONL
+     is the canonical seed input; rerunning the script may drift —
+     document that. Copy NO descriptions, covers, or other expressive
+     metadata — bibliographic facts only.
+   - Map each record to exactly ONE category with an explicit,
+     priority-ordered rule table in the script (fiction genre >
+     Gutenberg bookshelf > subject-keyword patterns > Dewey group),
+     plus a stoplist for junk source tags ("Accessible book", "Protected
+     DAISY", …). Print a coverage report (records/category before/after
+     mapping); unmapped records are excluded and counted, not dumped
+     into a catch-all.
+   - Select the final ~10,000 by category round-robin on source rank
+     (respects ≥25 / ≤8% bounds). If the verified pool exhausts below
+     10,000, target = verified count (floor 6,000) and the README/
+     checks derive the count from the file — **never pad to a round
+     number with invented books.** Under floor = stop condition.
+   - Identifiers: prefer a REAL ISBN from the source; normalize
+     ISBN-10→13, validate check digits. Where no ISBN exists, store
+     the source identifier (`GUT-<id>` or OL work-key suffix) in the
+     isbn column — **never fabricate a checksum-valid-looking ISBN.**
+     Record per record which kind it is; gate: ≥60% real ISBN-13,
+     100% have `source_id`. Correct the canonical 40s' legacy sequential
+     ISBNs to verified real ones in PR-S4a's dataset (applied when
+     PR-S4b wires the file); their ids/titles/authors don't move.
+   - Dedupe on normalized (title, primary-author surname) across
+     sources/editions/translations, and against the canonical 40.
+     "Anonymous" only where the source itself says so, ≤2% of catalog.
+   - **No entry sourced from the agent's memory alone.** A title the
+     agent "knows" enters only if a fetch run returns it with a source
+     ID. `check.py` validates the committed file offline (counts,
+     category bounds, uniqueness, ISBN checksums, source_id format,
+     canonical exclusion) — CI never touches the network.
+
+   **Copies (synthetic):** 1–5 per book weighted 30/30/25/10/5. In
+   PR-S4b copies start available or lifecycle-unavailable
+   (damaged/lost/withdrawn, stamped with generated staff usernames);
+   `on_loan`/`held` are set only by PR-S6's loan/hold generation (plus
+   the canonical core). Final statuses ≈55% available, on_loan exactly
+   matching generated active loans, held matching ready holds, ~3%
+   damaged, ~2% lost, ~3% withdrawn. No new book columns — provenance
+   fields live only in the JSONL/manifest.
+4. **Members & student users (FULL).** 1,500 members: ids 1–25
+   canonical; names sampled **without replacement** from ≥120 given ×
+   ≥180 family pools (Filipino/Spanish/English/international mix matching
+   the existing roster), some rendered "First M. Lastname". Courses: the
+   existing 4 plus ≥8 more (BS Computer Engineering, BS Statistics, BS
+   Mathematics, BA English, BEd Elementary, BEd Secondary, BS
+   Criminology, Associate in Computer Technology); `year_level` 1–4 per
+   schema. Every member gets a student login: canonical `student`
+   (member 1), others `student0002`… zero-padded by member id, display
+   name = member name, `member_id` 1:1.
+5. **Staff (FULL, dev-mode seeding only).** 25 librarians: canonical
+   `librarian` (Elena Vargas) + `librarian02`…`librarian25`, generated
+   display names, `member_id NULL`. 3 admins: `admin` (Adrian Soriano)
+   + `admin02`, `admin03`. Seeded dev passwords are cohort-shared by
+   design: students `student123`, librarians `library123`, admins
+   `admin12345` (README documents the patterns; the dev-mode login demo
+   box gains the flagship admin row). **Hash-once rule:** the seeder
+   computes PBKDF2 once per distinct password and reuses the hash string
+   for the cohort — 1,528 individual hashes would blow the seed-time
+   budget; this exception applies ONLY to dev-seeded demo cohorts.
+   Accounts created through the UI always get a fresh full-cost hash.
+6. **Roles & permissions.** Levels: student < librarian < admin;
+   "staff" = librarian|admin. Replace scattered `role == "librarian"`
+   checks (grep them all — `librarian_required`, settings POST guard,
+   dashboard/context badges, portal-admin surface, audit page, nav)
+   with helpers (`is_staff`, `is_admin`, `staff_required`,
+   `admin_required`); `librarian_required` accepts admin too. No
+   existing librarian capability is removed. New admin-only Staff page:
+   `GET /staff`, `POST /staff/create` (librarian or admin),
+   `POST /staff/<id>/password-reset`, `POST /staff/<id>/remove`.
+   Guards: cannot remove/reset yourself via this page (own password
+   changes stay in Settings); cannot remove the last admin (re-count
+   inside `BEGIN IMMEDIATE`); username rules mirror portal creation
+   (trim, ≤ cap, no whitespace, NOCASE-unique re-checked in txn).
+   Librarians keep managing **student** portal accounts from the member
+   page exactly as today, and are refused by the staff routes. Schema:
+   migration v4 rebuilds `users` widening the role CHECK to
+   `('student','librarian','admin')` preserving every row/hash (the
+   copies-lifecycle rebuild in `support.py` is the pattern — per-
+   statement, savepoint under caller txn, named `MigrationError` on
+   failure). Bump `SCHEMA_VERSION` by appending steps only; never edit
+   an applied step.
+7. **Bootstrap redefinition.** `bootstrap_first_librarian` becomes:
+   fires iff **zero admins** exist (regardless of librarians) and a
+   usable `LIBDESK_BOOTSTRAP_PASSWORD` (≥8 chars) is set; creates one
+   `admin` with env username (default still `librarian`) / display name;
+   username collision ⇒ creates nothing; existing admin ⇒ no-op,
+   password never overwritten. Rationale for README: a trusted operator
+   with env/shell access is the break-glass path for pre-admin
+   databases; unset the variable after first sign-in. Migration v4
+   promotes **nobody** automatically.
+8. **Loans/holds/fines at scale (FULL).** Canonical 40 loan rows first,
+   verbatim. Generated: 12,000 returned loans over ~3 academic years
+   (ordered dates, lengths 7/14/21, renewals 0–2 consistent), 4,000
+   active (due −40d…+21d); assert the generator's computed overdue
+   count, not a wished number. Generator respects, in order: copy
+   available → ≤5 active/member → no duplicate active title/member.
+   ~900 holds (queued/ready/fulfilled/expired/cancelled; ready ⇒ copy
+   `held` + `status_changed_by` staff snapshot). Fines: seeded history
+   for returned-overdue generated loans in FULL only (compute the
+   expected count from the generated data — on the order of 1,500 —
+   some paid/waived via `fine_transactions`, balances ≥0). SMALL profile
+   and all real-DB paths keep today's "starts empty, no retroactive
+   fines" semantics — comment + README say so. Notifications and
+   announcements are **not** seeded (lazy/by-design-empty today);
+   verify lazy notification generation for a generated member instead.
+   This PR is where generated copies flip to `on_loan`/`held`.
+9. **Insights & recommendations scoping.** No signature changes in
+   `libdesk_math.py`. Callers scope inputs: matrices (borrowing grid,
+   reader connections, author closure) render a labelled deterministic
+   slice — default first 100 members × 100 books by search/id, closure
+   capped at ≤250 nodes — with visible scope text ("Showing 100 of
+   1,500 members × 100 of 10,000 books — narrow with search") and
+   `?member_q=&book_q=` parameters. Member-detail "ready to borrow" and
+   recommendations become SQL-filtered + 15-row paginated (reuse the
+   catalog pagination pattern), policy exclusions in SQL, not Python
+   loops over the whole catalog/population. Silent truncation anywhere
+   is a blocker finding.
+10. **Indexes.** Add, via a newly appended migration step (never by
+    editing applied steps) AND in the seed schema, so fresh and existing
+    DBs both gain them: `books(category)`, `books(author)`,
+    `copies(status)`, `copies(book_id,status)`,
+    `loans(returned_on,due_on)`, `loans(member_id,returned_on)`,
+    `holds(book_id,status)`, `holds(member_id,status)`,
+    `fines(member_id)`, `users(role)`.
+11. **`check.py` counts.** Inventory every hardcoded seed expectation
+    (counts dicts, `== 40` book checks, backup round-trip 40/90,
+    pagination totals, bootstrap-librarian counts) and parametrize by
+    profile: SMALL keeps today's numbers as its expectation table;
+    FULL gets expectations **recomputed independently in the check**
+    (from the distribution tables and, for books, from the JSONL file
+    itself — not copied from generator internals, though the JSONL
+    count must equal the DB book count). Replacing an assertion with a
+    weaker one without an invariant query beside it is not allowed.
+
+## Stop conditions (the ONLY reasons to ask the user / halt a PR)
+
+- GitHub auth/push permission failure, or `origin/main` moved in a way
+  that does not rebase cleanly onto the PR branch.
+- A real secret value would be required (prod env, real passwords) —
+  tests use throwaway values in subprocess env only; never commit,
+  print, or log any secret. Key names only.
+- **No network route to either bibliographic source** (Open Library and
+  Gutenberg both unreachable): park PR-S4a only — S2/S3 and other
+  independent PRs continue — and report it as the headline blocker.
+  Never substitute invented titles to unblock it.
+- `sol-loop` blocker unresolved after 5 rounds on a security/auth/
+  data-loss PR: park that PR (branch+PR stay open, mark BLOCKED in the
+  log), continue with PRs that don't depend on it, report in the final
+  summary. Never merge a disputed blocker.
+- `check.py` red with no diagnosable root cause after systematic
+  debugging: park that PR the same way. Everything else: decide per
+  the table, log it, continue.
+
+## Team operating model
+
+- Waves per PR: (1) parallel read-only audits of the touched slice
+  (inventory claims with file:line; classify restates-code → delete /
+  mechanically-enforceable → test first / judgment → keep concise),
+  (2) ONE implementer in its own worktree, (3) main agent integrates +
+  runs checks, (4) ONE `sol-loop` reviewer (session-default model, NO
+  model override) on the frozen diff, (5) fix round, (6) push + PR +
+  merge on green.
+- Worker subagents: `opencode/muse-ember-1.1-free` when the harness
+  accepts overrides. Auditors never edit; implementers never review
+  their own diff; never two writers in one checkout; concurrency capped
+  by file disjointness.
+- Verify before declaring done, every PR: `python check.py`, live
+  probes against a throwaway `LIBDESK_DEV=1` server (seeded via
+  `LIBDESK_DB` to a worktree temp path; curl endpoints + browser
+  console 0 errors on touched pages), before/after screenshots
+  committed under `screenshots/upgrade/scale-*`. Never run `seed.py`
+  against a real `libdesk.db`. `git status --short` first; user work in
+  the main checkout is untouchable — separate worktree per PR from
+  clean `origin/main`.
+
+## Per-PR gate (all must hold before merge)
+
+- [ ] ≤ ~250 lines of behavior code (deterministic pools in
+      `seed_data.py`, the `seed_books.jsonl` dataset, tests, and
+      screenshots are exempt — data doesn't count, logic does); one
+      concern; files match the roadmap entry.
+- [ ] `python check.py` green incl. a record that fails without this
+      PR's change; measured numbers recorded where the entry demands.
+- [ ] sol-loop APPROVE on the current diff, no open blocker/should.
+- [ ] PR body: Problem / Change / Scope / Verification (actual
+      commands, outputs, timings) / Before and After screenshots
+      (both, always). Title: one human sentence, house style
+      ("Seed a library-scale catalog of 10,000 real books").
+- [ ] Campaign file updated in the PR: roadmap checkbox, PR link,
+      merge commit, decision-log entries, measured numbers.
+
+## Roadmap — sequential PRs (merge each before branching the next)
+
+- **PR-S1 Generator core + scale profiles (no visible change).**
+  Create `seed_data.py`: `SeedScale` (SMALL + FULL constants), the
+  taxonomy constant, member/staff name pools + generators, copy/loan
+  distribution tables, and the `seed_books.jsonl` loader + offline
+  validator (tested against small fixtures — the real dataset arrives
+  in PR-S4a). Refactor `seed.py` onto it with `executemany` bulk
+  inserts and the hash-once cache. SMALL profile reproduces today's DB
+  exactly (counts + canonical rows asserted; determinism test: two
+  seeds → identical dumps modulo password salts). Save this prompt
+  verbatim as `SCALE-SEED-CAMPAIGN-PROMPT.md` with the log section.
+- **PR-S2 Admin role + migration v4 + permission matrix.** `users`
+  CHECK rebuilt to three roles; helpers (`is_staff`, `is_admin`,
+  `staff_required`, `admin_required`); every existing
+  `role == "librarian"` site migrated with librarian behavior
+  preserved; bootstrap→admin redefinition (Decision 7). Tests:
+  migration round-trip from a hand-built v3 fixture (all support
+  tables populated; hashes/settings byte-identical; failed step rolls
+  back to v3), full route×role matrix (anon/student/librarian/admin ×
+  every route) in `check.py`, bootstrap case table from Decision 7.
+- **PR-S3 Staff page (admin).** `/staff` list + create/reset/remove
+  for librarian/admin accounts, guards from Decision 6, audit events,
+  nav entry admins-only, portal-account validation + refusal UX
+  patterns reused. Screenshots: admin staff page, librarian refusal,
+  student refusal.
+- **PR-S4a Real book dataset.** `scripts/fetch_seed_books.py` +
+  `seed_books.jsonl` (~9,960 non-canonical records; canonical 40
+  included in-file with verified ISBNs) + `seed_books.provenance.json`
+  + category-coverage report — all per Decision 3. PR body carries the
+  category×source count table, dedupe/exclusion/unmapped stats, real-
+  ISBN share. Offline validation records in `check.py` (schema, bounds,
+  uniqueness, checksums, source_id formats). Dataset exempt from the
+  line cap; no app/seed behavior change in this PR.
+- **PR-S4b Wire the catalog.** FULL profile loads the JSONL (canonical
+  first, then file order — deterministic); copies per Decision 3
+  (available/lifecycle only at this stage); index migration (Decision
+  10, books/copies part); catalog probes at full size: search by title
+  fragment/author/category, pagination correctness (totals, last-page
+  size), book-detail `owned − on loan − unavailable = available`
+  arithmetic on generated-tail titles. Screenshots: catalog at scale,
+  one real book's detail page.
+- **PR-S5 Members, students, staff at scale.** FULL members + 1,500
+  student logins + 24 generated librarians + 3 admins (Decisions 4–5),
+  hash-once path; members search/paging probes at 1,500; real `/login`
+  POSTs with CSRF flows as canonical student, generated student #1500,
+  generated librarian, admin02 (all succeed; wrong password fails);
+  non-dev full-seed probe = zero users. Screenshots: members page at
+  scale, dev-mode login box incl. admin.
+- **PR-S6 Circulation history at scale.** Generated loans/holds/fines
+  per Decision 8; every seed invariant from the end state as SQL
+  assertions in the seeder; copies flip to `on_loan`/`held`;
+  reports (overdue, top titles, ledger) and member fine balances
+  recomputed independently in `check.py`; circulation overdue filter
+  indexed + timed. Screenshot: circulation overdue page at scale.
+- **PR-S7 Scale-proof Insights & recommendations.** Scoping per
+  Decision 9 across Insights (borrowing grid, reader connections,
+  author closure, demand-vs-supply, loan state space) and member
+  detail/recommendations; scope labels + search params; timing and
+  query-plan records at FULL; scoped results cross-checked against
+  brute-force recomputation on the same slice. Split into S7a
+  (Insights) / S7b (member + recommendations) if the diff threatens
+  the cap — splitting unattended is pre-authorized.
+- **PR-S8 Docs + full-scale gate.** README: scale table, book
+  provenance summary (sources, categories, counts, ISBN share),
+  account patterns, profile selection, bootstrap-admin procedure,
+  "seeded vs lazy" notes (notifications/announcements/fines).
+  `check.py` FULL section finalized per Decision 11; CI runs the
+  full-seed smoke once (timeout = measured worst case ×2). Final
+  screenshot set (`screenshots/upgrade/scale-*`: dashboard, catalog,
+  members, circulation, staff, scoped insights). Campaign log
+  completed in `SCALE-SEED-CAMPAIGN-PROMPT.md`.
+
+## Execution order & parallelism
+
+- Strictly sequential S1→S8 (S7a→S7b if split); each PR merges to
+  `main` before the next branches; stack nothing. Parallelism exists
+  only inside a wave (read-only audits) and never between dependent
+  PRs.
+- After each merge: `git fetch`, branch the next PR from fresh
+  `origin/main` in a new worktree, re-run `check.py` on the base
+  before touching anything (red base = diagnose first, never build
+  on red).
+
+## Final report (the only user-facing summary)
+
+- PR table: number, title, merge commit, one-line verification.
+- Actual vs target scale table (books by source + category count +
+  real-ISBN share, copies, members, users by role, loans, holds,
+  fines) with measured seed + worst-page timings.
+- Book provenance summary: sources/queries used, counts per category,
+  dedupe/exclusion/unmapped totals, any categories merged and why.
+- Decision log: every default applied beyond this prompt's table,
+  each revertible in a follow-up PR.
+- Parked/blocked items, if any (incl. the no-network book-data case),
+  with exact blocker text.
+- Manual follow-ups for the user only (e.g. unset
+  `LIBDESK_BOOTSTRAP_PASSWORD` on a real deployment after creating its
+  first admin) — instructions only; you never touch prod.
+
+---
+End of prompt. If the book sources are unreachable, say so in the final
+report with PR-S4a parked; never fill the shelves with invented books.
+
+## Campaign log
+
+Maintained by each sequential PR (PR-S1..PR-S8). Roadmap checkboxes,
+PR links, merge commits (reported in the PR author's final answer when
+the hash only exists after merge), decision-log entries, and measured
+numbers live here.
+
+### Roadmap
+
+- [x] PR-S1 Generator core + scale profiles (no visible change)
+- [ ] PR-S2 Admin role + migration v4 + permission matrix
+- [ ] PR-S3 Staff page (admin)
+- [ ] PR-S4a Real book dataset
+- [ ] PR-S4b Wire the catalog
+- [ ] PR-S5 Members, students, staff at scale
+- [ ] PR-S6 Circulation history at scale
+- [ ] PR-S7 Scale-proof Insights & recommendations (S7a/S7b if split)
+- [ ] PR-S8 Docs + full-scale gate
+
+### PR-S1
+
+- Branch: `scale-s1-generator-core`, based on clean `origin/main`
+  (`d2dff3c`, Merge PR #37).
+- Base verification (untouched tree): `python check.py` ->
+  224/224 passed, 0 failed.
+- PR: [#38 Add seed generator core and scale profiles](https://github.com/not-wowmagic/libdesk/pull/38)
+  (sol-loop: 3 rounds, session-default model, APPROVE; round-1 blocker
+  surname-key mismatch and all shoulds/nits fixed with regression
+  assertions). Merge commit: reported in the final answer to the lead,
+  per S1 brief -- no post-merge push to main outside a PR.
+- Decision D-S1-0 (campaign file): prompt text retrieved verbatim via
+  session messages (`ses_d9ac6a84effeTaRvSAqQxZFDUy`, first user
+  message); the trailing execution instruction ("Execute PR-S1
+  first...") is excluded per the S1 brief, ending the prompt at
+  "...invented books."
+- Decision D-S1-1 (FULL profile in S1): `seed_database(scale=FULL)`
+  seeds the canonical core identical to SMALL and warns, because
+  FULL books/members/users/loans wiring lands in PR-S4b/PR-S5/PR-S6.
+  Target constants are the contract those PRs fill; the CLI default
+  resolution returns FULL (Decision 2) while SMALL is used explicitly
+  by check.py, the Vercel entrypoint, and app/wsgi auto-seed.
+  Options considered: raising on FULL (breaks the unchanged
+  `python seed.py` demo flow in S1) -- rejected; silent SMALL
+  fallback -- rejected (must warn).
+- Decision D-S1-2 (empty profile env): `LIBDESK_SEED_PROFILE=""`
+  is treated as unset (falls back to the caller's default).
+- Decision D-S1-3 (validator sources): `source` must be
+  `open_library`, `project_gutenberg`, or `canonical`;
+  `GUT-<id>` ids pair with Gutenberg, Open Library work keys
+  (`OL<n>W`, optional `/works/` prefix) with Open Library, and
+  canonical records may carry any non-empty `source_id` (the real
+  canonical provenance is decided in PR-S4a).
+- Decision D-S1-4 (hash-once): the cache lives in `seed_data.py`
+  (`dev_password_hash`) and is used only by the dev-defaults loop in
+  `support.py`; bootstrap and UI-created accounts keep fresh
+  full-cost hashes. Dev-seeded cohorts only -- never real accounts.
+- Decision D-S1-5 (FULL loan total): the prompt's end-state line
+  "loans 40,040 (40 canonical + 16,000 generated)" is internally
+  inconsistent; 40 + 16,000 = 16,040. FULL constants use
+  4,000 generated active + 12,000 generated returned + 40 canonical
+  = 16,040 total. Correct the prompt figure in PR-S8's final report.
+- Measured numbers (Python 3.12.10, this worktree): base
+  `check.py` 224/224; after PR-S1 `check.py` 229/229 (5 new records:
+  SMALL exactness, determinism modulo salts, validator fixtures,
+  profile selection + non-dev zero users, pools/generators/FULL
+  constants). SMALL seed time ~1.5s. Before/after DB dumps (base vs
+  PR-S1, all 12 tables) identical row-for-row excluding
+  `users.password_hash` salts. Live probe (throwaway LIBDESK_DBs,
+  ports 5191/5192): catalog + members load on both, browser console
+  0 errors on both; screenshots
+  `screenshots/upgrade/scale-s1-before-catalog.png` and
+  `scale-s1-after-catalog.png` (40/40 titles, identical -- the
+  no-visible-change proof). Pools: 134 given / 223 family names,
+  102 categories. Behavior-logic lines: see PR body count.

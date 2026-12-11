@@ -34,6 +34,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 import app as app_module
 import libdesk_math as dm
 import seed
+import seed_data
 import support
 from support import ensure_support_schema
 from reports import (
@@ -94,7 +95,7 @@ def main() -> int:
         # main database. Non-dev records further down flip it off locally
         # (and restore it), never relying on any TESTING bypass.
         os.environ["LIBDESK_DEV"] = "1"
-        seed.seed_database(db_path, verbose=False)
+        seed.seed_database(db_path, verbose=False, scale=seed_data.SMALL)
 
         app_module.app.config.update(
             TESTING=True,
@@ -171,14 +172,9 @@ def main() -> int:
                 """
             )
         }
-        expected_seed_counts = {
-            "books": 40,
-            "copies": 90,
-            "members": 25,
-            "loans": 40,
-            "active": 28,
-            "overdue": 12,
-        }
+        # Decision 11: SMALL keeps today's numbers as its expectation
+        # table (single source in seed_data); FULL recomputation is S8.
+        expected_seed_counts = dict(seed_data.SMALL.expected_counts)
         record(
             "seed counts match the brief",
             seed_counts == expected_seed_counts,
@@ -1194,7 +1190,7 @@ def main() -> int:
                     probe.close()
 
             # Fresh-directory seeding creates no spurious backup.
-            seed.seed_database(probe_dir / "fresh.db", verbose=False)
+            seed.seed_database(probe_dir / "fresh.db", verbose=False, scale=seed_data.SMALL)
             fresh_backups = list(probe_dir.glob("fresh.backup-*.db"))
 
             target = probe_dir / "sentinel.db"
@@ -1216,7 +1212,7 @@ def main() -> int:
 
             _real_seed_datetime = seed.datetime
             seed.datetime = _FixedDatetime
-            seed.seed_database(target, verbose=False)
+            seed.seed_database(target, verbose=False, scale=seed_data.SMALL)
             backups = sorted(probe_dir.glob("sentinel.backup-*.db"))
             backup_bytes = backups[0].read_bytes() if backups else b""
             backup_sentinel = (
@@ -1242,13 +1238,10 @@ def main() -> int:
                 }
             finally:
                 counts_conn.close()
-            expected = {
-                "books": 40, "copies": 90, "members": 25,
-                "loans": 40, "active": 28, "overdue": 12,
-            }
+            expected = dict(seed_data.SMALL.expected_counts)
 
             # A second seed must not overwrite the first backup.
-            seed.seed_database(target, verbose=False)
+            seed.seed_database(target, verbose=False, scale=seed_data.SMALL)
             seed.datetime = _real_seed_datetime
             backups_after = sorted(probe_dir.glob("sentinel.backup-*.db"))
             first_backup = probe_dir / "sentinel.backup-20260101-010101.db"
@@ -1267,7 +1260,7 @@ def main() -> int:
             # the raw bytes are preserved and the rebuild proceeds.
             corrupt = probe_dir / "corrupt.db"
             corrupt.write_bytes(b"this is not a sqlite database")
-            seed.seed_database(corrupt, verbose=False)
+            seed.seed_database(corrupt, verbose=False, scale=seed_data.SMALL)
             corrupt_backups = sorted(probe_dir.glob("corrupt.backup-*.db"))
             corrupt_conn = sqlite3.connect(corrupt)
             try:
@@ -1280,7 +1273,7 @@ def main() -> int:
                 len(corrupt_backups) == 1
                 and corrupt_backups[0].read_bytes()
                 == b"this is not a sqlite database"
-                and corrupt_fresh == (40,)
+                and corrupt_fresh == (seed_data.SMALL.books_target,)
             )
 
             # WAL database with an uncheckpointed committed row, left by
@@ -1306,7 +1299,7 @@ def main() -> int:
             wal_before = sorted(
                 p.name for p in probe_dir.glob("wal-sentinel.db-*")
             )
-            seed.seed_database(wal_target, verbose=False)
+            seed.seed_database(wal_target, verbose=False, scale=seed_data.SMALL)
             wal_backups = sorted(probe_dir.glob("wal-sentinel.backup-*.db"))
             wal_ok = (
                 "wal-sentinel.db-wal" in wal_before
@@ -4008,7 +4001,8 @@ def main() -> int:
             finally:
                 probe.close()
             return (
-                books == 40 and copies == 90,
+                books == seed_data.SMALL.books_target
+                and copies == seed_data.SMALL.copies_target,
                 f"LIBDESK_DB target rebuilt in temp dir: books={books}, copies={copies}",
             )
 
@@ -5757,7 +5751,7 @@ def main() -> int:
         def test_seeded_zero_holds():
             seeded = conn.execute("SELECT COUNT(*) FROM holds").fetchone()[0]
             fresh_path = Path(temp_dir) / "fresh-holds.db"
-            seed.seed_database(fresh_path, verbose=False)
+            seed.seed_database(fresh_path, verbose=False, scale=seed_data.SMALL)
             fresh = sqlite3.connect(fresh_path)
             try:
                 fresh_count = fresh.execute(
@@ -6417,7 +6411,7 @@ def main() -> int:
             # Fresh seeded DB only: earlier merged records legitimately
             # assess fines on this shared DB by returning overdue loans.
             fresh_path = Path(temp_dir) / "fresh-fines.db"
-            seed.seed_database(fresh_path, verbose=False)
+            seed.seed_database(fresh_path, verbose=False, scale=seed_data.SMALL)
             fresh = sqlite3.connect(fresh_path)
             try:
                 count = fresh.execute(
@@ -7284,7 +7278,7 @@ def main() -> int:
             # generate notification rows on this shared DB via student
             # portal loads. A fresh seed starts with zero rows.
             fresh_path = Path(temp_dir) / "fresh-notif.db"
-            seed.seed_database(fresh_path, verbose=False)
+            seed.seed_database(fresh_path, verbose=False, scale=seed_data.SMALL)
             fresh = sqlite3.connect(fresh_path)
             try:
                 count = fresh.execute(
@@ -8777,7 +8771,7 @@ def main() -> int:
             finally:
                 mconn.close()
             fresh_path = Path(temp_dir) / "fresh.db"
-            seed.seed_database(fresh_path, verbose=False)
+            seed.seed_database(fresh_path, verbose=False, scale=seed_data.SMALL)
             fconn = sqlite3.connect(fresh_path, isolation_level=None)
             try:
                 status_counts = dict(fconn.execute(
@@ -9344,6 +9338,358 @@ def main() -> int:
                 f"login/login_failed/book/member/settings/borrow/return rows, "
                 f"refusal silent, no secrets, student+anon refused, "
                 f"newest-first verified ({audit_count()} rows total)"
+            )
+
+        # ------------------------------------------------------------------
+        # PR-S1: seed generator core + scale profiles (no visible change)
+        # ------------------------------------------------------------------
+        def test_s1_small_profile_exact():
+            fresh = Path(temp_dir) / "s1-small.db"
+            seed.seed_database(
+                fresh, today=date(2026, 1, 15), verbose=False,
+                scale=seed_data.SMALL,
+            )
+            probe = sqlite3.connect(fresh)
+            try:
+                counts = {
+                    t: probe.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    for t in ("books", "copies", "members", "loans", "users")
+                }
+                member1 = probe.execute(
+                    "SELECT name FROM members WHERE id = 1"
+                ).fetchone()
+                book1 = probe.execute(
+                    "SELECT title, author, isbn FROM books WHERE id = 1"
+                ).fetchone()
+                hashes = dict(
+                    probe.execute("SELECT username, password_hash FROM users").fetchall()
+                )
+                copy_status = dict(
+                    probe.execute(
+                        "SELECT status, COUNT(*) FROM copies GROUP BY status"
+                    ).fetchall()
+                )
+                loan1 = probe.execute(
+                    "SELECT copy_id, member_id, returned_on FROM loans WHERE id = 1"
+                ).fetchone()
+            finally:
+                probe.close()
+            expected = dict(seed_data.SMALL.expected_counts)
+            ok = (
+                counts["books"] == expected["books"]
+                and counts["copies"] == expected["copies"]
+                and counts["members"] == expected["members"]
+                and counts["loans"] == expected["loans"]
+                and counts["users"] == seed_data.SMALL.total_users == 2
+                and member1 == ("Alicia Ramos",)
+                and book1 == (
+                    "Discrete Mathematics and Its Applications",
+                    "Kenneth H. Rosen", "9780000000001",
+                )
+                and copy_status.get("on_loan") == expected["active"]
+                and copy_status.get("available") == expected["copies"] - expected["active"]
+                and loan1 == (1, 1, None)
+                and check_password_hash(hashes.get("librarian", ""), "library123")
+                and check_password_hash(hashes.get("student", ""), "student123")
+                and not check_password_hash(hashes.get("librarian", ""), "wrong-password")
+                and not check_password_hash(hashes.get("student", ""), "library123")
+            )
+            return ok, (
+                f"counts={counts} member1={member1} book1={book1} "
+                f"copy_status={copy_status} loan1={loan1}; flagship logins verified"
+            )
+
+        def test_s1_seed_determinism():
+            dumps = []
+            sampled_hashes = []
+            for label in ("a", "b"):
+                path = Path(temp_dir) / f"s1-det-{label}.db"
+                seed.seed_database(
+                    path, today=date(2026, 1, 15), verbose=False,
+                    scale=seed_data.SMALL,
+                )
+                probe = sqlite3.connect(path)
+                try:
+                    tables = [
+                        r[0] for r in probe.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' "
+                            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                        )
+                    ]
+                    dump = {}
+                    for table in tables:
+                        cols = [
+                            r[1] for r in probe.execute(f"PRAGMA table_info({table})")
+                        ]
+                        rows = probe.execute(
+                            f"SELECT * FROM {table} ORDER BY rowid"
+                        ).fetchall()
+                        if "password_hash" in cols:
+                            hi = cols.index("password_hash")
+                            rows = [
+                                tuple("" if i == hi else v for i, v in enumerate(row))
+                                for row in rows
+                            ]
+                        dump[table] = rows
+                    dumps.append(dump)
+                    sampled_hashes.append(dict(
+                        probe.execute(
+                            "SELECT username, password_hash FROM users ORDER BY username"
+                        ).fetchall()
+                    ))
+                finally:
+                    probe.close()
+            ok = dumps[0] == dumps[1] and check_password_hash(
+                sampled_hashes[1]["librarian"], "library123"
+            ) and check_password_hash(sampled_hashes[1]["student"], "student123")
+            differing = [
+                t for t in dumps[0] if dumps[0].get(t) != dumps[1].get(t)
+            ]
+            return ok, (
+                f"tables compared={sorted(dumps[0])} differing={differing}; "
+                f"hashes verify against dev passwords (salts excluded)"
+            )
+
+        def test_s1_seed_books_validator():
+            fixtures = Path(__file__).resolve().parent / "tests" / "fixtures"
+            bounds = dict(min_per_category=2, max_share=0.6, min_categories=2)
+
+            def fixture_errors(name):
+                try:
+                    records = seed_data.load_seed_books(fixtures / name)
+                except seed_data.SeedBookError as exc:
+                    return [str(exc)]
+                return seed_data.validate_seed_books(
+                    records, canonical=seed.BOOKS, **bounds
+                )
+
+            valid = fixture_errors("seed_books_valid.jsonl")
+            records = seed_data.load_seed_books(fixtures / "seed_books_valid.jsonl")
+            isbn10_ok = (
+                seed_data.normalize_isbn13("0-306-40615-2") == "9780306406157"
+            )
+            canonical_dup = seed_data.validate_seed_books(
+                [{
+                    "title": seed.BOOKS[0][0], "author": seed.BOOKS[0][1],
+                    "category": "Computer Science", "isbn13": None,
+                    "source": "open_library", "source_id": "OL1W",
+                }],
+                canonical=seed.BOOKS,
+                min_per_category=1, max_share=1.0, min_categories=1,
+            )
+            # Comma-form multi-word surname keys like the plain form
+            # (sol-loop S1-1): "Van Dalen, Dirk" == "Dirk van Dalen".
+            comma_dup = seed_data.validate_seed_books(
+                [{
+                    "title": seed.BOOKS[5][0], "author": "Van Dalen, Dirk",
+                    "category": "Logic", "isbn13": None,
+                    "source": "open_library", "source_id": "OL2W",
+                }],
+                canonical=seed.BOOKS,
+                min_per_category=1, max_share=1.0, min_categories=1,
+            )
+            empty_errors = seed_data.validate_seed_books([])
+            dup_source = seed_data.validate_seed_books(
+                [
+                    {"title": "Fixture One", "author": "Doe, Jane",
+                     "category": "Logic", "isbn13": None,
+                     "source": "open_library", "source_id": "OL3W"},
+                    {"title": "Fixture Two", "author": "Roe, Richard",
+                     "category": "Logic", "isbn13": None,
+                     "source": "open_library", "source_id": "OL3W"},
+                    {"title": "Fixture Three", "author": "Smith, John",
+                     "category": "Logic", "isbn13": None,
+                     "source": "open_library", "source_id": "/works/OL3W"},
+                ],
+                min_per_category=1, max_share=1.0, min_categories=1,
+            )
+            cases = {
+                "bad_checksum": ("seed_books_bad_checksum.jsonl", "checksum"),
+                "duplicate": ("seed_books_duplicate.jsonl", "duplicate (title, surname)"),
+                "unknown_category": ("seed_books_unknown_category.jsonl", "unknown category"),
+                "missing_source_id": ("seed_books_missing_source_id.jsonl", "missing source_id"),
+            }
+            rejected = {
+                label: any(needle in err for err in fixture_errors(fname))
+                for label, (fname, needle) in cases.items()
+            }
+            ok = (
+                valid == []
+                and len(records) == 6
+                and isbn10_ok
+                and all(rejected.values())
+                and any("canonical" in e for e in canonical_dup)
+                and any("canonical" in e for e in comma_dup)
+                and any("empty" in e for e in empty_errors)
+                and any("duplicate source_id" in e for e in dup_source)
+                and any("record 3: duplicate source_id" in e for e in dup_source)
+            )
+            return ok, (
+                f"valid_errors={valid} isbn10_normalizes={isbn10_ok} "
+                f"rejected={rejected} canonical_dup={canonical_dup} "
+                f"comma_dup={comma_dup} empty={empty_errors} dup_source={dup_source}"
+            )
+
+        def test_s1_profile_selection():
+            repo = Path(__file__).resolve().parent
+            unset = seed_data.resolve_seed_scale(environ={})
+            small_env = seed_data.resolve_seed_scale(
+                environ={seed_data.PROFILE_ENV: "small"}
+            )
+            explicit_wins = seed_data.resolve_seed_scale(
+                "full", environ={seed_data.PROFILE_ENV: "small"}
+            )
+            try:
+                seed_data.resolve_seed_scale(environ={seed_data.PROFILE_ENV: "bogus"})
+                bogus_rejected = False
+            except ValueError:
+                bogus_rejected = True
+            entrypoints_small = all(
+                "scale=seed_data.SMALL" in (repo / rel).read_text(encoding="utf-8")
+                for rel in ("api/index.py", "app.py", "wsgi.py")
+            )
+            saved_env = {
+                k: os.environ.get(k) for k in ("LIBDESK_DEV", "LIBDESK_BOOTSTRAP_PASSWORD")
+            }
+            try:
+                os.environ.pop("LIBDESK_DEV", None)
+                os.environ.pop("LIBDESK_BOOTSTRAP_PASSWORD", None)
+                fresh = Path(temp_dir) / "s1-nondev.db"
+                seed.seed_database(
+                    fresh, today=date(2026, 1, 15), verbose=False,
+                    scale=seed_data.SMALL,
+                )
+                probe = sqlite3.connect(fresh)
+                try:
+                    nondev_users = probe.execute(
+                        "SELECT COUNT(*) FROM users"
+                    ).fetchone()[0]
+                    nondev_books = probe.execute(
+                        "SELECT COUNT(*) FROM books"
+                    ).fetchone()[0]
+                finally:
+                    probe.close()
+            finally:
+                for key, value in saved_env.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+            # FULL in PR-S1: canonical core only, warning even with
+            # verbose=False (sol-loop S1-3), never silent.
+            import contextlib as _contextlib
+
+            full_err = io.StringIO()
+            full_path = Path(temp_dir) / "s1-full-unwired.db"
+            with _contextlib.redirect_stderr(full_err):
+                seed.seed_database(
+                    full_path, today=date(2026, 1, 15), verbose=False,
+                    scale=seed_data.FULL,
+                )
+            full_probe = sqlite3.connect(full_path)
+            try:
+                full_books = full_probe.execute(
+                    "SELECT COUNT(*) FROM books"
+                ).fetchone()[0]
+            finally:
+                full_probe.close()
+            full_warned = "canonical core only" in full_err.getvalue()
+            ok = (
+                unset is seed_data.FULL
+                and small_env is seed_data.SMALL
+                and full_warned
+                and full_books == seed_data.SMALL.books_target
+                and explicit_wins is seed_data.FULL
+                and bogus_rejected
+                and entrypoints_small
+                and nondev_users == 0
+                and nondev_books == seed_data.SMALL.books_target
+            )
+            return ok, (
+                f"unset->{unset.name} env_small->{small_env.name} "
+                f"explicit={explicit_wins.name} bogus_rejected={bogus_rejected} "
+                f"entrypoints_small={entrypoints_small} "
+                f"nondev_users={nondev_users} nondev_books={nondev_books} "
+                f"full_unwired_books={full_books} full_warned={full_warned}"
+            )
+
+        def test_s1_pools_generators_constants():
+            import random as _random
+
+            members1 = seed_data.generate_member_names(
+                50, _random.Random(7), exclude=seed.MEMBER_NAMES
+            )
+            members2 = seed_data.generate_member_names(
+                50, _random.Random(7), exclude=seed.MEMBER_NAMES
+            )
+            staff = seed_data.generate_staff_names(25, _random.Random(9))
+            # Rendered-form exclusion also blocks the pair (sol-loop S1-5).
+            rendered_excluded = seed_data.generate_member_names(
+                50, _random.Random(7), exclude={"Thomas M. Wells"}
+            )
+            cache: dict = {}
+            hash1 = seed_data.dev_password_hash("student123", cache)
+            hash2 = seed_data.dev_password_hash("student123", cache)
+            minimum_taxonomy = (
+                "Computer Science", "Mind & Cognition",
+                "Business, Management & Marketing", "Translation Studies",
+                "Statistics & Probability", "Nursing & Public Health",
+                "Gardening, Crafts & Hobbies",
+                "Literature — Philippine & Southeast Asian",
+                "Philippine History & Culture", "Mystery & Detective",
+                "Children's Literature", "Study Skills & Learning",
+                "Language Arts & Readers",
+            )
+            full = seed_data.FULL
+            ok = (
+                len(seed_data.GIVEN_NAMES) >= 120
+                and len(set(seed_data.GIVEN_NAMES)) == len(seed_data.GIVEN_NAMES)
+                and len(seed_data.FAMILY_NAMES) >= 180
+                and len(set(seed_data.FAMILY_NAMES)) == len(seed_data.FAMILY_NAMES)
+                and len(seed_data.CATEGORIES) >= 100
+                and len(set(seed_data.CATEGORIES)) == len(seed_data.CATEGORIES)
+                and all(c in seed_data.CATEGORIES for c in minimum_taxonomy)
+                and members1 == members2
+                and len(members1) == 50
+                and len(set(members1)) == 50
+                and not (set(members1) & set(seed.MEMBER_NAMES))
+                and not any(
+                    n.startswith("Thomas") and n.endswith("Wells")
+                    for n in rendered_excluded
+                )
+                and len(staff) == 25
+                and len(set(staff)) == 25
+                and hash1 == hash2
+                and check_password_hash(hash1, "student123")
+                and seed_data.dev_password_hash("library123", cache) != hash1
+                and full.members == 1500
+                and full.student_users == 1500
+                and full.librarian_users == 25
+                and full.admin_users == 3
+                and full.total_users == 1528
+                and full.generated_active_loans == 4000
+                and full.generated_returned_loans == 12000
+                and full.canonical_loans == 40
+                and full.total_loans_target == 16040  # 40 canonical + 16,000 generated
+                and full.holds_target == 900
+                and full.books_target == 10000
+                and sum(seed_data.COPY_COUNT_WEIGHTS.values()) == 100
+                and seed_data.COPY_COUNT_WEIGHTS == {1: 30, 2: 30, 3: 25, 4: 10, 5: 5}
+                and seed_data.LOAN_LENGTH_DAYS == (7, 14, 21)
+                and seed_data.RENEWAL_COUNTS == (0, 1, 2)
+                and seed_data.ACTIVE_DUE_OFFSET_DAYS == (-40, 21)
+                and set(seed_data.COURSES) <= set(seed_data.FULL_COURSES)
+                and len(seed_data.FULL_COURSES) == 12
+                and seed_data.SMALL.expected_counts == {
+                    "books": 40, "copies": 90, "members": 25,
+                    "loans": 40, "active": 28, "overdue": 12,
+                }
+            )
+            return ok, (
+                f"given={len(seed_data.GIVEN_NAMES)} family={len(seed_data.FAMILY_NAMES)} "
+                f"categories={len(seed_data.CATEGORIES)} members_sample={members1[:2]} "
+                f"staff_sample={staff[:2]} full_users={full.total_users} "
+                f"full_loans_target={full.total_loans_target}"
             )
 
         # ------------------------------------------------------------------
@@ -10260,6 +10606,11 @@ def main() -> int:
             test_ann_authz,
         )
         run_test("audit log records actions without secrets", test_audit_log)
+        run_test("PR-S1 SMALL profile reproduces today's DB exactly", test_s1_small_profile_exact)
+        run_test("PR-S1 determinism: two seeds identical modulo password salts", test_s1_seed_determinism)
+        run_test("PR-S1 seed_books loader/validator fixtures", test_s1_seed_books_validator)
+        run_test("PR-S1 profile selection + non-dev zero demo users", test_s1_profile_selection)
+        run_test("PR-S1 name pools, generators, taxonomy, FULL constants", test_s1_pools_generators_constants)
 
         conn.close()
 

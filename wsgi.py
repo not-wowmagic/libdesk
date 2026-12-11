@@ -48,8 +48,9 @@ def _ensure_seeded() -> None:
     db_path = Path(app.config["DB_PATH"])
     if not db_path.exists() or db_path.stat().st_size == 0:
         import seed
+        import seed_data
 
-        seed.seed_database(db_path)
+        seed.seed_database(db_path, scale=seed_data.SMALL)
 
 
 if __name__ == "__main__":

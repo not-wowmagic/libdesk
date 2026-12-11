@@ -35,10 +35,11 @@ def _seed_once() -> None:
     # deployment serves a locked-out login until LIBDESK_BOOTSTRAP_*
     # is set, instead of serving nothing at all.
     import seed
+    import seed_data
 
     staging = DB_PATH.with_name(f"libdesk.{os.getpid()}.seed.db")
     try:
-        seed.seed_database(staging, verbose=False)
+        seed.seed_database(staging, verbose=False, scale=seed_data.SMALL)
         os.replace(staging, DB_PATH)
     except OSError:
         # A concurrent instance may have finished first, which is fine.

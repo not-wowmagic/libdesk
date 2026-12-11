@@ -5065,8 +5065,9 @@ if __name__ == "__main__":
                 "demo data."
             )
         import seed
+        import seed_data
 
-        seed.seed_database(db_path)
+        seed.seed_database(db_path, scale=seed_data.SMALL)
     # Same names as wsgi.py: LIBDESK_HOST/LIBDESK_PORT, with PORT kept as a
     # fallback for the long-standing local-dev spelling. The default bind
     # stays loopback; public exposure is via the TLS proxy (see README).

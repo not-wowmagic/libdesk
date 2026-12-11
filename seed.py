@@ -13,9 +13,11 @@ from __future__ import annotations
 import os
 import random
 import sqlite3
+import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from seed_data import COURSES, SEED_RNG_SEED, SMALL, resolve_seed_scale
 from support import (
     BOOTSTRAP_PASSWORD_ENV,
     bootstrap_credentials,
@@ -26,7 +28,7 @@ from support import (
 # LIBDESK_DB names the rebuild target when set (production keeps the
 # database outside the repo); the repo-local libdesk.db is the default.
 DB_PATH = Path(os.environ.get("LIBDESK_DB") or Path(__file__).resolve().with_name("libdesk.db"))
-RANDOM_SEED = 20261124
+RANDOM_SEED = SEED_RNG_SEED
 
 SCHEMA_SQL = """
 CREATE TABLE books (
@@ -143,13 +145,6 @@ MEMBER_NAMES = [
     "Vanessa Lucero",
     "Wilfredo Perez",
     "Xenia Robles",
-]
-
-COURSES = [
-    "BS Computer Science",
-    "BS Information Technology",
-    "BS Information Systems",
-    "BS Data Science",
 ]
 
 # 28 active loans. 12 of these are overdue (negative due offset).
@@ -277,12 +272,25 @@ def _backup_existing_database(target: Path) -> Path | None:
 
 
 def seed_database(path: str | Path = DB_PATH, today: date | None = None,
-                  verbose: bool = True) -> Path:
+                  verbose: bool = True, scale=None) -> Path:
     """Delete and rebuild the database at *path*.
 
     ``today`` exists for deterministic checks; the app and CLI use the
-    actual current date.
+    actual current date. *scale* is a SeedScale (or profile name);
+    programmatic callers pass it explicitly and the legacy default is
+    SMALL, which reproduces today's dataset exactly. FULL is not
+    wired until PR-S4b/PR-S5/PR-S6: it seeds the canonical core and
+    warns (campaign log decision D-S1-1).
     """
+    scale = resolve_seed_scale(scale, default="small")
+    if scale.name == "full":
+        # Unconditional (not verbose-gated): a FULL seed in PR-S1 is
+        # the canonical core only -- never silently (D-S1-1).
+        print(
+            "profile full: canonical core only in PR-S1 "
+            "(FULL wiring lands in PR-S4b/PR-S5/PR-S6)",
+            file=sys.stderr,
+        )
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     # Preserve whatever is being replaced; _delete_if_exists below also
@@ -299,55 +307,66 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA_SQL)
 
-        for book_id, (title, author, category) in enumerate(BOOKS, start=1):
-            isbn = f"97800000{book_id:05d}"
-            conn.execute(
-                "INSERT INTO books (id, title, author, isbn, category) VALUES (?, ?, ?, ?, ?)",
-                (book_id, title, author, isbn, category),
-            )
+        conn.executemany(
+            "INSERT INTO books (id, title, author, isbn, category) VALUES (?, ?, ?, ?, ?)",
+            [
+                (book_id, title, author, f"97800000{book_id:05d}", category)
+                for book_id, (title, author, category) in enumerate(BOOKS, start=1)
+            ],
+        )
 
+        copy_rows = []
         copy_id = 0
         for book_id in range(1, len(BOOKS) + 1):
-            copy_count = 3 if book_id <= 10 else 2
-            for _ in range(copy_count):
+            for _ in range(3 if book_id <= 10 else 2):
                 copy_id += 1
-                conn.execute(
-                    "INSERT INTO copies (id, book_id, accession_no, status) "
-                    "VALUES (?, ?, ?, 'available')",
-                    (copy_id, book_id, f"A{copy_id:04d}"),
-                )
+                copy_rows.append((copy_id, book_id, f"A{copy_id:04d}"))
+        conn.executemany(
+            "INSERT INTO copies (id, book_id, accession_no, status) "
+            "VALUES (?, ?, ?, 'available')",
+            copy_rows,
+        )
 
-        for member_id, name in enumerate(MEMBER_NAMES, start=1):
-            course = rng.choice(COURSES)
-            year_level = rng.randint(1, 4)
-            conn.execute(
-                "INSERT INTO members (id, name, course, year_level) VALUES (?, ?, ?, ?)",
-                (member_id, name, course, year_level),
-            )
+        # RNG call order per member is unchanged from the pre-refactor
+        # seed, so SMALL member courses/years reproduce exactly.
+        conn.executemany(
+            "INSERT INTO members (id, name, course, year_level) VALUES (?, ?, ?, ?)",
+            [
+                (member_id, name, rng.choice(COURSES), rng.randint(1, 4))
+                for member_id, name in enumerate(MEMBER_NAMES, start=1)
+            ],
+        )
 
         # Portal accounts and editable library settings. These are extra
         # support tables; the four required tables above are unchanged.
         ensure_support_schema(conn)
 
+        active_rows = []
         for cid, mid, due_offset, length in ACTIVE_LOANS:
             due = day + timedelta(days=due_offset)
-            borrowed = due - timedelta(days=length)
-            conn.execute(
-                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
-                "VALUES (?, ?, ?, ?, NULL)",
-                (cid, mid, _iso(borrowed), _iso(due)),
-            )
-            conn.execute("UPDATE copies SET status = 'on_loan' WHERE id = ?", (cid,))
+            active_rows.append((cid, mid, _iso(due - timedelta(days=length)), _iso(due)))
+        conn.executemany(
+            "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+            "VALUES (?, ?, ?, ?, NULL)",
+            active_rows,
+        )
+        conn.executemany(
+            "UPDATE copies SET status = 'on_loan' WHERE id = ?",
+            [(cid,) for cid, *_rest in ACTIVE_LOANS],
+        )
 
+        returned_rows = []
         for cid, mid, borrowed_offset, length, returned_offset in RETURNED_LOANS:
             borrowed = day + timedelta(days=borrowed_offset)
-            due = borrowed + timedelta(days=length)
-            returned = day + timedelta(days=returned_offset)
-            conn.execute(
-                "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (cid, mid, _iso(borrowed), _iso(due), _iso(returned)),
+            returned_rows.append(
+                (cid, mid, _iso(borrowed), _iso(borrowed + timedelta(days=length)),
+                 _iso(day + timedelta(days=returned_offset)))
             )
+        conn.executemany(
+            "INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on) "
+            "VALUES (?, ?, ?, ?, ?)",
+            returned_rows,
+        )
 
         # State checks: the seed must satisfy the brief and the transaction
         # rules the application relies on.
@@ -364,14 +383,9 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                 (_iso(day),),
             ).fetchone()[0],
         }
-        assert counts == {
-            "books": 40,
-            "copies": 90,
-            "members": 25,
-            "loans": 40,
-            "active": 28,
-            "overdue": 12,
-        }, counts
+        # FULL unwired in PR-S1 seeds the canonical core (D-S1-1), so
+        # its expectation table is SMALL's until PR-S4b/PR-S5/PR-S6.
+        assert counts == (scale.expected_counts or SMALL.expected_counts), counts
 
         # Every on-loan copy has exactly one active loan, and every active
         # loan points at an on-loan copy.
@@ -457,4 +471,8 @@ if __name__ == "__main__":
             f"{BOOTSTRAP_PASSWORD_ENV} to seed the catalog with a "
             "bootstrap librarian instead of demo accounts."
         )
-    seed_database()
+    try:
+        cli_scale = resolve_seed_scale(default="full")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    seed_database(scale=cli_scale)
