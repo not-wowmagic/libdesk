@@ -4790,20 +4790,234 @@ def waive_fine(fine_id: int):
 # Insights (math, presented as practical signals)
 # ---------------------------------------------------------------------------
 
-@app.get("/insights")
-@librarian_required
-def insights():
-    db = get_db()
+# Decision 9 (PR-S7a): the math core reads whole tables -- O(members x books)
+# for the grid, O(members^2 x books) for reader connections and O(authors^3)
+# for the closure -- so at library scale the route renders a bounded,
+# LABELLED slice instead. libdesk_math keeps its signatures and keeps reading
+# `members`, `books`, `copies` and `loans`; this caller scopes those four
+# names by shadowing them with TEMP tables built from filtered, LIMITed SQL
+# (SQLite resolves an unqualified name in temp before main on the same
+# connection, so every math call below sees only the slice).
+INSIGHTS_MEMBER_SLICE = 100
+INSIGHTS_BOOK_SLICE = 100
+INSIGHTS_AUTHOR_CAP = 120
+
+_INSIGHTS_TEMP_TABLES = ("loans", "copies", "books", "members")
+
+
+def _insights_drop_temp(db: sqlite3.Connection) -> None:
+    for name in _INSIGHTS_TEMP_TABLES:
+        db.execute(f"DROP TABLE IF EXISTS temp.{name}")
+
+
+def _insights_search(column: str, term: str) -> tuple[str, list[str]]:
+    """WHERE fragment for one search box, using the app's escaped-LIKE rule."""
+    if column not in ("name", "title", "author"):
+        raise ValueError(f"unsupported search column: {column}")
+    if not term:
+        return "", []
+    like = _like_pattern(term)
+    return f" WHERE {column} LIKE ? ESCAPE '\\'", [like]
+
+
+def insights_scope(
+    db: sqlite3.Connection, member_q: str = "", book_q: str = ""
+) -> dict:
+    """Build the bounded input slice the Insights math runs on.
+
+    Defaults to the first INSIGHTS_MEMBER_SLICE members and first
+    INSIGHTS_BOOK_SLICE books by id; the search terms narrow those with the
+    same escaped-LIKE semantics as the catalog and members pages. Returns the
+    counts the page must show, totals included, so nothing is truncated
+    silently.
+    """
+    _insights_drop_temp(db)
+    totals = {
+        "members": db.execute("SELECT COUNT(*) FROM main.members").fetchone()[0],
+        "books": db.execute("SELECT COUNT(*) FROM main.books").fetchone()[0],
+        "authors": db.execute(
+            "SELECT COUNT(DISTINCT author) FROM main.books"
+        ).fetchone()[0],
+        "copies": db.execute("SELECT COUNT(*) FROM main.copies").fetchone()[0],
+    }
+
+    member_where, member_params = _insights_search("name", member_q)
+    book_where, book_params = "", []
+    if book_q:
+        book_where = (
+            " WHERE title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\'"
+        )
+        like = _like_pattern(book_q)
+        book_params = [like, like]
+
+    db.execute(
+        "CREATE TEMP TABLE members AS "
+        "SELECT id, name, course, year_level FROM main.members"
+        + member_where
+        + " ORDER BY id LIMIT ?",
+        [*member_params, INSIGHTS_MEMBER_SLICE],
+    )
+    db.execute(
+        "CREATE TEMP TABLE books AS "
+        "SELECT id, title, author, category FROM main.books"
+        + book_where
+        + " ORDER BY id LIMIT ?",
+        [*book_params, INSIGHTS_BOOK_SLICE],
+    )
+    db.execute(
+        "CREATE TEMP TABLE copies AS SELECT * FROM main.copies "
+        "WHERE book_id IN (SELECT id FROM temp.books)"
+    )
+    # Grid and connection inputs: the sliced members' loans. Every later view
+    # re-scopes loans below, so no reader outside the slice reaches a mapping.
+    db.execute(
+        "CREATE TEMP TABLE loans AS SELECT l.* FROM main.loans l "
+        "JOIN temp.copies c ON c.id = l.copy_id "
+        "WHERE l.member_id IN (SELECT id FROM temp.members)"
+    )
+
+    def count(sql: str, params: list[str]) -> int:
+        return db.execute(sql, params).fetchone()[0]
+
+    return {
+        "member_q": member_q,
+        "book_q": book_q,
+        "members_shown": count("SELECT COUNT(*) FROM temp.members", []),
+        "members_total": totals["members"],
+        "members_matched": count(
+            "SELECT COUNT(*) FROM main.members" + member_where, member_params
+        ),
+        "books_shown": count("SELECT COUNT(*) FROM temp.books", []),
+        "books_total": totals["books"],
+        "books_matched": count(
+            "SELECT COUNT(*) FROM main.books" + book_where, book_params
+        ),
+        "authors_total": totals["authors"],
+        "authors_matched": count(
+            "SELECT COUNT(DISTINCT author) FROM main.books" + book_where,
+            book_params,
+        ),
+        "copies_total": totals["copies"],
+        "member_cap": INSIGHTS_MEMBER_SLICE,
+        "book_cap": INSIGHTS_BOOK_SLICE,
+        "author_cap": INSIGHTS_AUTHOR_CAP,
+    }
+
+
+def _insights_scope_titles(db: sqlite3.Connection) -> None:
+    """Widen loans to every member's loans of the sliced titles.
+
+    Demand and "most borrowed" are per-title facts, so they count real
+    circulation rather than only the sliced readers' loans.
+    """
+    db.execute("DROP TABLE IF EXISTS temp.loans")
+    db.execute(
+        "CREATE TEMP TABLE loans AS SELECT l.* FROM main.loans l "
+        "JOIN temp.copies c ON c.id = l.copy_id"
+    )
+
+
+def _insights_scope_authors(db: sqlite3.Connection, book_q: str = "") -> list[str]:
+    """Reslice books to the capped author set the closure runs on.
+
+    Warshall is cubic, so the node set is bounded by INSIGHTS_AUTHOR_CAP
+    authors (deterministic: author name, then the raw author string); the
+    books are those authors' titles and the loans are those books'.
+    """
+    where, params = "", []
+    if book_q:
+        like = _like_pattern(book_q)
+        where = " WHERE title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\'"
+        params = [like, like]
+    authors = [
+        row[0]
+        for row in db.execute(
+            "SELECT DISTINCT author FROM main.books"
+            + where
+            + " ORDER BY author COLLATE NOCASE, author LIMIT ?",
+            [*params, INSIGHTS_AUTHOR_CAP],
+        )
+    ]
+    for name in ("loans", "copies", "books"):
+        db.execute(f"DROP TABLE IF EXISTS temp.{name}")
+    if authors:
+        marks = ", ".join("?" for _ in authors)
+        db.execute(
+            "CREATE TEMP TABLE books AS SELECT id, title, author, category "
+            f"FROM main.books WHERE author IN ({marks})",
+            authors,
+        )
+    else:
+        db.execute(
+            "CREATE TEMP TABLE books AS SELECT id, title, author, category "
+            "FROM main.books WHERE 0"
+        )
+    db.execute(
+        "CREATE TEMP TABLE copies AS SELECT * FROM main.copies "
+        "WHERE book_id IN (SELECT id FROM temp.books)"
+    )
+    db.execute(
+        "CREATE TEMP TABLE loans AS SELECT l.* FROM main.loans l "
+        "JOIN temp.copies c ON c.id = l.copy_id"
+    )
+    return authors
+
+
+def insights_data(
+    db: sqlite3.Connection,
+    member_q: str = "",
+    book_q: str = "",
+    timings: dict | None = None,
+) -> dict:
+    """Everything the Insights template renders, computed on the slice.
+
+    ``timings`` is filled with the measured seconds of each view (check.py
+    reads it); it changes no behaviour.
+    """
+    def mark(name: str, started: float) -> None:
+        if timings is not None:
+            timings[name] = round(time.perf_counter() - started, 4)
+
+    # A caller may hand over a connection that still carries a previous
+    # slice; drop it before the whole-library mapping cards read the tables.
+    _insights_drop_temp(db)
+
+    # The two mapping cards are linear and cheap (measured 0.05s at FULL), so
+    # they stay whole-library: the concept is copy -> title over the catalog.
+    started = time.perf_counter()
+    copy_function = dm.copy_to_book(db)
+    member_function = dm.member_to_active_loans(db)
+    mark("mappings", started)
+
+    started = time.perf_counter()
+    scope = insights_scope(db, member_q, book_q)
+    mark("scope", started)
+
+    started = time.perf_counter()
     relation = dm.borrow_relation(db)
+    mark("grid", started)
+
+    started = time.perf_counter()
     co_relation = dm.co_borrow_relation(db, relation)
     properties = dm.relation_properties(
         co_relation["matrix"], co_relation["member_ids"]
     )
+    mark("connections", started)
+
+    started = time.perf_counter()
+    _insights_scope_titles(db)
     product = dm.product_rule(db)
+    popular = popular_books(db, limit=5)
+    mark("state_space", started)
+
+    started = time.perf_counter()
     shortage = dm.shortage_cases(db)
+    mark("demand", started)
+
+    started = time.perf_counter()
+    _insights_scope_authors(db, book_q)
     closure = dm.author_transitive_closure(db)
-    copy_function = dm.copy_to_book(db)
-    member_function = dm.member_to_active_loans(db)
+    mark("closure", started)
 
     member_names = {member["id"]: member["name"] for member in relation["members"]}
     book_titles = {book["id"]: book["title"] for book in relation["books"]}
@@ -4845,21 +5059,36 @@ def insights():
         )
     top_readers.sort(key=lambda row: (-row["connections"], row["name"]))
 
-    return render_template(
-        "insights.html",
-        relation=relation,
-        co_relation=co_relation,
-        properties=properties,
-        product=product,
-        shortage=shortage,
-        closure=closure,
-        copy_function=copy_function,
-        member_function=member_function,
-        witness=witness,
-        member_names=member_names,
-        top_readers=top_readers,
-        popular=popular_books(db, limit=5),
-    )
+    return {
+        "relation": relation,
+        "co_relation": co_relation,
+        "properties": properties,
+        "product": product,
+        "shortage": shortage,
+        "closure": closure,
+        "copy_function": copy_function,
+        "member_function": member_function,
+        "witness": witness,
+        "member_names": member_names,
+        "top_readers": top_readers,
+        "popular": popular,
+        "scope": scope,
+    }
+
+
+@app.get("/insights")
+@librarian_required
+def insights():
+    db = get_db()
+    member_q = (request.args.get("member_q") or "").strip()
+    book_q = (request.args.get("book_q") or "").strip()
+    try:
+        data = insights_data(db, member_q, book_q)
+    finally:
+        # The slice shadowed four table names on this connection; drop them so
+        # nothing after the render can read a half-scoped database.
+        _insights_drop_temp(db)
+    return render_template("insights.html", **data)
 
 
 @app.get("/matrix")

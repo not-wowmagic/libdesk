@@ -329,15 +329,18 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
             Path(__file__).resolve().with_name("seed_books.jsonl")
         )
         # Unconditional (not verbose-gated): every piece of the FULL
-        # seed is wired as of PR-S6 except app-side Insights scoping
-        # (PR-S7) -- never silently (D-S1-1 lineage, PR-S4b/S5/S6).
+        # seed is wired as of PR-S6; Insights is scoped as of PR-S7a and
+        # the member-detail surfaces are the one remaining app-side piece
+        # (PR-S7b) -- never silently (D-S1-1 lineage, PR-S4b/S5/S6/S7a).
         print(
             f"profile full: seed_books.jsonl catalog "
             f"({len(book_records)} books), generated copies, members "
             f"({scale.members}) and dev-mode users are wired (PR-S5); "
             f"generated loans ({scale.generated_loans}), holds "
             f"({scale.holds_target}) and fines are wired (PR-S6); "
-            "Insights scoping remains for PR-S7",
+            "Insights renders a labelled scoped slice (PR-S7a); "
+            "member-detail ready-to-borrow and recommendations scoping "
+            "remains for PR-S7b",
             file=sys.stderr,
         )
     target = Path(path)

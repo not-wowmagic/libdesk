@@ -16,6 +16,55 @@
   </div>
 </div>
 
+{% set members_total = "{:,}".format(scope.members_total) %}
+{% set books_total = "{:,}".format(scope.books_total) %}
+{% set authors_total = "{:,}".format(scope.authors_total) %}
+{% set copies_total = "{:,}".format(scope.copies_total) %}
+{% set members_label = members_total ~ " members" %}
+{% set books_label = books_total ~ " books" %}
+
+<form class="toolbar" method="get" action="{{ url_for('insights') }}" role="search">
+  <div class="search-field">
+    {{ icon("search") }}
+    <label class="visually-hidden" for="insights-member-q">Narrow the member slice by name</label>
+    <input type="search" id="insights-member-q" name="member_q"
+           value="{{ scope.member_q }}" placeholder="Member name…" autocomplete="off">
+  </div>
+  <div class="search-field">
+    {{ icon("search") }}
+    <label class="visually-hidden" for="insights-book-q">Narrow the title slice by title or author</label>
+    <input type="search" id="insights-book-q" name="book_q"
+           value="{{ scope.book_q }}" placeholder="Title or author…" autocomplete="off">
+  </div>
+  <button class="btn secondary" type="submit">{{ icon("filter") }} Apply</button>
+  {% if scope.member_q or scope.book_q %}
+    <a class="btn ghost" href="{{ url_for('insights') }}">Clear</a>
+  {% endif %}
+</form>
+
+<section class="card insight-wide" id="insights-scope">
+  <div class="card-head">
+    <div>
+      <h2>What this page reads</h2>
+      <p class="scope-line">
+        Showing {{ scope.members_shown }} of {{ members_label }}{% if scope.member_q %}
+        ({{ scope.members_matched }} match “{{ scope.member_q }}”){% endif %} ×
+        {{ scope.books_shown }} of {{ books_label }}{% if scope.book_q %}
+        ({{ scope.books_matched }} match “{{ scope.book_q }}”){% endif %} —
+        narrow with search.
+      </p>
+    </div>
+    <span class="badge navy">Scoped slice</span>
+  </div>
+  <p class="form-note">
+    Every matrix on this page is computed from that slice, not from the whole
+    library: the first {{ scope.member_cap }} members and the first
+    {{ scope.book_cap }} titles by id unless a search narrows them. The author
+    network additionally caps its node set at {{ scope.author_cap }} authors,
+    because its transitive closure grows with the cube of that number.
+  </p>
+</section>
+
 <div class="mini-stat-grid">
   <article class="mini-stat">
     <span class="stat-icon navy">{{ icon("chart") }}</span>
@@ -50,6 +99,10 @@
       <span>Rows: {{ relation.members|length }} members</span>
       <span>Columns: {{ relation.books|length }} titles</span>
     </div>
+    <p class="form-note scope-note">
+      Showing {{ scope.members_shown }} of {{ members_label }} ×
+      {{ scope.books_shown }} of {{ books_label }} — narrow with search.
+    </p>
 
     <div class="matrix-wrap">
       <div class="matrix" style="--cols: {{ relation.books|length }}">
@@ -127,6 +180,13 @@
       {{ co_relation.ones }} ordered pairs in the reader relation,
       {{ co_relation.off_diagonal_ones }} between different readers.
     </p>
+    <p class="form-note scope-note">
+      Showing {{ scope.members_shown }} of {{ members_label }} —
+      reader links within the {{ scope.books_shown }}-title slice of
+      {{ books_label }}. The relation scans one title column per reader, so it
+      reads the first {{ [relation.members|length, relation.books|length]|min }}
+      of those {{ relation.books|length }} titles.
+    </p>
 
     <div class="divider"></div>
     <h3 class="minor-title">Most connected readers</h3>
@@ -157,6 +217,12 @@
       </div>
       <span class="badge red">{{ shortage.total_shortfall }} short</span>
     </div>
+    <p class="form-note scope-note">
+      Showing demand for {{ scope.books_shown }} of {{ books_label }} —
+      narrow with search.{% if shortage.cases %}
+      Top {{ shortage.cases[:7]|length }} of {{ shortage.total_cases }} short
+      titles are listed below.{% endif %}
+    </p>
 
     {% if shortage.cases %}
       <div class="table-wrap">
@@ -197,6 +263,11 @@
       {{ product.copy_count }} copies × {{ product.length_count }} loan lengths
       ({{ product.loan_lengths|join(", ") }} days).
     </p>
+    <p class="form-note scope-note">
+      Copies of {{ scope.books_shown }} of {{ books_label }}:
+      {{ product.copy_count }} of {{ copies_total }} copies in the library, and
+      "Most borrowed" ranks those same titles.
+    </p>
     <div class="divider"></div>
     <h3 class="minor-title">Most borrowed</h3>
     <ol class="rank-list compact-rank">
@@ -228,6 +299,12 @@
       </div>
       <span class="badge navy">Live</span>
     </div>
+    <p class="form-note scope-note">
+      Whole library, not the slice: {{ copy_function.domain_size }} of
+      {{ copies_total }} copies → {{ copy_function.range_size }} of
+      {{ books_label }}, and {{ member_function.domain_size }} of
+      {{ members_label }} → active loan sets.
+    </p>
     <div class="model-grid">
       <div class="model-card">
         <span>Copies → titles</span>
@@ -252,9 +329,15 @@
     </div>
     <div class="author-grid">
       <div>
-        <p class="author-stat"><strong>{{ closure.author_count }}</strong> authors in the catalog</p>
+        <p class="author-stat"><strong>{{ closure.author_count }}</strong> of {{ authors_total }} authors in the network</p>
         <p class="author-stat"><strong>{{ closure.original_ones }}</strong> direct co-borrow links</p>
         <p class="author-stat"><strong>{{ closure.closure_ones }}</strong> links after transitive closure</p>
+        <p class="form-note scope-note">
+          Showing {{ closure.author_count }} of {{ authors_total }} authors{% if scope.book_q %}
+          ({{ scope.authors_matched }} match “{{ scope.book_q }}”){% endif %} —
+          the cap is {{ scope.author_cap }}, because the closure grows with the
+          cube of the node count; narrow with search to change the set.
+        </p>
         <p class="form-note">
           Transitive closure adds pairs connected by a chain, which is how the
           catalog surfaces related authors it would otherwise miss.
