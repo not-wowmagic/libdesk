@@ -219,21 +219,6 @@ def load_current_user() -> None:
         if g.user is None:
             session.clear()
 
-    # Acceptance checks post directly to /borrow and /return. Keep those
-    # endpoints working without a manual login while TESTING is on.
-    if g.user is None and app.config.get("TESTING"):
-        g.user = db.execute(
-            """
-            SELECT u.id, u.username, u.role, u.member_id, u.display_name,
-                   m.name AS member_name, m.course, m.year_level
-            FROM users u
-            LEFT JOIN members m ON m.id = u.member_id
-            WHERE u.role = 'librarian'
-            ORDER BY u.id
-            LIMIT 1
-            """
-        ).fetchone()
-
 
 def login_required(view):
     @wraps(view)
@@ -281,6 +266,14 @@ def inject_layout() -> dict:
     }
 
 
+# Verified against on the unknown-user path so it costs one real hash check,
+# like a wrong password for an existing user. Never authenticates anyone:
+# login still requires a user row.
+DUMMY_PASSWORD_HASH = generate_password_hash(
+    "libdesk-dummy-password-for-login-timing-only", method="pbkdf2:sha256"
+)
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if g.get("user") is not None:
@@ -302,9 +295,14 @@ def login():
                 "SELECT * FROM users WHERE username = ? COLLATE NOCASE",
                 (username,),
             ).fetchone()
-            if user is None or not check_password_hash(
-                user["password_hash"], password
-            ):
+            # Always verify one hash: unknown users check the dummy hash, so
+            # both failure paths pay the same verification cost and return
+            # the same message.
+            password_hash = (
+                user["password_hash"] if user is not None else DUMMY_PASSWORD_HASH
+            )
+            verified = check_password_hash(password_hash, password)
+            if user is None or not verified:
                 error = "Invalid username or password."
             else:
                 session.clear()

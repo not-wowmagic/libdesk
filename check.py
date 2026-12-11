@@ -86,6 +86,9 @@ def main() -> int:
             DB_PATH=str(db_path),
             SECRET_KEY="libdesk-check-secret",
         )
+        # PR #1 (merged ahead of this PR) registers /__check_boom after this
+        # line and its hardening tests call client.get(...); log this client
+        # in just before the run-test block, after that registration.
         client = app_module.app.test_client()
 
         # Registered before the first request so the 500 handler can be
@@ -631,6 +634,139 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Borrow and return through the real HTTP endpoints
         # ------------------------------------------------------------------
+        def real_login(username="librarian", password="library123", auth_client=None):
+            """Log in through the real /login route on a fresh client.
+
+            The session cookie comes only from the login response itself;
+            a fresh client stays logged out. Works whether or not a secret
+            gate guards the import, because it relies only on the app
+            config set above (TESTING/DB_PATH). PR-7 seam: fetch a CSRF
+            token here and add it to the login data, in this one place.
+            """
+            if auth_client is None:
+                auth_client = app_module.app.test_client()
+            response = auth_client.post(
+                "/login",
+                data={"username": username, "password": password},
+                follow_redirects=False,
+            )
+            return auth_client, response
+
+        def test_testing_never_authenticates():
+            # TESTING=True is set on the app config above. On its own it
+            # must authenticate nobody: every gated page redirects a fresh
+            # client to /login, and an unauthenticated POST /borrow books
+            # nothing.
+            fresh = app_module.app.test_client()
+            outcomes = {}
+            for path in ("/", "/catalog", "/members", "/circulation"):
+                page = fresh.get(path)
+                outcomes[path] = (
+                    page.status_code,
+                    page.headers.get("Location", ""),
+                )
+            active_before = conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+            ).fetchone()[0]
+            borrow = fresh.post(
+                "/borrow",
+                data={"member_id": member_ids[0], "copy_id": copy_ids[0], "days": 14},
+                follow_redirects=False,
+            )
+            active_after = conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+            ).fetchone()[0]
+            ok = all(
+                status in (301, 302) and "/login" in location
+                for status, location in outcomes.values()
+            ) and (
+                borrow.status_code in (301, 302)
+                and "/login" in borrow.headers.get("Location", "")
+                and active_after == active_before
+            )
+            return (
+                ok,
+                f"TESTING=True fresh client: {outcomes}, "
+                f"unauthenticated POST /borrow -> {borrow.status_code}, "
+                f"active loans stayed {active_before}",
+            )
+
+        def test_real_login_session():
+            auth_client, response = real_login()
+            dashboard = auth_client.get("/")
+            catalog = auth_client.get("/catalog")
+            stranger = app_module.app.test_client().get("/catalog")
+            ok = (
+                response.status_code in (301, 302)
+                and "session=" in response.headers.get("Set-Cookie", "")
+                and dashboard.status_code == 200
+                and catalog.status_code == 200
+                and stranger.status_code in (301, 302)
+                and "/login" in stranger.headers.get("Location", "")
+            )
+            return (
+                ok,
+                f"POST /login -> {response.status_code}, "
+                f"same client GET / -> {dashboard.status_code}, "
+                f"/catalog -> {catalog.status_code}; "
+                f"fresh client /catalog -> {stranger.status_code}",
+            )
+
+        def test_login_failure_paths():
+            # Count hash verifications instead of trusting wall-clock
+            # timing: an unknown username must still pay one verification
+            # (against the dummy hash), and both failures must show the
+            # same message so accounts cannot be enumerated.
+            original = app_module.check_password_hash
+            dummy_hash = getattr(app_module, "DUMMY_PASSWORD_HASH", None)
+            seen: list[str] = []
+
+            def counting(stored_hash, password):
+                seen.append(stored_hash)
+                return original(stored_hash, password)
+
+            app_module.check_password_hash = counting
+            try:
+                results = {}
+                for label, data in (
+                    ("unknown", {"username": "no-such-user-xyz", "password": "whatever123"}),
+                    ("wrong-password", {"username": "librarian", "password": "wrong-password-xyz"}),
+                    ("correct", {"username": "librarian", "password": "library123"}),
+                ):
+                    seen.clear()
+                    _client, page = real_login(data["username"], data["password"])
+                    text = page.get_data(as_text=True)
+                    results[label] = (
+                        page.status_code,
+                        "Invalid username or password." in text,
+                        list(seen),
+                    )
+            finally:
+                app_module.check_password_hash = original
+            unknown_status, unknown_msg, unknown_hashes = results["unknown"]
+            wrong_status, wrong_msg, wrong_hashes = results["wrong-password"]
+            correct_status, _correct_msg, correct_hashes = results["correct"]
+            ok = (
+                unknown_status == 200
+                and wrong_status == 200
+                and unknown_msg
+                and wrong_msg
+                and len(unknown_hashes) == 1
+                and unknown_hashes[0] == dummy_hash
+                and len(wrong_hashes) == 1
+                and wrong_hashes[0] != dummy_hash
+                and correct_status in (301, 302)
+                and len(correct_hashes) == 1
+            )
+            return (
+                ok,
+                f"unknown user: status={unknown_status}, hash checks={len(unknown_hashes)}, "
+                f"dummy hash used={unknown_hashes == [dummy_hash]}, "
+                f"message shown={unknown_msg}; wrong password: status={wrong_status}, "
+                f"hash checks={len(wrong_hashes)}, message shown={wrong_msg}; "
+                f"correct password: status={correct_status}, hash checks={len(correct_hashes)}",
+            )
+
         def test_borrow_return():
             candidate = conn.execute(
                 """
@@ -658,8 +794,13 @@ def main() -> int:
             member_id = candidate["member_id"]
             accession = candidate["accession_no"]
 
+            auth_client, login_response = real_login()
+            if login_response.status_code not in (301, 302):
+                return False, (
+                    f"real /login failed with status {login_response.status_code}"
+                )
             before = len(dm.available_copies(conn, book_id)[2])
-            borrow_page = client.post(
+            borrow_page = auth_client.post(
                 "/borrow",
                 data={"member_id": member_id, "copy_id": copy_id, "days": 14},
                 follow_redirects=True,
@@ -689,7 +830,7 @@ def main() -> int:
                     f"before={before}, after={after_borrow}, status={status_after_borrow}"
                 )
 
-            return_page = client.post(
+            return_page = auth_client.post(
                 "/return",
                 data={"loan_id": loan["id"], "member_id": member_id},
                 follow_redirects=True,
@@ -743,11 +884,16 @@ def main() -> int:
             member_id = candidate["member_id"]
             accession = candidate["accession_no"]
 
+            auth_client, login_response = real_login()
+            if login_response.status_code not in (301, 302):
+                return False, (
+                    f"real /login failed with status {login_response.status_code}"
+                )
             before_available = len(dm.available_copies(conn, book_id)[2])
             before_active = conn.execute(
                 "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
             ).fetchone()[0]
-            response = client.post(
+            response = auth_client.post(
                 "/borrow",
                 data={"member_id": member_id, "copy_id": copy_id, "days": 14},
                 follow_redirects=True,
@@ -860,6 +1006,9 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
+        # First request happens here, after PR #1's /__check_boom registration
+        # near the top (Flask rejects route registration after a request).
+        real_login(auth_client=client)
         run_test("available copies = owned - on loan = SQL count", test_sets)
         run_test("Cartesian product counts and policy filter", test_cartesian)
         run_test(
@@ -896,6 +1045,18 @@ def main() -> int:
         run_test(
             "unhandled errors render the 500 page without leaking",
             test_error_page,
+        )
+        run_test(
+            "TESTING config alone never authenticates a fresh client",
+            test_testing_never_authenticates,
+        )
+        run_test(
+            "real /login establishes the session, fresh client is logged out",
+            test_real_login_session,
+        )
+        run_test(
+            "unknown user pays a dummy hash check, failures share one message",
+            test_login_failure_paths,
         )
 
         conn.close()
