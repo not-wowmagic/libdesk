@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import os
 import secrets
 import sqlite3
@@ -95,6 +96,21 @@ _support_ready: set[str] = set()
 
 LOAN_LENGTHS = tuple(dm.LOAN_LENGTH_DAYS)
 REPORT_BY_NUMBER = {report["number"]: report for report in REPORTS}
+
+# Validation caps for free-text form fields and the fine setting. Seeded
+# maxima (title 42, author 23, category 20, member name 17, course 25,
+# announcement 68) sit far below these, so no seeded record is rejected.
+MAX_BOOK_TITLE_LENGTH = 200
+MAX_BOOK_AUTHOR_LENGTH = 120
+MAX_BOOK_CATEGORY_LENGTH = 80
+MAX_ISBN_LENGTH = 32
+MAX_MEMBER_NAME_LENGTH = 120
+MAX_MEMBER_COURSE_LENGTH = 80
+MAX_LIBRARY_NAME_LENGTH = 120
+MAX_ACADEMIC_YEAR_LENGTH = 32
+MAX_SEMESTER_LENGTH = 80
+MAX_ANNOUNCEMENT_LENGTH = 500
+MAX_FINE_PER_DAY = 1000.0
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +213,47 @@ def safe_next(target: str | None, fallback: str) -> str:
     if target and target.startswith("/") and not target.startswith("//"):
         return target
     return fallback
+
+
+def isbn_shape_ok(isbn: str) -> bool:
+    """True when isbn (hyphens/spaces ignored) has ISBN-10/13 shape.
+
+    Shape only, no check digit: the seeded ISBNs (97800000xxxxx) all pass
+    ISBN-13 shape but only 5 of 40 pass the check digit, so a checksum
+    rule would reject legitimate seeded data.
+    """
+    cleaned = isbn.replace("-", "").replace(" ", "")
+    if len(cleaned) == 13:
+        return cleaned.isascii() and cleaned.isdigit()
+    if len(cleaned) == 10:
+        return (
+            cleaned[:9].isascii()
+            and cleaned[:9].isdigit()
+            and (cleaned[9].isascii() and cleaned[9].isdigit() or cleaned[9] in "Xx")
+        )
+    return False
+
+
+def book_field_error(title: str, author: str, isbn: str, category: str) -> str | None:
+    if len(title) > MAX_BOOK_TITLE_LENGTH:
+        return f"title must be at most {MAX_BOOK_TITLE_LENGTH} characters."
+    if len(author) > MAX_BOOK_AUTHOR_LENGTH:
+        return f"author must be at most {MAX_BOOK_AUTHOR_LENGTH} characters."
+    if len(isbn) > MAX_ISBN_LENGTH:
+        return f"ISBN must be at most {MAX_ISBN_LENGTH} characters."
+    if not isbn_shape_ok(isbn):
+        return "ISBN must be a valid ISBN-10 or ISBN-13."
+    if len(category) > MAX_BOOK_CATEGORY_LENGTH:
+        return f"category must be at most {MAX_BOOK_CATEGORY_LENGTH} characters."
+    return None
+
+
+def member_field_error(name: str, course: str) -> str | None:
+    if len(name) > MAX_MEMBER_NAME_LENGTH:
+        return f"member name must be at most {MAX_MEMBER_NAME_LENGTH} characters."
+    if len(course) > MAX_MEMBER_COURSE_LENGTH:
+        return f"course must be at most {MAX_MEMBER_COURSE_LENGTH} characters."
+    return None
 
 
 def get_current_member() -> sqlite3.Row | None:
@@ -1089,6 +1146,10 @@ def add_book():
     if not all([title, author, isbn, category]):
         flash("Add book refused: title, author, ISBN, and category are required.", "error")
         return redirect(url_for("catalog"))
+    field_error = book_field_error(title, author, isbn, category)
+    if field_error:
+        flash(f"Add book refused: {field_error}", "error")
+        return redirect(url_for("catalog"))
     if not 1 <= copies_count <= 20:
         flash("Add book refused: copies must be between 1 and 20.", "error")
         return redirect(url_for("catalog"))
@@ -1139,6 +1200,10 @@ def edit_book(book_id: int):
 
     if not all([title, author, isbn, category]):
         flash("Update refused: all book fields are required.", "error")
+        return redirect(url_for("catalog"))
+    field_error = book_field_error(title, author, isbn, category)
+    if field_error:
+        flash(f"Update refused: {field_error}", "error")
         return redirect(url_for("catalog"))
 
     try:
@@ -1324,6 +1389,10 @@ def add_member():
     if not name or not course or year_level not in (1, 2, 3, 4):
         flash("Add member refused: name, course, and year are required.", "error")
         return redirect(url_for("members"))
+    field_error = member_field_error(name, course)
+    if field_error:
+        flash(f"Add member refused: {field_error}", "error")
+        return redirect(url_for("members"))
 
     db.execute(
         "INSERT INTO members (name, course, year_level) VALUES (?, ?, ?)",
@@ -1349,6 +1418,10 @@ def edit_member(member_id: int):
 
     if not name or not course or year_level not in (1, 2, 3, 4):
         flash("Update refused: name, course, and year are required.", "error")
+        return redirect(url_for("members"))
+    field_error = member_field_error(name, course)
+    if field_error:
+        flash(f"Update refused: {field_error}", "error")
         return redirect(url_for("members"))
 
     db.execute(
@@ -1864,6 +1937,14 @@ def settings():
 
         if not new_values["library_name"]:
             flash("Settings not saved: library name is required.", "error")
+        elif len(new_values["library_name"]) > MAX_LIBRARY_NAME_LENGTH:
+            flash(f"Settings not saved: library name must be at most {MAX_LIBRARY_NAME_LENGTH} characters.", "error")
+        elif len(new_values["academic_year"]) > MAX_ACADEMIC_YEAR_LENGTH:
+            flash(f"Settings not saved: academic year must be at most {MAX_ACADEMIC_YEAR_LENGTH} characters.", "error")
+        elif len(new_values["semester"]) > MAX_SEMESTER_LENGTH:
+            flash(f"Settings not saved: semester must be at most {MAX_SEMESTER_LENGTH} characters.", "error")
+        elif len(new_values["announcement"]) > MAX_ANNOUNCEMENT_LENGTH:
+            flash(f"Settings not saved: announcement must be at most {MAX_ANNOUNCEMENT_LENGTH} characters.", "error")
         elif new_values["default_loan_days"] not in {"7", "14", "21"}:
             flash("Settings not saved: default loan length must be 7, 14, or 21.", "error")
         else:
@@ -1871,8 +1952,8 @@ def settings():
                 fine = float(new_values["fine_per_day"])
             except ValueError:
                 fine = -1
-            if fine < 0:
-                flash("Settings not saved: fine per day must be zero or more.", "error")
+            if fine < 0 or not math.isfinite(fine) or fine > MAX_FINE_PER_DAY:
+                flash(f"Settings not saved: fine per day must be between 0 and {MAX_FINE_PER_DAY:.0f}.", "error")
             else:
                 new_values["fine_per_day"] = f"{fine:.2f}"
                 set_settings(db, new_values)
