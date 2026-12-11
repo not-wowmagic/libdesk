@@ -1241,6 +1241,18 @@ numbers live here.
   (`aa91a59`, Merge PR #44).
 - Base verification (untouched detached worktree at `aa91a59`):
   `python check.py` -> 256/256 passed, 0 failed, 542s.
+- PR: [#45 Scope Insights views to search-narrowed slices at
+  library scale](https://github.com/not-wowmagic/libdesk/pull/45)
+  (sol-loop: 3 rounds, session-default model, APPROVE; round-1
+  nits S1-S7 -- drop stale temp tables at entry, try/finally in
+  the checker, demand "top N of M", search-column allowlist,
+  author match count, co-borrow arithmetic, EOF blank -- all
+  fixed; round-2 nits S8-S10 -- empty-slice guard, refreshed line
+  counts, guards for the new label strings -- all fixed;
+  round-3 nits S11-S12 -- unambiguous author-match assertion,
+  conditional demand clause -- both fixed, tests/format only).
+  Merge commit: reported in the final answer to the lead, per the
+  standing no-direct-push-to-main rule.
 - Split (pre-authorized): S7a covers ALL five Insights views --
   borrowing grid, reader connections, author closure,
   demand-vs-supply, loan state space. **S7b remainder:** member
