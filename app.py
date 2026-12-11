@@ -122,8 +122,25 @@ def get_db() -> sqlite3.Connection:
         conn = sqlite3.connect(app.config["DB_PATH"], isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-
+        # busy_timeout first, so the journal_mode change below also waits
+        # briefly instead of failing instantly under write contention.
+        conn.execute("PRAGMA busy_timeout = 5000").fetchone()
         db_path = str(app.config["DB_PATH"])
+        # WAL lets readers proceed while a writer holds the database, and
+        # writers wait up to busy_timeout instead of failing at once.
+        # In-memory databases have no file (and no -wal/-shm sidecars) to
+        # journal, so WAL is skipped for them; SQLite keeps their journal
+        # mode as "memory" and they keep working for test/dev paths.
+        if ":memory:" not in db_path:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            except sqlite3.Error:
+                # A not-yet-WAL database locked by another writer cannot
+                # convert right now (verified: this raises locked after
+                # busy_timeout). Continue in the current journal mode on
+                # this connection instead of failing get_db(); a later
+                # unlocked connection still converts the database to WAL.
+                pass
         if db_path not in _support_ready:
             ensure_support_schema(conn)
             _support_ready.add(db_path)
@@ -148,13 +165,54 @@ def get_settings(db: sqlite3.Connection | None = None) -> dict[str, str]:
 
 
 def set_settings(db: sqlite3.Connection, values: dict[str, str]) -> None:
-    db.executemany(
-        """
-        INSERT INTO settings (key, value) VALUES (?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        """,
-        list(values.items()),
-    )
+    # ``db.in_transaction`` is the honest signal across isolation levels:
+    # get_db() connections run with isolation_level=None (autocommit, so
+    # no transaction is open unless one was begun explicitly), while a
+    # legacy-isolation connection may already hold an implicit transaction.
+    # Either way, an open transaction belongs to the caller: nest inside
+    # it with a SAVEPOINT instead of BEGIN/COMMIT, which would error or
+    # commit the caller's work early.
+    if db.in_transaction:
+        db.execute("SAVEPOINT set_settings")
+        try:
+            db.executemany(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                list(values.items()),
+            )
+            db.execute("RELEASE set_settings")
+        except sqlite3.Error:
+            # Undo only our savepoint; the caller's transaction stays
+            # theirs. Cleanup failures must not mask the original error.
+            try:
+                db.execute("ROLLBACK TO set_settings")
+                db.execute("RELEASE set_settings")
+            except sqlite3.Error:
+                pass
+            raise
+        return
+
+    # No caller transaction: take the write lock up front with
+    # BEGIN IMMEDIATE so concurrent settings writes queue on
+    # busy_timeout (see get_db) and different keys cannot lose updates.
+    # COMMIT stays inside the try so a commit failure rolls back instead
+    # of leaving this connection holding an open write transaction.
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.executemany(
+            """
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            list(values.items()),
+        )
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1581,6 +1639,33 @@ def circulation():
 @app.post("/borrow")
 @login_required
 def borrow():
+    # The handler reads before its transaction starts, so a locked
+    # database can fail those reads too. Convert any sqlite3.Error the
+    # inner transaction handling did not already refuse (specific
+    # IntegrityError and busy messages there) into the same kind of
+    # refusal flash + redirect, never a 500 or partial loan state.
+    try:
+        return _borrow_impl()
+    except sqlite3.Error:
+        try:
+            db = get_db()
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        flash("Borrow refused: the database is busy; please try again.", "error")
+        member_id = request.form.get("member_id", type=int)
+        return redirect(
+            safe_next(
+                request.form.get("next") or "",
+                url_for("circulation", member=member_id)
+                if member_id
+                else url_for("circulation"),
+            )
+        )
+
+
+def _borrow_impl():
     if g.user["role"] != "librarian":
         flash("Only library staff can issue loans.", "error")
         return redirect(url_for("dashboard"))
@@ -1708,25 +1793,66 @@ def borrow():
         )
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         flash(
             "Borrow refused: this copy already has an active loan.",
             "error",
         )
         return back
+    except sqlite3.Error:
+        # BEGIN IMMEDIATE itself fails here when another writer holds the
+        # lock past busy_timeout; no transaction is open then, so only
+        # roll back when one actually is. Refuse, never 500 partial.
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        flash(
+            "Borrow refused: the database is busy; please try again.",
+            "error",
+        )
+        return back
 
-    owned, _on_loan, available = dm.available_copies(db, copy["book_id"])
-    flash(
-        f"Borrowed '{copy['title']}' ({copy['accession_no']}) for "
-        f"{member['name']} · {len(available)} of {len(owned)} available.",
-        "success",
-    )
+    # The loan is committed; a failure rereading availability for the
+    # success message must not be reported by the outer wrapper as a
+    # refusal. Flash success without counts in that rare case.
+    try:
+        owned, _on_loan, available = dm.available_copies(db, copy["book_id"])
+    except sqlite3.Error:
+        flash(
+            f"Borrowed '{copy['title']}' ({copy['accession_no']}) for "
+            f"{member['name']}.",
+            "success",
+        )
+    else:
+        flash(
+            f"Borrowed '{copy['title']}' ({copy['accession_no']}) for "
+            f"{member['name']} · {len(available)} of {len(owned)} available.",
+            "success",
+        )
     return back
 
 
 @app.post("/return")
 @librarian_required
 def return_loan():
+    # Same refusal conversion as borrow(): the loan lookup happens before
+    # the transaction, and a locked database must refuse, not 500.
+    try:
+        return _return_loan_impl()
+    except sqlite3.Error:
+        try:
+            db = get_db()
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        flash("Return refused: the database is busy; please try again.", "error")
+        return redirect(
+            safe_next(request.form.get("next") or "", url_for("circulation"))
+        )
+
+
+def _return_loan_impl():
     db = get_db()
     loan_id = request.form.get("loan_id", type=int)
     next_url = request.form.get("next") or ""
@@ -1778,16 +1904,32 @@ def return_loan():
         )
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         flash("Return refused: the database rejected the update.", "error")
         return back
+    except sqlite3.Error:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        flash("Return refused: the database is busy; please try again.", "error")
+        return back
 
-    owned, _on_loan, available = dm.available_copies(db, loan["book_id"])
-    flash(
-        f"Returned '{loan['title']}' ({loan['accession_no']}) from "
-        f"{loan['member_name']} · {len(available)} of {len(owned)} available.",
-        "success",
-    )
+    # Committed already; see borrow(): never let a reread failure for
+    # the success message masquerade as a refusal.
+    try:
+        owned, _on_loan, available = dm.available_copies(db, loan["book_id"])
+    except sqlite3.Error:
+        flash(
+            f"Returned '{loan['title']}' ({loan['accession_no']}) from "
+            f"{loan['member_name']}.",
+            "success",
+        )
+    else:
+        flash(
+            f"Returned '{loan['title']}' ({loan['accession_no']}) from "
+            f"{loan['member_name']} · {len(available)} of {len(owned)} available.",
+            "success",
+        )
     return back
 
 
@@ -1984,9 +2126,20 @@ def settings():
                 flash(f"Settings not saved: fine per day must be between 0 and {MAX_FINE_PER_DAY:.0f}.", "error")
             else:
                 new_values["fine_per_day"] = f"{fine:.2f}"
-                set_settings(db, new_values)
-                flash("Library settings saved.", "success")
-                return redirect(url_for("settings"))
+                try:
+                    set_settings(db, new_values)
+                except sqlite3.Error:
+                    # Sole set_settings caller: a locked database (the
+                    # BEGIN IMMEDIATE outcome set_settings now reports)
+                    # gets the same "Settings not saved" refusal pattern
+                    # as the validation failures above, not a 500.
+                    flash(
+                        "Settings not saved: the database is busy; please try again.",
+                        "error",
+                    )
+                else:
+                    flash("Library settings saved.", "success")
+                    return redirect(url_for("settings"))
 
         values = {**values, **new_values}
 
