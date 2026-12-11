@@ -10,14 +10,17 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 import app as app_module
 import libdesk_math as dm
 import seed
+from support import ensure_support_schema
 from reports import (
     BONUS_JOIN_SQL,
     LOANS_PER_MEMBER_SQL,
@@ -631,6 +634,259 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Announcements: librarian-authored broadcast, student read-only.
+        # Caps: title 120 / body 2000 chars. Expiry: empty = none, active
+        # through expires_on day, a past date at creation is refused.
+        # ------------------------------------------------------------------
+        ann_today = date.today()
+        ann_future = (ann_today + timedelta(days=7)).isoformat()
+        ann_past = (ann_today - timedelta(days=1)).isoformat()
+
+        def _ann_count():
+            return conn.execute(
+                "SELECT COUNT(*) FROM announcements"
+            ).fetchone()[0]
+
+        def _ann_id(title):
+            row = conn.execute(
+                "SELECT id FROM announcements WHERE title = ?", (title,)
+            ).fetchone()
+            return row[0] if row else None
+
+        def _ann_client(username, password):
+            c = app_module.app.test_client()
+            c.post("/login", data={"username": username, "password": password})
+            return c
+
+        def _ann_token(c):
+            page = c.get("/announcements")
+            match = re.search(
+                r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True)
+            )
+            return match.group(1) if match else ""
+
+        def _ann_create(c, token, title, body, expires=""):
+            return c.post(
+                "/announcements",
+                data={"title": title, "body": body,
+                      "expires_on": expires, "csrf_token": token},
+                follow_redirects=False,
+            )
+
+        def _student_html():
+            student = _ann_client("student", "student123")
+            return student.get("/").get_data(as_text=True)
+
+        def test_ann_schema():
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(announcements)")}
+            before = _ann_count()
+            ensure_support_schema(conn)
+            ensure_support_schema(conn)
+            ok = (
+                {"id", "title", "body", "created_by", "created_on",
+                 "expires_on"} <= cols
+                and before == 0
+                and _ann_count() == 0
+            )
+            return ok, f"columns={sorted(cols)}, seeded rows={before}, idempotent re-ensure"
+
+        def test_ann_create_visible_escaped():
+            lib = _ann_client("librarian", "library123")
+            token = _ann_token(lib)
+            pages = [
+                _ann_create(lib, token, "ANN-FUTURE Reading week",
+                            "Evening hours this week.", ann_future),
+                _ann_create(lib, token, "ANN-OPEN Welcome back",
+                            "Return overdue items at the desk."),
+                _ann_create(lib, token, "ANN-SCRIPT <script>alert(1)</script>",
+                            "ANN-BODY <script>alert(2)</script> <b>bold</b>"),
+            ]
+            html = _student_html()
+            pos = [html.find(m) for m in ("ANN-SCRIPT", "ANN-OPEN", "ANN-FUTURE")]
+            lib_html = lib.get("/").get_data(as_text=True)
+            byline = conn.execute(
+                "SELECT created_by, expires_on FROM announcements WHERE title = ?",
+                ("ANN-OPEN Welcome back",),
+            ).fetchone()
+            ok = (
+                all(p.status_code == 302 for p in pages)
+                and _ann_count() == 3
+                and -1 < pos[0] < pos[1] < pos[2]
+                and "<script>alert(1)</script>" not in html
+                and "<script>alert(2)</script>" not in html
+                and "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+                and "ANN-FUTURE Reading week" in lib_html
+                and byline["created_by"] == "librarian"
+                and byline["expires_on"] is None
+            )
+            return ok, "newest-first on student dashboard, markup escaped, librarian dashboard shows notice"
+
+        def test_ann_refusals_preserved():
+            lib = _ann_client("librarian", "library123")
+            token = _ann_token(lib)
+            before = _ann_count()
+            cases = [
+                ({"title": "", "body": "PRESERVE-BODY-1", "expires_on": ann_future},
+                 "title is required", "PRESERVE-BODY-1"),
+                ({"title": "PRESERVE-TITLE-2", "body": "", "expires_on": ""},
+                 "body is required", "PRESERVE-TITLE-2"),
+                ({"title": "T" * 121, "body": "over cap title body", "expires_on": ""},
+                 "120 characters", "over cap title body"),
+                ({"title": "over cap body title", "body": "B" * 2001, "expires_on": ""},
+                 "2000 characters", "over cap body title"),
+                ({"title": "PRESERVE-PAST", "body": "past expiry body",
+                  "expires_on": ann_past},
+                 "expiry date is in the past", "PRESERVE-PAST"),
+                ({"title": "PRESERVE-BADDATE", "body": "bad date body",
+                  "expires_on": "not-a-date"},
+                 "expiry must be a date", "PRESERVE-BADDATE"),
+            ]
+            ok = True
+            for data, message, preserved in cases:
+                page = lib.post(
+                    "/announcements",
+                    data={**data, "csrf_token": token},
+                    follow_redirects=False,
+                )
+                text = page.get_data(as_text=True)
+                ok = ok and page.status_code == 200 and message in text and preserved in text
+            ok = ok and _ann_count() == before
+            return ok, "empty/over-cap/past/bad-expiry refused, form preserved, no rows"
+
+        def test_ann_expiry_lifecycle():
+            lib = _ann_client("librarian", "library123")
+            token = _ann_token(lib)
+            page = _ann_create(lib, token, "ANN-EXPIRING Soon gone",
+                               "Visible today only.", ann_today.isoformat())
+            seen_today = "ANN-EXPIRING Soon gone" in _student_html()
+            # Date-shift fixture: simulate the expiry day passing.
+            conn.execute(
+                "UPDATE announcements SET expires_on = ? WHERE title = ?",
+                (ann_past, "ANN-EXPIRING Soon gone"),
+            )
+            html = _student_html()
+            manage = lib.get("/announcements").get_data(as_text=True)
+            ok = (
+                page.status_code == 302
+                and seen_today
+                and "ANN-EXPIRING Soon gone" not in html
+                and "ANN-EXPIRING Soon gone" in manage
+                and "Expired" in manage
+                and _ann_id("ANN-EXPIRING Soon gone") is not None
+                and "ANN-FUTURE Reading week" in html
+            )
+            return ok, "expiring-today visible, date-shifted expired hidden from student, kept for librarian"
+
+        def test_ann_dashboard_cap():
+            lib = _ann_client("librarian", "library123")
+            token = _ann_token(lib)
+            for i in (1, 2, 3):
+                _ann_create(lib, token, f"ANN-CAP-{i} Extra notice", f"Cap body {i}.")
+            html = _student_html()
+            manage = lib.get("/announcements").get_data(as_text=True)
+            ok = (
+                "ANN-CAP-3" in html
+                and "ANN-CAP-1" in html
+                and "ANN-FUTURE Reading week" not in html
+                and "Showing latest 5 of 6" in html
+                and "ANN-FUTURE Reading week" in manage
+                and "ANN-EXPIRING Soon gone" in manage
+            )
+            return ok, "student shows latest 5 of 6 active; manage page lists all incl expired"
+
+        def test_ann_delete():
+            lib = _ann_client("librarian", "library123")
+            token = _ann_token(lib)
+            target = _ann_id("ANN-OPEN Welcome back")
+            before = _ann_count()
+            page = lib.post(
+                f"/announcements/{target}/delete",
+                data={"csrf_token": token}, follow_redirects=False,
+            )
+            missing = lib.post(
+                "/announcements/999999/delete",
+                data={"csrf_token": token}, follow_redirects=False,
+            )
+            ok = (
+                target is not None
+                and page.status_code == 302
+                and _ann_count() == before - 1
+                and "ANN-OPEN Welcome back" not in _student_html()
+                and "ANN-OPEN Welcome back" not in lib.get("/announcements").get_data(as_text=True)
+                and missing.status_code == 404
+            )
+            return ok, "hard delete removes for everyone; unknown id 404"
+
+        def test_ann_authz():
+            lib = _ann_client("librarian", "library123")
+            keep_id = _ann_id("ANN-FUTURE Reading week")
+            before = _ann_count()
+            ok = True
+            try:
+                app_module.app.config["TESTING"] = False
+                student = _ann_client("student", "student123")
+                got = student.get("/announcements")
+                created = student.post(
+                    "/announcements",
+                    data={"title": "STUDENT-SHOULD-FAIL", "body": "x",
+                          "csrf_token": "x"},
+                    follow_redirects=False,
+                )
+                deleted = student.post(
+                    f"/announcements/{keep_id}/delete",
+                    data={"csrf_token": "x"}, follow_redirects=False,
+                )
+                student_html = student.get("/").get_data(as_text=True)
+                anon = app_module.app.test_client()
+                anon_get = anon.get("/announcements")
+                anon_post = anon.post(
+                    "/announcements",
+                    data={"title": "ANON-SHOULD-FAIL", "body": "x",
+                          "csrf_token": "x"},
+                    follow_redirects=False,
+                )
+                ok = (
+                    got.status_code == 302
+                    and "login" not in (got.headers.get("Location") or "")
+                    and created.status_code == 302
+                    and deleted.status_code == 302
+                    and 'href="/announcements"' not in student_html
+                    and 'action="/announcements' not in student_html
+                    and anon_get.status_code == 302
+                    and "login" in (anon_get.headers.get("Location") or "")
+                    and anon_post.status_code == 302
+                    and _ann_count() == before
+                    and _ann_id("ANN-FUTURE Reading week") == keep_id
+                )
+            finally:
+                app_module.app.config["TESTING"] = True
+            _ann_token(lib)  # prime the session token so "wrong" is truly wrong
+            tokenless = lib.post(
+                "/announcements",
+                data={"title": "TOKENLESS-FAIL", "body": "x"},
+                follow_redirects=False,
+            )
+            wrong = lib.post(
+                "/announcements",
+                data={"title": "TOKENLESS-FAIL", "body": "x",
+                      "csrf_token": "not-the-token"},
+                follow_redirects=False,
+            )
+            tokenless_delete = lib.post(
+                f"/announcements/{keep_id}/delete", data={},
+                follow_redirects=False,
+            )
+            ok = (
+                ok
+                and tokenless.status_code == 400
+                and wrong.status_code == 400
+                and tokenless_delete.status_code == 400
+                and _ann_count() == before
+                and _ann_id("ANN-FUTURE Reading week") == keep_id
+            )
+            return ok, "student refused, anon to login, tokenless/wrong-token 400, no mutation"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +909,28 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("announcements schema idempotent, zero seeded rows", test_ann_schema)
+        run_test(
+            "librarian create shows newest-first, markup escaped",
+            test_ann_create_visible_escaped,
+        )
+        run_test(
+            "announcement refusals preserve form, no rows",
+            test_ann_refusals_preserved,
+        )
+        run_test(
+            "expiry today visible, date-shifted expired hidden",
+            test_ann_expiry_lifecycle,
+        )
+        run_test(
+            "dashboard shows latest 5 of 6 active honestly",
+            test_ann_dashboard_cap,
+        )
+        run_test("announcement delete removes for everyone", test_ann_delete)
+        run_test(
+            "announcement authz: student/anon/tokenless refused",
+            test_ann_authz,
+        )
 
         conn.close()
 

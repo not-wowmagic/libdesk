@@ -41,6 +41,23 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Librarian-authored broadcast announcements (ambient notices, not the
+-- per-member #31 notifications: no read state, no notification rows).
+-- created_by is a username snapshot, like copies.status_changed_by in the
+-- copy-lifecycle PR, so the byline survives account changes. Starts empty
+-- on every seeded database; rows appear only when a librarian posts one.
+CREATE TABLE IF NOT EXISTS announcements (
+    id         INTEGER PRIMARY KEY,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    created_on TEXT NOT NULL,
+    expires_on TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_announcements_active
+    ON announcements(created_on DESC, id DESC);
 """
 
 
