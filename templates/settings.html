@@ -166,6 +166,7 @@
       </form>
     </section>
 
+    {% if is_librarian %}
     <section class="card">
       <div class="card-head">
         <div>
@@ -185,6 +186,7 @@
         {{ values.fine_per_day|money }} per day fine.
       </p>
     </section>
+    {% endif %}
   </aside>
 </div>
 {% endblock %}

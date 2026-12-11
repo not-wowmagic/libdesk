@@ -113,7 +113,7 @@
   <header class="table-card-head">
     <div>
       <h2>Copies</h2>
-      <p>Every physical copy and its current borrower.</p>
+      <p>{% if is_librarian %}Every physical copy and its current borrower.{% else %}Every physical copy and whether it is available.{% endif %}</p>
     </div>
     <span class="count-pill">{{ copies|length }}</span>
   </header>
@@ -123,8 +123,8 @@
         <tr>
           <th>Accession</th>
           <th>Status</th>
-          <th>Borrower</th>
-          <th>Due</th>
+          {% if is_librarian %}<th>Borrower</th>
+          <th>Due</th>{% endif %}
           <th class="actions-col"></th>
         </tr>
       </thead>
@@ -139,6 +139,7 @@
                 <span class="badge amber">On loan</span>
               {% endif %}
             </td>
+            {% if is_librarian %}
             <td>{{ copy.borrower or "—" }}</td>
             <td class="nowrap">
               {% if copy.due_on %}
@@ -147,6 +148,7 @@
                 —
               {% endif %}
             </td>
+            {% endif %}
             <td>
               {% if is_librarian and copy.status == "available" %}
                 <a class="btn small secondary"
@@ -192,6 +194,7 @@
     {% endif %}
   </section>
 
+  {% if is_librarian %}
   <section class="table-card">
     <header class="table-card-head">
       <div>
@@ -219,5 +222,6 @@
       <div class="mini-empty">{{ icon("clock") }}<p>No loan records yet.</p></div>
     {% endif %}
   </section>
+  {% endif %}
 </div>
 {% endblock %}
