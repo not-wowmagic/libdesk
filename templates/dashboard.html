@@ -108,7 +108,8 @@
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="loan_id" value="{{ loan.id }}">
                     <input type="hidden" name="next" value="{{ url_for('dashboard') }}">
-                    <button class="icon-btn" type="submit" title="Return {{ loan.title }}">
+                    <button class="icon-btn" type="submit" title="Return {{ loan.title }}"
+                            aria-label="Return {{ loan.title }} loaned to {{ loan.member_name }}">
                       {{ icon("arrow-left") }}
                     </button>
                   </form>

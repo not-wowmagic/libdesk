@@ -116,7 +116,8 @@
     <form class="table-toolbar" method="get" action="{{ url_for('circulation') }}" role="search">
       <div class="search-field">
         {{ icon("search") }}
-        <input type="search" name="q" value="{{ query }}"
+        <label class="visually-hidden" for="circulation-search">Search member, book, or accession</label>
+        <input type="search" id="circulation-search" name="q" value="{{ query }}"
                placeholder="Member, book, or accession…" autocomplete="off">
       </div>
       <select name="status" aria-label="Filter loan status">

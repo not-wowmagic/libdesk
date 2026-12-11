@@ -127,7 +127,7 @@
           </a>
         {% endif %}
         <span class="date-chip">{{ icon("calendar") }}{{ today.strftime("%b %d, %Y") }}</span>
-        <a class="icon-btn" href="{{ url_for('settings') }}" title="Account settings">
+        <a class="icon-btn" href="{{ url_for('settings') }}" title="Account settings" aria-label="Account settings">
           {{ icon("user") }}
         </a>
       </div>
