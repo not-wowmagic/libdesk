@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}Something went wrong{% endblock %}
+{% block content %}
+<div class="card empty-state tall">
+  {{ icon("alert") }}
+  <h3>Something went wrong on our side</h3>
+  <p>The action may not have completed. Check the record before trying again — if it keeps happening, tell the library desk.</p>
+  <a class="btn primary" href="{{ url_for('dashboard') }}">Back to dashboard</a>
+</div>
+{% endblock %}

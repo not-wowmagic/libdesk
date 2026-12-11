@@ -176,7 +176,7 @@ def get_current_member() -> sqlite3.Row | None:
 @app.before_request
 def load_current_user() -> None:
     g.user = None
-    if request.endpoint == "static":
+    if request.endpoint in ("static", "healthz"):
         return
 
     db = get_db()
@@ -1777,6 +1777,36 @@ def change_password():
 
 
 # ---------------------------------------------------------------------------
+# Security headers and health check
+# ---------------------------------------------------------------------------
+
+@app.after_request
+def set_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "img-src 'self' data:; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+    if response.content_type and response.content_type.startswith("text/html"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/healthz")
+def healthz():
+    """Unauthenticated probe: 200 only when the app and database answer."""
+    get_db().execute("SELECT 1").fetchone()
+    return {"status": "ok"}, 200
+
+
+# ---------------------------------------------------------------------------
 # Compatibility redirect and error handling
 # ---------------------------------------------------------------------------
 
@@ -1798,6 +1828,22 @@ def forbidden(_error):
     if g.get("user") is None:
         return redirect(url_for("login"))
     return render_template("403.html"), 403
+
+
+@app.errorhandler(500)
+def internal_error(_error):
+    # Flask has already logged the traceback. The health probe and the login
+    # page must answer without the database: a DB failure raises in
+    # load_current_user before either view runs, so redirecting or rendering
+    # (base.html re-queries the DB) would fail again or loop.
+    if request.endpoint == "healthz":
+        return {"status": "error"}, 500
+    if g.get("user") is None and request.endpoint != "login":
+        return redirect(url_for("login"))
+    try:
+        return render_template("500.html"), 500
+    except Exception:
+        return "LibDesk ran into a problem. Please try again shortly.", 500
 
 
 # ---------------------------------------------------------------------------
