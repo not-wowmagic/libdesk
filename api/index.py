@@ -21,11 +21,26 @@ os.environ.setdefault("LIBDESK_DB", str(DB_PATH))
 # Importing app refuses to start unless LIBDESK_SECRET is set in the Vercel
 # dashboard (LIBDESK_DEV must never be set there) — see README.
 from app import app  # noqa: E402  (name `app` is what Vercel's adapter looks for)
+from support import (  # noqa: E402
+    BOOTSTRAP_PASSWORD_ENV,
+    bootstrap_credentials,
+    dev_mode_enabled,
+)
 
 
 def _seed_once() -> None:
     if DB_PATH.exists() and DB_PATH.stat().st_size > 0:
         return
+
+    if not dev_mode_enabled() and bootstrap_credentials() is None:
+        # Fail loudly instead of serving a locked-out login page (demo
+        # accounts are never seeded outside dev mode).
+        raise RuntimeError(
+            "Refusing to seed a non-dev database: set LIBDESK_DEV=1 for "
+            "the Vercel demo or "
+            f"{BOOTSTRAP_PASSWORD_ENV} to create the first librarian "
+            "(see README)."
+        )
 
     import seed
 

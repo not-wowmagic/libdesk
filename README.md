@@ -10,6 +10,9 @@ connection is required.
 
 ## Sign in
 
+Demo accounts exist **only in local dev mode** (`LIBDESK_DEV=1` is the only
+way they are seeded or shown on the login page):
+
 | Role | Username | Password |
 |---|---|---|
 | Librarian | `librarian` | `library123` |
@@ -18,12 +21,41 @@ connection is required.
 The student account is linked to member **M01 · Alicia Ramos**. Accounts are
 stored locally in `libdesk.db`.
 
+In non-dev mode a fresh database gets **no** demo accounts. Create the first
+real librarian from the environment instead (names only — never commit
+values; see `.env.example`):
+
+| Variable | Required | What it does |
+|---|---|---|
+| `LIBDESK_BOOTSTRAP_PASSWORD` | Yes, non-dev fresh DB | Password for the first librarian (minimum 8 characters). Absent or too short creates no account. |
+| `LIBDESK_BOOTSTRAP_USERNAME` | No | Bootstrap username. Defaults to `librarian`. |
+| `LIBDESK_BOOTSTRAP_DISPLAY_NAME` | No | Bootstrap display name. Defaults to `Librarian`. |
+| `LIBDESK_DEV` | No | `1` enables local demo mode: demo accounts are seeded and the login demo box is shown. Never set in production. |
+
+Bootstrap is idempotent: once any librarian exists, re-running with a
+different bootstrap password changes nothing — an existing librarian's
+password is never reset. If `LIBDESK_BOOTSTRAP_USERNAME` is already taken
+by a non-librarian account, bootstrap creates nothing; choose a different
+bootstrap username. Starting the app (or running `python seed.py`) against
+a missing database with neither `LIBDESK_DEV=1` nor a usable
+`LIBDESK_BOOTSTRAP_PASSWORD` refuses instead of silently seeding demo
+data. On Vercel the database is rebuilt on cold start, so set
+`LIBDESK_DEV=1` for the demo or the `LIBDESK_BOOTSTRAP_*` variables there;
+with neither, seeding refuses loudly instead of serving a locked-out
+login page.
+
+**Limitation — existing databases:** a database seeded before this gating
+keeps its existing user rows; nothing is deleted automatically. Rotate or
+remove those accounts deliberately, or rebuild a fresh database, before
+treating the deployment as non-dev.
+
 ## Run it
 
 Requires Python 3.11 or newer and Flask.
 
 ```powershell
 python -m pip install -r requirements.txt
+$env:LIBDESK_DEV="1"   # local demo only: seeds demo accounts + login demo box
 python seed.py
 $env:LIBDESK_DEV="1"   # local demo only; production sets LIBDESK_SECRET instead
 python app.py
@@ -156,7 +188,7 @@ libdesk_math.py           math functions used by the app
 reports.py                exact SQL strings for the Reports screen
 support.py                support tables, defaults, demo accounts
 seed.py                   deterministic database rebuild
-check.py                  18 acceptance checks (temporary database)
+check.py                  28 acceptance checks (temporary database)
 templates/
   base.html               app shell, sidebar, top bar, toasts
   login.html              split login screen
@@ -182,7 +214,7 @@ demo-script.md            2-minute walkthrough
 
 | File | What it shows |
 |---|---|
-| `login.png` | Split login screen with both demo accounts |
+| `login.png` | Split login screen with both demo accounts (dev mode only) |
 | `dashboard.png` | Librarian overview with stat cards, open loans, and attention list |
 | `catalog.png` | Searchable catalog table with availability and row actions |
 | `book-detail.png` | Title page with copy status and the `owned − on loan = available` line |
@@ -197,7 +229,7 @@ demo-script.md            2-minute walkthrough
 
 ## Acceptance checks
 
-`python check.py` covers 18 checks:
+`python check.py` covers 28 checks:
 
 - seed counts and the 12-overdue state
 - set difference equals the SQL count of available copies
@@ -215,6 +247,10 @@ demo-script.md            2-minute walkthrough
 - startup refuses without `LIBDESK_SECRET` unless `LIBDESK_DEV=1` (throwaway subprocess probes)
 - session cookie is `HttpOnly` + `SameSite=Lax`; `Secure` only via `LIBDESK_SECURE_COOKIE=1`
 - an oversized request body is refused with 413
+- non-dev fresh DB seeds no demo accounts; dev mode seeds both
+- login demo box appears only in dev mode, and demo credentials cannot log in on a non-dev DB
+- first-librarian env bootstrap creates one librarian, never overwrites an existing password, and absent/short passwords create none
+- `python seed.py`, `python app.py`, and the Vercel entrypoint refuse to seed demo data in non-dev mode without a bootstrap password (throwaway subprocess probes)
 
 ## Demo
 

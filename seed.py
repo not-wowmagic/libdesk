@@ -15,7 +15,12 @@ import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
-from support import ensure_support_schema
+from support import (
+    BOOTSTRAP_PASSWORD_ENV,
+    bootstrap_credentials,
+    dev_mode_enabled,
+    ensure_support_schema,
+)
 
 DB_PATH = Path(__file__).resolve().with_name("libdesk.db")
 RANDOM_SEED = 20261124
@@ -376,4 +381,16 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
 
 
 if __name__ == "__main__":
+    if not dev_mode_enabled() and bootstrap_credentials() is None:
+        # Never silently rebuild a demo database outside dev mode; this
+        # also protects an existing database from being deleted by a
+        # non-dev run. Programmatic seed_database() callers (app startup,
+        # check.py) apply their own mode checks.
+        raise SystemExit(
+            "Refusing to seed: LIBDESK_DEV is not 1 and "
+            f"{BOOTSTRAP_PASSWORD_ENV} is not set to a usable value. "
+            "Set LIBDESK_DEV=1 for local demo data (see README), or "
+            f"{BOOTSTRAP_PASSWORD_ENV} to seed the catalog with a "
+            "bootstrap librarian instead of demo accounts."
+        )
     seed_database()

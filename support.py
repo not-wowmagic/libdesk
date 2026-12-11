@@ -6,9 +6,25 @@ an existing database without rebuilding the demo data.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 from werkzeug.security import generate_password_hash
+
+# Demo accounts exist only in local dev mode. LIBDESK_DEV=1 is the ONLY
+# switch that seeds them or shows the login demo box; every other value
+# (including unset) is production mode.
+DEV_ENV = "LIBDESK_DEV"
+
+# First-librarian bootstrap (production mode): when no librarian exists yet,
+# the password below creates one. Names only here; values live in the
+# deployment environment and are never logged.
+BOOTSTRAP_USERNAME_ENV = "LIBDESK_BOOTSTRAP_USERNAME"
+BOOTSTRAP_PASSWORD_ENV = "LIBDESK_BOOTSTRAP_PASSWORD"
+BOOTSTRAP_DISPLAY_NAME_ENV = "LIBDESK_BOOTSTRAP_DISPLAY_NAME"
+DEFAULT_BOOTSTRAP_USERNAME = "librarian"
+DEFAULT_BOOTSTRAP_DISPLAY_NAME = "Librarian"
+MIN_BOOTSTRAP_PASSWORD_LENGTH = 8
 
 DEFAULT_SETTINGS = {
     "library_name": "LibDesk Library",
@@ -44,11 +60,75 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 
+def dev_mode_enabled() -> bool:
+    """True only when LIBDESK_DEV is exactly ``1`` (demo mode)."""
+    return os.environ.get(DEV_ENV, "") == "1"
+
+
+def bootstrap_credentials() -> tuple[str, str, str] | None:
+    """(username, password, display_name) from env, or None if unusable.
+
+    Unusable means: password absent or shorter than
+    MIN_BOOTSTRAP_PASSWORD_LENGTH, or a username containing whitespace.
+    Password policy beyond that minimum is a later campaign step.
+    """
+    password = os.environ.get(BOOTSTRAP_PASSWORD_ENV, "")
+    if len(password) < MIN_BOOTSTRAP_PASSWORD_LENGTH:
+        return None
+    username = (
+        os.environ.get(BOOTSTRAP_USERNAME_ENV) or DEFAULT_BOOTSTRAP_USERNAME
+    ).strip()
+    if not username or any(ch.isspace() for ch in username):
+        return None
+    display_name = (
+        os.environ.get(BOOTSTRAP_DISPLAY_NAME_ENV)
+        or DEFAULT_BOOTSTRAP_DISPLAY_NAME
+    ).strip() or DEFAULT_BOOTSTRAP_DISPLAY_NAME
+    return username, password, display_name
+
+
+def bootstrap_first_librarian(conn: sqlite3.Connection) -> bool:
+    """Create the first librarian from env when none exists yet.
+
+    Idempotent: if any librarian row already exists, or the bootstrap
+    username is already taken, nothing changes — an existing librarian's
+    password is never reset or overwritten. Returns True only when a
+    librarian was created. Never logs the password.
+    """
+    credentials = bootstrap_credentials()
+    if credentials is None:
+        return False
+    if conn.execute(
+        "SELECT 1 FROM users WHERE role = 'librarian' LIMIT 1"
+    ).fetchone():
+        return False
+    username, password, display_name = credentials
+    if conn.execute(
+        "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)
+    ).fetchone():
+        return False
+    conn.execute(
+        """
+        INSERT INTO users
+            (username, password_hash, role, member_id, display_name)
+        VALUES (?, ?, 'librarian', NULL, ?)
+        """,
+        (
+            username,
+            generate_password_hash(password, method="pbkdf2:sha256"),
+            display_name,
+        ),
+    )
+    return True
+
+
 def ensure_support_schema(conn: sqlite3.Connection) -> None:
     """Create support tables and seed defaults if they are missing.
 
     Safe to call on every new database connection. Existing values are never
-    overwritten.
+    overwritten, and existing user rows are never deleted. Demo accounts are
+    seeded only in dev mode (LIBDESK_DEV=1); otherwise a fresh database gets
+    a librarian only via the env bootstrap.
     """
     conn.executescript(SUPPORT_SCHEMA)
 
@@ -59,7 +139,7 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
         )
 
     user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-    if user_count == 0:
+    if user_count == 0 and dev_mode_enabled():
         has_members = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'members'"
         ).fetchone()
@@ -84,3 +164,7 @@ def ensure_support_schema(conn: sqlite3.Connection) -> None:
                     display_name,
                 ),
             )
+
+    # No-op when a librarian already exists (including just-seeded demo
+    # accounts) or when no usable bootstrap password is in the env.
+    bootstrap_first_librarian(conn)

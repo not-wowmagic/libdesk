@@ -4,7 +4,9 @@ Run:
     python seed.py
     python app.py
 
-Then open http://127.0.0.1:5050 and sign in with a demo account:
+Then open http://127.0.0.1:5050. Demo accounts exist only in local dev
+mode (LIBDESK_DEV=1); production bootstraps its first librarian from
+the LIBDESK_BOOTSTRAP_* environment variables instead:
 
     librarian / library123
     student   / student123
@@ -41,7 +43,13 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 import libdesk_math as dm
 from reports import REPORTS
-from support import DEFAULT_SETTINGS, ensure_support_schema
+from support import (
+    BOOTSTRAP_PASSWORD_ENV,
+    DEFAULT_SETTINGS,
+    bootstrap_credentials,
+    dev_mode_enabled,
+    ensure_support_schema,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BASE_DIR / "libdesk.db"
@@ -75,6 +83,9 @@ app.config.update(
     SESSION_COOKIE_SECURE=_env_flag("LIBDESK_SECURE_COOKIE"),
     MAX_CONTENT_LENGTH=1024 * 1024,
 )
+
+# Demo accounts and the login demo box exist only in dev mode.
+app.config["DEV_MODE"] = dev_mode_enabled()
 
 # Support tables are added once per database path, not on every request.
 _support_ready: set[str] = set()
@@ -318,6 +329,7 @@ def login():
         error=error,
         username=username,
         next_url=next_url,
+        show_demo_accounts=bool(app.config.get("DEV_MODE", False)),
     )
 
 
@@ -1875,6 +1887,15 @@ def internal_error(_error):
 if __name__ == "__main__":
     db_path = Path(app.config["DB_PATH"])
     if not db_path.exists() or db_path.stat().st_size == 0:
+        if not dev_mode_enabled() and bootstrap_credentials() is None:
+            # Never silently seed demo accounts outside dev mode.
+            raise SystemExit(
+                "Refusing to start: no database exists, LIBDESK_DEV is not "
+                f"1, and {BOOTSTRAP_PASSWORD_ENV} is not set to a usable "
+                "value. Set LIBDESK_BOOTSTRAP_PASSWORD (see README) to "
+                "create the first librarian, or LIBDESK_DEV=1 for local "
+                "demo data."
+            )
         import seed
 
         seed.seed_database(db_path)
