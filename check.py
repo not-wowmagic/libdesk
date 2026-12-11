@@ -9633,6 +9633,101 @@ def main() -> int:
                 f"comma_dup={comma_dup} empty={empty_errors} dup_source={dup_source}"
             )
 
+        def test_s4a_seed_books_dataset():
+            # PR-S4a offline dataset gate: reads ONLY the committed
+            # seed_books.jsonl + provenance manifest (no network).
+            # The S1 validator rejects records duplicating a canonical
+            # book, so the whole file is validated with canonical=()
+            # and canonical exclusion is asserted separately on the
+            # non-canonical tail (the first 40 records ARE canonical).
+            import json as _json
+            from collections import Counter as _Counter
+
+            repo = Path(__file__).resolve().parent
+            dataset_path = repo / "seed_books.jsonl"
+            provenance_path = repo / "seed_books.provenance.json"
+            if not dataset_path.exists() or not provenance_path.exists():
+                return False, "seed_books.jsonl / seed_books.provenance.json missing"
+            records = seed_data.load_seed_books(dataset_path)
+            manifest = _json.loads(provenance_path.read_text(encoding="utf-8"))
+            bounds = dict(min_per_category=25, max_share=0.08,
+                          min_categories=90, min_isbn_share=0.60)
+            errors = seed_data.validate_seed_books(records, **bounds)
+            counts = _Counter(r["category"] for r in records)
+            categories_present = len(counts)
+            merges_logged = bool(manifest.get("merges"))
+            category_gate = categories_present >= 100 or (
+                categories_present >= 90 and merges_logged
+            )
+            isbn_count = sum(1 for r in records if r["isbn13"])
+            anon_count = sum(
+                1 for r in records if r["author"].strip().lower() == "anonymous"
+            )
+            outcomes = manifest.get("canonical_isbn_outcomes") or []
+            canonical_zip_ok = len(outcomes) == 40 and all(
+                rec["title"] == out.get("title")
+                and rec["author"] == out.get("author")
+                and rec["category"] == out.get("category")
+                and rec["isbn13"] == out.get("isbn13")
+                and rec["source_id"] == out.get("source_id")
+                for rec, out in zip(records[:40], outcomes)
+            )
+            manifest_counts_ok = (
+                manifest.get("actual_total") == len(records)
+                and manifest.get("final_category_count") == categories_present
+                and manifest.get("final_category_counts") == dict(sorted(counts.items()))
+                and manifest.get("final_source_counts")
+                == dict(_Counter(r["source"] for r in records))
+                and manifest.get("real_isbn13_count") == isbn_count
+                and manifest.get("anonymous_count") == anon_count
+                and canonical_zip_ok
+            )
+            canonical_expected = [(t, a) for t, a, _c in seed.BOOKS]
+            canonical_first40 = (
+                [(r["title"], r["author"]) for r in records[:40]]
+                == canonical_expected
+                and all(r["source"] == "canonical" for r in records[:40])
+            )
+            canonical_keys = {
+                seed_data.work_key(t, a) for t, a, _c in seed.BOOKS
+            }
+            tail_ok = all(
+                r["source"] in ("open_library", "project_gutenberg")
+                for r in records[40:]
+            ) and not {
+                seed_data.work_key(r["title"], r["author"]) for r in records[40:]
+            } & canonical_keys
+            anon_ok = bool(records) and anon_count / len(records) <= 0.02
+            # Dataset-level assertions must bite on corrupted copies:
+            dup_errors = seed_data.validate_seed_books(
+                records + [records[-1]], **bounds
+            ) if records else []
+            trunc_errors = seed_data.validate_seed_books(
+                records[:1000], **bounds
+            ) if records else []
+            source_split = dict(_Counter(r["source"] for r in records))
+            ok = (
+                not errors
+                and len(records) >= 6000
+                and category_gate
+                and manifest_counts_ok
+                and canonical_first40
+                and tail_ok
+                and anon_ok
+                and bool(dup_errors)
+                and bool(trunc_errors)
+            )
+            return ok, (
+                f"records={len(records)} categories={categories_present} "
+                f"min_per_category={min(counts.values()) if counts else 0} "
+                f"max_share={max(counts.values()) / len(records):.1%} "
+                f"isbn={isbn_count}/{len(records)} "
+                f"({isbn_count / len(records):.1%}) anonymous={anon_count} "
+                f"sources={source_split} merges_logged={merges_logged} "
+                f"errors={errors[:3]} dup_of_last_errors={len(dup_errors)} "
+                f"truncated_errors={len(trunc_errors)}"
+            )
+
         def test_s1_profile_selection():
             repo = Path(__file__).resolve().parent
             unset = seed_data.resolve_seed_scale(environ={})
@@ -10712,6 +10807,10 @@ def main() -> int:
         run_test("PR-S1 SMALL profile reproduces today's DB exactly", test_s1_small_profile_exact)
         run_test("PR-S1 determinism: two seeds identical modulo password salts", test_s1_seed_determinism)
         run_test("PR-S1 seed_books loader/validator fixtures", test_s1_seed_books_validator)
+        run_test(
+            "PR-S4a seed_books dataset (offline bounds, canonical, ISBN share)",
+            test_s4a_seed_books_dataset,
+        )
         run_test("PR-S1 profile selection + non-dev zero demo users", test_s1_profile_selection)
         run_test("PR-S1 name pools, generators, taxonomy, FULL constants", test_s1_pools_generators_constants)
 

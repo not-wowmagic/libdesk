@@ -1,0 +1,1952 @@
+{
+  "mapping_version": "s4a-mapping-1.0",
+  "retrieval_date": "2026-12-11",
+  "retrieval_started_utc": "2026-12-11T17:07:02.644564+00:00",
+  "fetch_wall_seconds": 230.8,
+  "fetch_stats": {
+    "ol_search_pages": 429,
+    "ol_merged_by_source_id": 20163,
+    "ol_subjects_pages": 129,
+    "pg_catalog_downloads": 1,
+    "pg_rows_total": 79769,
+    "excl_pg_non_text": 1251,
+    "excl_pg_language": 15408,
+    "pg_candidates_kept": 63110,
+    "gutendex_pages_ok": 16,
+    "gutendex_downloads_matched": 508,
+    "canonical_isbn_verified": 38,
+    "canonical_isbn_unverified": 2,
+    "booster_rounds": 2,
+    "excl_canonical_duplicate": 27,
+    "excl_ol_no_language_evidence": 5930,
+    "dedupe_work_key_dropped": 2473,
+    "excl_ol_language": 816,
+    "excl_missing_author": 295,
+    "excl_pg_periodical_only": 3586,
+    "unmapped_excluded": 1048,
+    "mapped_pool": 82982
+  },
+  "http_stats": {
+    "cache_hits": 618
+  },
+  "sources_used": {
+    "open_library": {
+      "search": "https://openlibrary.org/search.json?subject=<term>&limit=100&offset=<0|100|200|300|400|500>&fields=key,title,author_name,edition_count,isbn,subject,language,ratings_average,ratings_count,ddc,first_publish_year (also ?q=<phrase> with sort=editions or relevance; booster rounds page deeper)",
+      "subjects": "https://openlibrary.org/subjects/{term}.json?limit=100&offset=<0|100|200>",
+      "canonical_lookup": "https://openlibrary.org/search.json?title=<title>&author=<surname>&limit=10&fields=key,title,author_name,edition_count,isbn"
+    },
+    "project_gutenberg": {
+      "bulk_catalog": "https://gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz",
+      "bulk_catalog_format": "pg_catalog.csv.gz: Text#,Type,Issued,Title,Language,Authors,Subjects,LoCC,Bookshelves (no download-count field in the current successor feed)",
+      "download_enrichment": "https://gutendex.com/books/?languages={lang}&sort=popular&page={page} (bounded; failures tolerated)"
+    }
+  },
+  "dead_paths_tried": [
+    "Gutendex ?topic= and ?ids= lookups: HTTP 200 but 40-105s per request (measured 2026-12-11); used only for bounded popular-page enrichment",
+    "https://www.gutenberg.org/cache/resources/feeds/pg_catalog.csv -> HTTP 404 (probed 2026-12-11)",
+    "https://www.gutenberg.org/cache/resources/feeds/pg_catalog.rdf.bz2 -> HTTP 404 (probed 2026-12-11)",
+    "https://www.gutenberg.org/metadata/catalog/pg_catalog.csv -> HTTP 404 (probed 2026-12-11)"
+  ],
+  "user_agent": "LibDeskSeedDataset/1.0 (build-time seed fetch for github.com/not-wowmagic/libdesk; stdlib urllib)",
+  "target_total": 10000,
+  "actual_total": 10000,
+  "floor_total": 6000,
+  "mapped_pool_size": 82982,
+  "final_source_counts": {
+    "canonical": 40,
+    "open_library": 9611,
+    "project_gutenberg": 349
+  },
+  "final_category_counts": {
+    "Adventure Fiction": 99,
+    "Aesthetics": 100,
+    "Agriculture": 100,
+    "American History": 99,
+    "Archaeology & Antiquities": 99,
+    "Architecture": 100,
+    "Art & Illustration": 100,
+    "Asian History": 99,
+    "Astronomy": 100,
+    "Biography & Memoir": 99,
+    "Biology & Life Sciences": 100,
+    "Biotechnology": 100,
+    "Books & Reading": 100,
+    "Business, Management & Marketing": 100,
+    "Careers & Work": 36,
+    "Chemistry": 100,
+    "Children's Literature": 99,
+    "Christianity & Bible": 100,
+    "Classic Literature": 99,
+    "Comics & Graphic Novels": 99,
+    "Computer Science": 113,
+    "Criminology": 100,
+    "Design": 100,
+    "Discrete Mathematics": 104,
+    "Drama": 99,
+    "Earth Science": 100,
+    "Economics": 100,
+    "Education": 100,
+    "Engineering": 100,
+    "English Language & Grammar": 100,
+    "Environment & Nature": 100,
+    "Essays, Letters & Criticism": 99,
+    "Ethics": 100,
+    "European History": 99,
+    "Fantasy": 99,
+    "Film & Media Arts": 100,
+    "Finance & Accounting": 100,
+    "Food, Cooking & Nutrition": 100,
+    "Foreign Languages": 100,
+    "Gardening, Crafts & Hobbies": 99,
+    "General Knowledge & Miscellany": 30,
+    "Genetics & Evolution": 100,
+    "Geography & Travel": 99,
+    "Historical Fiction": 99,
+    "Horror": 99,
+    "Humor & Satire": 99,
+    "Information Science": 104,
+    "International Relations": 100,
+    "Journalism & Publishing": 100,
+    "Language Arts & Readers": 99,
+    "Law": 100,
+    "Library Science": 100,
+    "Linguistics": 100,
+    "Literary Fiction": 99,
+    "Literature — American": 99,
+    "Literature — Asian": 93,
+    "Literature — British": 99,
+    "Literature — European": 99,
+    "Literature — Philippine & Southeast Asian": 99,
+    "Local History & Genealogy": 99,
+    "Logic": 102,
+    "Mathematics": 106,
+    "Medicine & Health": 100,
+    "Military History": 99,
+    "Military Science": 100,
+    "Mind & Cognition": 100,
+    "Music": 100,
+    "Mystery & Detective": 99,
+    "Mythology & Folklore": 100,
+    "Nursing & Public Health": 100,
+    "Parenting & Family": 99,
+    "Performing Arts & Theatre": 100,
+    "Philippine History & Culture": 99,
+    "Philosophy": 100,
+    "Photography": 100,
+    "Physics": 100,
+    "Poetry": 99,
+    "Politics & Government": 100,
+    "Popular Science": 96,
+    "Programming & Software Development": 107,
+    "Psychology": 100,
+    "Reference & Encyclopedias": 100,
+    "Religion & Spirituality": 100,
+    "Rhetoric & Composition": 100,
+    "Romance": 99,
+    "Science Fiction": 99,
+    "Self-Help & Personal Development": 100,
+    "Short Stories": 99,
+    "Social Welfare": 100,
+    "Sociology": 100,
+    "Sports, Games & Recreation": 100,
+    "Statistics & Probability": 102,
+    "Study Skills & Learning": 100,
+    "Technology & Inventions": 100,
+    "Thriller & Suspense": 99,
+    "Translation Studies": 42,
+    "Transportation": 100,
+    "War & Spy Fiction": 99,
+    "World History": 99,
+    "World Religions": 100,
+    "Writing & Communication": 101,
+    "Young Adult Fiction": 99
+  },
+  "final_category_count": 102,
+  "real_isbn13_count": 9565,
+  "real_isbn13_share": 0.9565,
+  "anonymous_count": 8,
+  "anonymous_share": 0.0008,
+  "canonical_isbn_outcomes": [
+    {
+      "index": 1,
+      "title": "Discrete Mathematics and Its Applications",
+      "author": "Kenneth H. Rosen",
+      "legacy_category": "Discrete Mathematics",
+      "category": "Discrete Mathematics",
+      "isbn13": "9780077431440",
+      "source_id": "OL31821W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 2,
+      "title": "Discrete Mathematics with Applications",
+      "author": "Susanna S. Epp",
+      "legacy_category": "Discrete Mathematics",
+      "category": "Discrete Mathematics",
+      "isbn13": "9780534944469",
+      "source_id": "OL3502985W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 3,
+      "title": "Mathematics for Computer Science",
+      "author": "Eric Lehman",
+      "legacy_category": "Discrete Mathematics",
+      "category": "Discrete Mathematics",
+      "isbn13": "9781680921212",
+      "source_id": "OL33370820W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 4,
+      "title": "Concrete Mathematics",
+      "author": "Ronald L. Graham",
+      "legacy_category": "Discrete Mathematics",
+      "category": "Discrete Mathematics",
+      "isbn13": "9780201558029",
+      "source_id": "OL3951639W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 5,
+      "title": "Introduction to Logic",
+      "author": "Irving M. Copi",
+      "legacy_category": "Logic",
+      "category": "Logic",
+      "isbn13": "9780029787205",
+      "source_id": "OL2949447W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 6,
+      "title": "Logic and Structure",
+      "author": "Dirk van Dalen",
+      "legacy_category": "Logic",
+      "category": "Logic",
+      "isbn13": "9783662029626",
+      "source_id": "OL27350044W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 7,
+      "title": "Set Theory and Logic",
+      "author": "Robert R. Stoll",
+      "legacy_category": "Set Theory",
+      "category": "Mathematics",
+      "isbn13": "9780486638294",
+      "source_id": "OL8263197W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 8,
+      "title": "Naive Set Theory",
+      "author": "Paul R. Halmos",
+      "legacy_category": "Set Theory",
+      "category": "Mathematics",
+      "isbn13": "9781950217007",
+      "source_id": "OL2776836W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 9,
+      "title": "Proofs and Fundamentals",
+      "author": "Ethan D. Bloch",
+      "legacy_category": "Proofs",
+      "category": "Mathematics",
+      "isbn13": "9781461221302",
+      "source_id": "OL20730500W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 10,
+      "title": "How to Prove It",
+      "author": "Daniel J. Velleman",
+      "legacy_category": "Proofs",
+      "category": "Mathematics",
+      "isbn13": "9781108539890",
+      "source_id": "OL3918291W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 11,
+      "title": "Database System Concepts",
+      "author": "Abraham Silberschatz",
+      "legacy_category": "Databases",
+      "category": "Computer Science",
+      "isbn13": "9780072283631",
+      "source_id": "OL1854539W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 12,
+      "title": "SQL in Ten Minutes",
+      "author": "Ben Forta",
+      "legacy_category": "Databases",
+      "category": "Computer Science",
+      "isbn13": "9780672316647",
+      "source_id": "OL64832W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 13,
+      "title": "Learning SQL",
+      "author": "Alan Beaulieu",
+      "legacy_category": "Databases",
+      "category": "Computer Science",
+      "isbn13": "9781306814881",
+      "source_id": "OL19882532W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 14,
+      "title": "Database Design for Mere Mortals",
+      "author": "Michael J. Hernandez",
+      "legacy_category": "Databases",
+      "category": "Computer Science",
+      "isbn13": "9780321884497",
+      "source_id": "OL2945002W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 15,
+      "title": "Management Information Systems",
+      "author": "Kenneth C. Laudon",
+      "legacy_category": "Information Systems",
+      "category": "Information Science",
+      "isbn13": "9780133156843",
+      "source_id": "OL58235W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 16,
+      "title": "Information Management for the Digital Age",
+      "author": "David Bawden",
+      "legacy_category": "Information Systems",
+      "category": "Information Science",
+      "isbn13": null,
+      "source_id": "CANON-16",
+      "outcome": "no Open Library match"
+    },
+    {
+      "index": 17,
+      "title": "Modern Information Systems",
+      "author": "Kenneth C. Laudon",
+      "legacy_category": "Information Systems",
+      "category": "Information Science",
+      "isbn13": null,
+      "source_id": "CANON-17",
+      "outcome": "no Open Library match"
+    },
+    {
+      "index": 18,
+      "title": "Data Structures and Algorithms",
+      "author": "Alfred V. Aho",
+      "legacy_category": "Algorithms",
+      "category": "Computer Science",
+      "isbn13": "9780201000238",
+      "source_id": "OL3509435W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 19,
+      "title": "Introduction to Algorithms",
+      "author": "Thomas H. Cormen",
+      "legacy_category": "Algorithms",
+      "category": "Computer Science",
+      "isbn13": "9788120340077",
+      "source_id": "OL4781294W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 20,
+      "title": "Algorithms Unlocked",
+      "author": "Thomas H. Cormen",
+      "legacy_category": "Algorithms",
+      "category": "Computer Science",
+      "isbn13": "9780262313216",
+      "source_id": "OL17832792W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 21,
+      "title": "Computer Science Distilled",
+      "author": "Wladston Ferreira Filho",
+      "legacy_category": "Algorithms",
+      "category": "Computer Science",
+      "isbn13": "9780997316018",
+      "source_id": "OL20873589W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 22,
+      "title": "The Pragmatic Programmer",
+      "author": "Andrew Hunt",
+      "legacy_category": "Software Engineering",
+      "category": "Programming & Software Development",
+      "isbn13": "9780135956915",
+      "source_id": "OL5748544W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 23,
+      "title": "Clean Code",
+      "author": "Robert C. Martin",
+      "legacy_category": "Software Engineering",
+      "category": "Programming & Software Development",
+      "isbn13": "9783826655487",
+      "source_id": "OL17618370W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 24,
+      "title": "Software Engineering",
+      "author": "Ian Sommerville",
+      "legacy_category": "Software Engineering",
+      "category": "Programming & Software Development",
+      "isbn13": "9780201137958",
+      "source_id": "OL2960016W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 25,
+      "title": "Design Patterns",
+      "author": "Erich Gamma",
+      "legacy_category": "Software Engineering",
+      "category": "Programming & Software Development",
+      "isbn13": "9780133052664",
+      "source_id": "OL6030812W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 26,
+      "title": "Computer Networks",
+      "author": "Andrew S. Tanenbaum",
+      "legacy_category": "Networks",
+      "category": "Computer Science",
+      "isbn13": "9780130384881",
+      "source_id": "OL1970691W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 27,
+      "title": "Networking All-in-One",
+      "author": "Doug Lowe",
+      "legacy_category": "Networks",
+      "category": "Computer Science",
+      "isbn13": "9781118380994",
+      "source_id": "OL25192516W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 28,
+      "title": "Operating Systems",
+      "author": "Abraham Silberschatz",
+      "legacy_category": "Operating Systems",
+      "category": "Computer Science",
+      "isbn13": "9780471759027",
+      "source_id": "OL1854540W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 29,
+      "title": "NoSQL Distilled",
+      "author": "Pramod J. Sadalage",
+      "legacy_category": "Databases",
+      "category": "Computer Science",
+      "isbn13": "9780133036121",
+      "source_id": "OL26342382W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 30,
+      "title": "Data Science for Business",
+      "author": "Foster Provost",
+      "legacy_category": "Data Science",
+      "category": "Computer Science",
+      "isbn13": "9781306809917",
+      "source_id": "OL17363116W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 31,
+      "title": "Python Crash Course",
+      "author": "Eric Matthes",
+      "legacy_category": "Python",
+      "category": "Programming & Software Development",
+      "isbn13": "9781593277406",
+      "source_id": "OL17920482W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 32,
+      "title": "Automate the Boring Stuff with Python",
+      "author": "Al Sweigart",
+      "legacy_category": "Python",
+      "category": "Programming & Software Development",
+      "isbn13": "9781548987824",
+      "source_id": "OL17192141W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 33,
+      "title": "Flask Web Development",
+      "author": "Miguel Grinberg",
+      "legacy_category": "Python",
+      "category": "Programming & Software Development",
+      "isbn13": "9781322497099",
+      "source_id": "OL17389190W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 34,
+      "title": "The Art of Statistics",
+      "author": "David Spiegelhalter",
+      "legacy_category": "Statistics",
+      "category": "Statistics & Probability",
+      "isbn13": "9781541675704",
+      "source_id": "OL20740482W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 35,
+      "title": "How to Lie with Statistics",
+      "author": "Darrell Huff",
+      "legacy_category": "Statistics",
+      "category": "Statistics & Probability",
+      "isbn13": "9780393094268",
+      "source_id": "OL2975846W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 36,
+      "title": "Book of Proof",
+      "author": "Richard Hammack",
+      "legacy_category": "Proofs",
+      "category": "Mathematics",
+      "isbn13": "9780989472128",
+      "source_id": "OL19831934W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 37,
+      "title": "Mathematical Writing",
+      "author": "Donald E. Knuth",
+      "legacy_category": "Proofs",
+      "category": "Mathematics",
+      "isbn13": "9780883850633",
+      "source_id": "OL1915653W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 38,
+      "title": "A Mind for Numbers",
+      "author": "Barbara Oakley",
+      "legacy_category": "Study Skills",
+      "category": "Study Skills & Learning",
+      "isbn13": "9780399165245",
+      "source_id": "OL18199470W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 39,
+      "title": "The Elements of Style",
+      "author": "William Strunk Jr.",
+      "legacy_category": "Writing",
+      "category": "Writing & Communication",
+      "isbn13": "9780205632640",
+      "source_id": "OL38285W",
+      "outcome": "verified via Open Library title+author search"
+    },
+    {
+      "index": 40,
+      "title": "Information Rules",
+      "author": "Carl Shapiro",
+      "legacy_category": "Information Systems",
+      "category": "Information Science",
+      "isbn13": "9780875848631",
+      "source_id": "OL1906587W",
+      "outcome": "verified via Open Library title+author search"
+    }
+  ],
+  "merges": [],
+  "per_category_query_terms": {
+    "Computer Science": {
+      "ol_subjects": [
+        "computer science",
+        "computers"
+      ],
+      "ol_keywords": [
+        "computer science"
+      ],
+      "pg_terms": [
+        "computer science",
+        "computers"
+      ]
+    },
+    "Information Science": {
+      "ol_subjects": [
+        "information science"
+      ],
+      "ol_keywords": [
+        "information science"
+      ],
+      "pg_terms": [
+        "information science"
+      ]
+    },
+    "Library Science": {
+      "ol_subjects": [
+        "library science",
+        "libraries"
+      ],
+      "ol_keywords": [
+        "library science"
+      ],
+      "pg_terms": [
+        "library science",
+        "libraries"
+      ]
+    },
+    "Reference & Encyclopedias": {
+      "ol_subjects": [
+        "reference books",
+        "encyclopedias and dictionaries"
+      ],
+      "ol_keywords": [
+        "encyclopedia"
+      ],
+      "pg_terms": [
+        "encyclopedias",
+        "reference books"
+      ]
+    },
+    "Journalism & Publishing": {
+      "ol_subjects": [
+        "journalism",
+        "publishing"
+      ],
+      "ol_keywords": [
+        "journalism"
+      ],
+      "pg_terms": [
+        "journalism",
+        "publishing"
+      ]
+    },
+    "Books & Reading": {
+      "ol_subjects": [
+        "books and reading"
+      ],
+      "ol_keywords": [
+        "books and reading"
+      ],
+      "pg_terms": [
+        "books and reading",
+        "bibliography"
+      ]
+    },
+    "General Knowledge & Miscellany": {
+      "ol_subjects": [
+        "general knowledge"
+      ],
+      "ol_keywords": [
+        "general knowledge"
+      ],
+      "pg_terms": [
+        "miscellanea",
+        "general knowledge"
+      ]
+    },
+    "Philosophy": {
+      "ol_subjects": [
+        "philosophy"
+      ],
+      "ol_keywords": [
+        "philosophy"
+      ],
+      "pg_terms": [
+        "philosophy"
+      ]
+    },
+    "Ethics": {
+      "ol_subjects": [
+        "ethics",
+        "moral philosophy"
+      ],
+      "ol_keywords": [
+        "ethics"
+      ],
+      "pg_terms": [
+        "ethics",
+        "moral philosophy"
+      ]
+    },
+    "Logic": {
+      "ol_subjects": [
+        "logic"
+      ],
+      "ol_keywords": [
+        "logic"
+      ],
+      "pg_terms": [
+        "logic"
+      ]
+    },
+    "Psychology": {
+      "ol_subjects": [
+        "psychology"
+      ],
+      "ol_keywords": [
+        "psychology"
+      ],
+      "pg_terms": [
+        "psychology"
+      ]
+    },
+    "Mind & Cognition": {
+      "ol_subjects": [
+        "cognition",
+        "cognitive psychology"
+      ],
+      "ol_keywords": [
+        "cognition"
+      ],
+      "pg_terms": [
+        "cognition",
+        "cognitive"
+      ]
+    },
+    "Aesthetics": {
+      "ol_subjects": [
+        "aesthetics"
+      ],
+      "ol_keywords": [
+        "aesthetics"
+      ],
+      "pg_terms": [
+        "aesthetics"
+      ]
+    },
+    "Self-Help & Personal Development": {
+      "ol_subjects": [
+        "self-help",
+        "self actualization"
+      ],
+      "ol_keywords": [
+        "self-help"
+      ],
+      "pg_terms": [
+        "conduct of life",
+        "self actualization"
+      ]
+    },
+    "Religion & Spirituality": {
+      "ol_subjects": [
+        "religion",
+        "spirituality"
+      ],
+      "ol_keywords": [
+        "religion"
+      ],
+      "pg_terms": [
+        "religion",
+        "spirituality"
+      ]
+    },
+    "Christianity & Bible": {
+      "ol_subjects": [
+        "christianity",
+        "bible"
+      ],
+      "ol_keywords": [
+        "bible"
+      ],
+      "pg_terms": [
+        "christianity",
+        "bible"
+      ]
+    },
+    "World Religions": {
+      "ol_subjects": [
+        "world religions",
+        "comparative religion"
+      ],
+      "ol_keywords": [
+        "world religions"
+      ],
+      "pg_terms": [
+        "comparative religion"
+      ]
+    },
+    "Mythology & Folklore": {
+      "ol_subjects": [
+        "mythology",
+        "folklore"
+      ],
+      "ol_keywords": [
+        "mythology"
+      ],
+      "pg_terms": [
+        "mythology",
+        "folklore"
+      ]
+    },
+    "Sociology": {
+      "ol_subjects": [
+        "sociology"
+      ],
+      "ol_keywords": [
+        "sociology"
+      ],
+      "pg_terms": [
+        "sociology"
+      ]
+    },
+    "Politics & Government": {
+      "ol_subjects": [
+        "politics and government",
+        "political science"
+      ],
+      "ol_keywords": [
+        "politics"
+      ],
+      "pg_terms": [
+        "politics and government",
+        "political science"
+      ]
+    },
+    "International Relations": {
+      "ol_subjects": [
+        "international relations"
+      ],
+      "ol_keywords": [
+        "international relations"
+      ],
+      "pg_terms": [
+        "international relations"
+      ]
+    },
+    "Economics": {
+      "ol_subjects": [
+        "economics"
+      ],
+      "ol_keywords": [
+        "economics"
+      ],
+      "pg_terms": [
+        "economics"
+      ]
+    },
+    "Business, Management & Marketing": {
+      "ol_subjects": [
+        "business",
+        "marketing"
+      ],
+      "ol_keywords": [
+        "business management"
+      ],
+      "pg_terms": [
+        "business",
+        "management",
+        "marketing"
+      ]
+    },
+    "Finance & Accounting": {
+      "ol_subjects": [
+        "finance",
+        "accounting"
+      ],
+      "ol_keywords": [
+        "finance"
+      ],
+      "pg_terms": [
+        "finance",
+        "accounting"
+      ]
+    },
+    "Law": {
+      "ol_subjects": [
+        "law"
+      ],
+      "ol_keywords": [
+        "law"
+      ],
+      "pg_terms": [
+        "law"
+      ]
+    },
+    "Criminology": {
+      "ol_subjects": [
+        "criminology",
+        "criminal justice"
+      ],
+      "ol_keywords": [
+        "criminology"
+      ],
+      "pg_terms": [
+        "criminology",
+        "criminal justice"
+      ]
+    },
+    "Education": {
+      "ol_subjects": [
+        "education"
+      ],
+      "ol_keywords": [
+        "education"
+      ],
+      "pg_terms": [
+        "education"
+      ]
+    },
+    "Social Welfare": {
+      "ol_subjects": [
+        "social welfare",
+        "public welfare"
+      ],
+      "ol_keywords": [
+        "social welfare"
+      ],
+      "pg_terms": [
+        "social welfare"
+      ]
+    },
+    "Military Science": {
+      "ol_subjects": [
+        "military science",
+        "military art"
+      ],
+      "ol_keywords": [
+        "military science"
+      ],
+      "pg_terms": [
+        "military science",
+        "military art",
+        "warfare"
+      ]
+    },
+    "Linguistics": {
+      "ol_subjects": [
+        "linguistics"
+      ],
+      "ol_keywords": [
+        "linguistics"
+      ],
+      "pg_terms": [
+        "linguistics"
+      ]
+    },
+    "English Language & Grammar": {
+      "ol_subjects": [
+        "english language",
+        "grammar"
+      ],
+      "ol_keywords": [
+        "english grammar"
+      ],
+      "pg_terms": [
+        "english language",
+        "grammar"
+      ]
+    },
+    "Foreign Languages": {
+      "ol_subjects": [
+        "foreign language study",
+        "language learning"
+      ],
+      "ol_keywords": [
+        "language learning"
+      ],
+      "pg_terms": [
+        "language study"
+      ]
+    },
+    "Rhetoric & Composition": {
+      "ol_subjects": [
+        "rhetoric",
+        "composition"
+      ],
+      "ol_keywords": [
+        "rhetoric"
+      ],
+      "pg_terms": [
+        "rhetoric",
+        "composition"
+      ]
+    },
+    "Writing & Communication": {
+      "ol_subjects": [
+        "writing",
+        "communication"
+      ],
+      "ol_keywords": [
+        "writing"
+      ],
+      "pg_terms": [
+        "writing",
+        "communication"
+      ]
+    },
+    "Translation Studies": {
+      "ol_subjects": [
+        "translation"
+      ],
+      "ol_keywords": [
+        "translating"
+      ],
+      "pg_terms": [
+        "translating",
+        "translation"
+      ]
+    },
+    "Mathematics": {
+      "ol_subjects": [
+        "mathematics"
+      ],
+      "ol_keywords": [
+        "mathematics"
+      ],
+      "pg_terms": [
+        "mathematics"
+      ]
+    },
+    "Discrete Mathematics": {
+      "ol_subjects": [
+        "discrete mathematics"
+      ],
+      "ol_keywords": [
+        "discrete mathematics"
+      ],
+      "pg_terms": [
+        "discrete mathematics"
+      ]
+    },
+    "Statistics & Probability": {
+      "ol_subjects": [
+        "statistics",
+        "probability"
+      ],
+      "ol_keywords": [
+        "statistics"
+      ],
+      "pg_terms": [
+        "statistics",
+        "probability"
+      ]
+    },
+    "Physics": {
+      "ol_subjects": [
+        "physics"
+      ],
+      "ol_keywords": [
+        "physics"
+      ],
+      "pg_terms": [
+        "physics"
+      ]
+    },
+    "Chemistry": {
+      "ol_subjects": [
+        "chemistry"
+      ],
+      "ol_keywords": [
+        "chemistry"
+      ],
+      "pg_terms": [
+        "chemistry"
+      ]
+    },
+    "Biology & Life Sciences": {
+      "ol_subjects": [
+        "biology",
+        "life sciences"
+      ],
+      "ol_keywords": [
+        "biology"
+      ],
+      "pg_terms": [
+        "biology",
+        "zoology",
+        "botany"
+      ]
+    },
+    "Genetics & Evolution": {
+      "ol_subjects": [
+        "genetics",
+        "evolution"
+      ],
+      "ol_keywords": [
+        "genetics"
+      ],
+      "pg_terms": [
+        "genetics",
+        "evolution"
+      ]
+    },
+    "Earth Science": {
+      "ol_subjects": [
+        "earth sciences",
+        "geology"
+      ],
+      "ol_keywords": [
+        "earth science"
+      ],
+      "pg_terms": [
+        "earth sciences",
+        "geology"
+      ]
+    },
+    "Astronomy": {
+      "ol_subjects": [
+        "astronomy"
+      ],
+      "ol_keywords": [
+        "astronomy"
+      ],
+      "pg_terms": [
+        "astronomy"
+      ]
+    },
+    "Environment & Nature": {
+      "ol_subjects": [
+        "environment",
+        "nature"
+      ],
+      "ol_keywords": [
+        "environment"
+      ],
+      "pg_terms": [
+        "natural history",
+        "nature"
+      ]
+    },
+    "Popular Science": {
+      "ol_subjects": [
+        "popular science",
+        "science"
+      ],
+      "ol_keywords": [
+        "popular science"
+      ],
+      "pg_terms": [
+        "popular science"
+      ]
+    },
+    "Engineering": {
+      "ol_subjects": [
+        "engineering"
+      ],
+      "ol_keywords": [
+        "engineering"
+      ],
+      "pg_terms": [
+        "engineering"
+      ]
+    },
+    "Programming & Software Development": {
+      "ol_subjects": [
+        "programming",
+        "software development"
+      ],
+      "ol_keywords": [
+        "computer programming"
+      ],
+      "pg_terms": [
+        "computer programming"
+      ]
+    },
+    "Biotechnology": {
+      "ol_subjects": [
+        "biotechnology"
+      ],
+      "ol_keywords": [
+        "biotechnology"
+      ],
+      "pg_terms": [
+        "biotechnology"
+      ]
+    },
+    "Medicine & Health": {
+      "ol_subjects": [
+        "medicine",
+        "health"
+      ],
+      "ol_keywords": [
+        "medicine"
+      ],
+      "pg_terms": [
+        "medicine",
+        "health"
+      ]
+    },
+    "Nursing & Public Health": {
+      "ol_subjects": [
+        "nursing",
+        "public health"
+      ],
+      "ol_keywords": [
+        "nursing"
+      ],
+      "pg_terms": [
+        "nursing",
+        "public health"
+      ]
+    },
+    "Agriculture": {
+      "ol_subjects": [
+        "agriculture"
+      ],
+      "ol_keywords": [
+        "agriculture"
+      ],
+      "pg_terms": [
+        "agriculture"
+      ]
+    },
+    "Food, Cooking & Nutrition": {
+      "ol_subjects": [
+        "cooking",
+        "nutrition"
+      ],
+      "ol_keywords": [
+        "cooking"
+      ],
+      "pg_terms": [
+        "cooking",
+        "nutrition"
+      ]
+    },
+    "Technology & Inventions": {
+      "ol_subjects": [
+        "technology",
+        "inventions"
+      ],
+      "ol_keywords": [
+        "technology"
+      ],
+      "pg_terms": [
+        "technology",
+        "inventions"
+      ]
+    },
+    "Transportation": {
+      "ol_subjects": [
+        "transportation"
+      ],
+      "ol_keywords": [
+        "transportation"
+      ],
+      "pg_terms": [
+        "transportation"
+      ]
+    },
+    "Art & Illustration": {
+      "ol_subjects": [
+        "art",
+        "illustration"
+      ],
+      "ol_keywords": [
+        "art"
+      ],
+      "pg_terms": [
+        "art"
+      ]
+    },
+    "Architecture": {
+      "ol_subjects": [
+        "architecture"
+      ],
+      "ol_keywords": [
+        "architecture"
+      ],
+      "pg_terms": [
+        "architecture"
+      ]
+    },
+    "Photography": {
+      "ol_subjects": [
+        "photography"
+      ],
+      "ol_keywords": [
+        "photography"
+      ],
+      "pg_terms": [
+        "photography"
+      ]
+    },
+    "Music": {
+      "ol_subjects": [
+        "music"
+      ],
+      "ol_keywords": [
+        "music"
+      ],
+      "pg_terms": [
+        "music"
+      ]
+    },
+    "Film & Media Arts": {
+      "ol_subjects": [
+        "motion pictures",
+        "film"
+      ],
+      "ol_keywords": [
+        "film"
+      ],
+      "pg_terms": [
+        "motion pictures"
+      ]
+    },
+    "Performing Arts & Theatre": {
+      "ol_subjects": [
+        "theater",
+        "performing arts"
+      ],
+      "ol_keywords": [
+        "theatre"
+      ],
+      "pg_terms": [
+        "theater",
+        "theatre"
+      ]
+    },
+    "Design": {
+      "ol_subjects": [
+        "design"
+      ],
+      "ol_keywords": [
+        "design"
+      ],
+      "pg_terms": [
+        "design"
+      ]
+    },
+    "Sports, Games & Recreation": {
+      "ol_subjects": [
+        "sports",
+        "games"
+      ],
+      "ol_keywords": [
+        "sports"
+      ],
+      "pg_terms": [
+        "sports",
+        "games",
+        "recreation"
+      ]
+    },
+    "Gardening, Crafts & Hobbies": {
+      "ol_subjects": [
+        "gardening",
+        "crafts"
+      ],
+      "ol_keywords": [
+        "gardening"
+      ],
+      "pg_terms": [
+        "gardening",
+        "crafts"
+      ]
+    },
+    "Literature — American": {
+      "ol_subjects": [
+        "american literature"
+      ],
+      "ol_keywords": [
+        "american literature"
+      ],
+      "pg_terms": [
+        "american literature"
+      ]
+    },
+    "Literature — British": {
+      "ol_subjects": [
+        "british literature",
+        "english literature"
+      ],
+      "ol_keywords": [
+        "british literature"
+      ],
+      "pg_terms": [
+        "british literature",
+        "english literature"
+      ]
+    },
+    "Literature — European": {
+      "ol_subjects": [
+        "european literature"
+      ],
+      "ol_keywords": [
+        "european literature"
+      ],
+      "pg_terms": [
+        "european literature"
+      ]
+    },
+    "Literature — Asian": {
+      "ol_subjects": [
+        "asian literature"
+      ],
+      "ol_keywords": [
+        "asian literature"
+      ],
+      "pg_terms": [
+        "asian literature"
+      ]
+    },
+    "Literature — Philippine & Southeast Asian": {
+      "ol_subjects": [
+        "philippine literature"
+      ],
+      "ol_keywords": [
+        "philippine literature"
+      ],
+      "pg_terms": [
+        "philippine literature",
+        "tagalog literature"
+      ]
+    },
+    "Classic Literature": {
+      "ol_subjects": [
+        "classic literature"
+      ],
+      "ol_keywords": [
+        "classic literature"
+      ],
+      "pg_terms": [
+        "classic literature",
+        "classics"
+      ]
+    },
+    "Poetry": {
+      "ol_subjects": [
+        "poetry"
+      ],
+      "ol_keywords": [
+        "poetry"
+      ],
+      "pg_terms": [
+        "poetry"
+      ]
+    },
+    "Drama": {
+      "ol_subjects": [
+        "drama",
+        "plays"
+      ],
+      "ol_keywords": [
+        "drama"
+      ],
+      "pg_terms": [
+        "drama"
+      ]
+    },
+    "Short Stories": {
+      "ol_subjects": [
+        "short stories"
+      ],
+      "ol_keywords": [
+        "short stories"
+      ],
+      "pg_terms": [
+        "short stories"
+      ]
+    },
+    "Essays, Letters & Criticism": {
+      "ol_subjects": [
+        "essays",
+        "letters"
+      ],
+      "ol_keywords": [
+        "essays"
+      ],
+      "pg_terms": [
+        "essays",
+        "letters",
+        "criticism"
+      ]
+    },
+    "Humor & Satire": {
+      "ol_subjects": [
+        "humor",
+        "satire",
+        "wit and humor"
+      ],
+      "ol_keywords": [
+        "humor"
+      ],
+      "pg_terms": [
+        "wit and humor",
+        "satire"
+      ]
+    },
+    "Literary Fiction": {
+      "ol_subjects": [
+        "literary fiction"
+      ],
+      "ol_keywords": [
+        "literary fiction"
+      ],
+      "pg_terms": [
+        "novels"
+      ]
+    },
+    "World History": {
+      "ol_subjects": [
+        "world history"
+      ],
+      "ol_keywords": [
+        "world history"
+      ],
+      "pg_terms": [
+        "world history"
+      ]
+    },
+    "Philippine History & Culture": {
+      "ol_subjects": [
+        "philippine history",
+        "philippines history"
+      ],
+      "ol_keywords": [
+        "philippine history"
+      ],
+      "pg_terms": [
+        "philippines history",
+        "philippine history"
+      ]
+    },
+    "Asian History": {
+      "ol_subjects": [
+        "asian history"
+      ],
+      "ol_keywords": [
+        "asian history"
+      ],
+      "pg_terms": [
+        "asian history"
+      ]
+    },
+    "European History": {
+      "ol_subjects": [
+        "european history"
+      ],
+      "ol_keywords": [
+        "european history"
+      ],
+      "pg_terms": [
+        "european history"
+      ]
+    },
+    "American History": {
+      "ol_subjects": [
+        "united states history",
+        "american history"
+      ],
+      "ol_keywords": [
+        "american history"
+      ],
+      "pg_terms": [
+        "united states history"
+      ]
+    },
+    "Geography & Travel": {
+      "ol_subjects": [
+        "geography",
+        "travel"
+      ],
+      "ol_keywords": [
+        "geography"
+      ],
+      "pg_terms": [
+        "geography",
+        "travel"
+      ]
+    },
+    "Biography & Memoir": {
+      "ol_subjects": [
+        "biography",
+        "memoir"
+      ],
+      "ol_keywords": [
+        "biography"
+      ],
+      "pg_terms": [
+        "biography"
+      ]
+    },
+    "Military History": {
+      "ol_subjects": [
+        "military history"
+      ],
+      "ol_keywords": [
+        "military history"
+      ],
+      "pg_terms": [
+        "military history",
+        "warfare"
+      ]
+    },
+    "Archaeology & Antiquities": {
+      "ol_subjects": [
+        "archaeology",
+        "antiquities"
+      ],
+      "ol_keywords": [
+        "archaeology"
+      ],
+      "pg_terms": [
+        "archaeology",
+        "antiquities"
+      ]
+    },
+    "Local History & Genealogy": {
+      "ol_subjects": [
+        "local history",
+        "genealogy"
+      ],
+      "ol_keywords": [
+        "local history"
+      ],
+      "pg_terms": [
+        "local history",
+        "genealogy"
+      ]
+    },
+    "Mystery & Detective": {
+      "ol_subjects": [
+        "detective and mystery stories"
+      ],
+      "ol_keywords": [
+        "detective mystery"
+      ],
+      "pg_terms": [
+        "detective and mystery"
+      ]
+    },
+    "Science Fiction": {
+      "ol_subjects": [
+        "science fiction"
+      ],
+      "ol_keywords": [
+        "science fiction"
+      ],
+      "pg_terms": [
+        "science fiction"
+      ]
+    },
+    "Fantasy": {
+      "ol_subjects": [
+        "fantasy fiction"
+      ],
+      "ol_keywords": [
+        "fantasy"
+      ],
+      "pg_terms": [
+        "fantasy"
+      ]
+    },
+    "Horror": {
+      "ol_subjects": [
+        "horror tales",
+        "horror fiction"
+      ],
+      "ol_keywords": [
+        "horror"
+      ],
+      "pg_terms": [
+        "ghost stories"
+      ]
+    },
+    "Romance": {
+      "ol_subjects": [
+        "romance stories",
+        "love stories"
+      ],
+      "ol_keywords": [
+        "romance novel"
+      ],
+      "pg_terms": [
+        "love stories"
+      ]
+    },
+    "Thriller & Suspense": {
+      "ol_subjects": [
+        "thriller stories",
+        "suspense fiction"
+      ],
+      "ol_keywords": [
+        "thriller"
+      ],
+      "pg_terms": [
+        "thriller",
+        "suspense"
+      ]
+    },
+    "Historical Fiction": {
+      "ol_subjects": [
+        "historical fiction"
+      ],
+      "ol_keywords": [
+        "historical fiction"
+      ],
+      "pg_terms": [
+        "historical fiction"
+      ]
+    },
+    "Adventure Fiction": {
+      "ol_subjects": [
+        "adventure stories",
+        "adventure fiction"
+      ],
+      "ol_keywords": [
+        "adventure fiction"
+      ],
+      "pg_terms": [
+        "adventure stories"
+      ]
+    },
+    "War & Spy Fiction": {
+      "ol_subjects": [
+        "war stories",
+        "spy stories"
+      ],
+      "ol_keywords": [
+        "war stories"
+      ],
+      "pg_terms": [
+        "war stories"
+      ]
+    },
+    "Young Adult Fiction": {
+      "ol_subjects": [
+        "young adult fiction"
+      ],
+      "ol_keywords": [
+        "young adult"
+      ],
+      "pg_terms": [
+        "young adult"
+      ]
+    },
+    "Children's Literature": {
+      "ol_subjects": [
+        "children's literature",
+        "juvenile fiction"
+      ],
+      "ol_keywords": [
+        "children's literature"
+      ],
+      "pg_terms": [
+        "children's stories",
+        "juvenile fiction"
+      ]
+    },
+    "Comics & Graphic Novels": {
+      "ol_subjects": [
+        "comics",
+        "graphic novels"
+      ],
+      "ol_keywords": [
+        "graphic novels"
+      ],
+      "pg_terms": [
+        "comic books",
+        "graphic novels"
+      ]
+    },
+    "Study Skills & Learning": {
+      "ol_subjects": [
+        "study skills",
+        "learning"
+      ],
+      "ol_keywords": [
+        "study skills"
+      ],
+      "pg_terms": [
+        "learning"
+      ]
+    },
+    "Careers & Work": {
+      "ol_subjects": [
+        "careers",
+        "vocations"
+      ],
+      "ol_keywords": [
+        "careers"
+      ],
+      "pg_terms": [
+        "careers",
+        "vocations"
+      ]
+    },
+    "Parenting & Family": {
+      "ol_subjects": [
+        "parenting",
+        "family"
+      ],
+      "ol_keywords": [
+        "parenting"
+      ],
+      "pg_terms": [
+        "family life"
+      ]
+    },
+    "Language Arts & Readers": {
+      "ol_subjects": [
+        "language arts",
+        "readers"
+      ],
+      "ol_keywords": [
+        "language arts"
+      ],
+      "pg_terms": [
+        "language arts",
+        "readers"
+      ]
+    }
+  },
+  "pg_query_yields": {
+    "Computer Science": 23,
+    "Information Science": 0,
+    "Library Science": 54,
+    "Reference & Encyclopedias": 1052,
+    "Journalism & Publishing": 739,
+    "Books & Reading": 239,
+    "General Knowledge & Miscellany": 50,
+    "Philosophy": 2651,
+    "Ethics": 2646,
+    "Logic": 519,
+    "Psychology": 634,
+    "Mind & Cognition": 5,
+    "Aesthetics": 75,
+    "Self-Help & Personal Development": 1737,
+    "Religion & Spirituality": 3882,
+    "Christianity & Bible": 1096,
+    "World Religions": 0,
+    "Mythology & Folklore": 2661,
+    "Sociology": 762,
+    "Politics & Government": 848,
+    "International Relations": 5,
+    "Economics": 430,
+    "Business, Management & Marketing": 303,
+    "Finance & Accounting": 50,
+    "Law": 861,
+    "Criminology": 548,
+    "Education": 1309,
+    "Social Welfare": 0,
+    "Military Science": 2921,
+    "Linguistics": 10,
+    "English Language & Grammar": 289,
+    "Foreign Languages": 9,
+    "Rhetoric & Composition": 46,
+    "Writing & Communication": 4365,
+    "Translation Studies": 1649,
+    "Mathematics": 203,
+    "Discrete Mathematics": 0,
+    "Statistics & Probability": 84,
+    "Physics": 554,
+    "Chemistry": 370,
+    "Biology & Life Sciences": 1465,
+    "Genetics & Evolution": 715,
+    "Earth Science": 125,
+    "Astronomy": 121,
+    "Environment & Nature": 2135,
+    "Popular Science": 3,
+    "Engineering": 986,
+    "Programming & Software Development": 3,
+    "Biotechnology": 0,
+    "Medicine & Health": 1129,
+    "Nursing & Public Health": 43,
+    "Agriculture": 104,
+    "Food, Cooking & Nutrition": 541,
+    "Technology & Inventions": 1193,
+    "Transportation": 43,
+    "Art & Illustration": 3605,
+    "Architecture": 609,
+    "Photography": 63,
+    "Music": 584,
+    "Film & Media Arts": 61,
+    "Performing Arts & Theatre": 141,
+    "Design": 81,
+    "Sports, Games & Recreation": 719,
+    "Gardening, Crafts & Hobbies": 1916,
+    "Literature — American": 7741,
+    "Literature — British": 9607,
+    "Literature — European": 1,
+    "Literature — Asian": 0,
+    "Literature — Philippine & Southeast Asian": 4,
+    "Classic Literature": 1334,
+    "Poetry": 4200,
+    "Drama": 1914,
+    "Short Stories": 6014,
+    "Essays, Letters & Criticism": 5172,
+    "Humor & Satire": 1210,
+    "Literary Fiction": 20804,
+    "World History": 62,
+    "Philippine History & Culture": 95,
+    "Asian History": 0,
+    "European History": 0,
+    "American History": 1280,
+    "Geography & Travel": 4688,
+    "Biography & Memoir": 2240,
+    "Military History": 2920,
+    "Archaeology & Antiquities": 1596,
+    "Local History & Genealogy": 18,
+    "Mystery & Detective": 1069,
+    "Science Fiction": 4218,
+    "Fantasy": 4264,
+    "Horror": 121,
+    "Romance": 878,
+    "Thriller & Suspense": 2010,
+    "Historical Fiction": 975,
+    "Adventure Fiction": 1464,
+    "War & Spy Fiction": 334,
+    "Young Adult Fiction": 6374,
+    "Children's Literature": 5995,
+    "Comics & Graphic Novels": 1,
+    "Study Skills & Learning": 7,
+    "Careers & Work": 0,
+    "Parenting & Family": 71,
+    "Language Arts & Readers": 179
+  },
+  "extra_keyword_queries": [
+    [
+      "Literature — Philippine & Southeast Asian",
+      "philippine literature language:fil"
+    ],
+    [
+      "Literature — Philippine & Southeast Asian",
+      "tagalog literature"
+    ],
+    [
+      "Literature — European",
+      "novela espanola language:spa"
+    ],
+    [
+      "Literature — British",
+      "literatura inglesa language:spa"
+    ],
+    [
+      "Children's Literature",
+      "cuentos infantiles language:spa"
+    ],
+    [
+      "Classic Literature",
+      "clasicos literatura language:spa"
+    ],
+    [
+      "Poetry",
+      "poesia espanola language:spa"
+    ],
+    [
+      "Philippine History & Culture",
+      "filipinas historia language:spa"
+    ]
+  ],
+  "selection": "round-robin by category (taxonomy order) on source rank: Open Library by valid-ISBN presence then edition_count/ratings; Gutenberg by download_count where enriched, else authored/subject-rich/Text# fallback; per-category cap 8% of target minus 25-book merge headroom",
+  "dedupe": "normalized (title_key, primary_surname) across sources/editions/translations and against canonical 40; survivor prefers ISBN-bearing, then higher rank, then Open Library; source_id uniqueness enforced at selection",
+  "drift_disclaimer": "Rerunning scripts/fetch_seed_books.py may legitimately drift: both source catalogs change daily, relevance/edition ordering shifts, and Gutendex enrichment is best-effort. The committed seed_books.jsonl and this manifest are the canonical record of this run.",
+  "rederivation": "Every non-canonical record re-derives from its source_id: Open Library -> https://openlibrary.org/works/<source_id>, Gutenberg -> https://www.gutenberg.org/ebooks/<numeric id from GUT-<id>>. Canonical records carry their verified Open Library work key as source_id (CANON-<nn> only if no work matched). Bibliographic facts only were copied; no descriptions/covers/expressive metadata.",
+  "validation_errors": [],
+  "status": "ok"
+}
