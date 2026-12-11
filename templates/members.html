@@ -11,6 +11,9 @@
     <p class="page-sub">Students and staff who can borrow from the library.</p>
   </div>
   <div class="page-actions">
+    <a class="btn secondary" href="{{ url_for('export_members') }}">
+      {{ icon("download") }} Export CSV
+    </a>
     <button class="btn primary" type="button" data-open-dialog="add-member-dialog">
       {{ icon("plus") }} Add member
     </button>
