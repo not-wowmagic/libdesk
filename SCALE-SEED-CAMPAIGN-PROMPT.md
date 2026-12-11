@@ -959,9 +959,14 @@ numbers live here.
   (`642f6ab`, Merge PR #42).
 - Base verification (untouched tree): `python check.py` ->
   243/243 passed, 0 failed, 313.5s.
-- PR: pending -- link, sol-loop rounds/verdict, and merge note are
-  recorded here once the PR exists (same pattern as PR-S1..S4b);
-  merge commit is reported in the final answer to the lead.
+- PR: [#43 Seed 1,500 members and full staff cohorts in the full
+  profile](https://github.com/not-wowmagic/libdesk/pull/43)
+  (sol-loop: 2 rounds, session-default model, APPROVE; round-1
+  should S5-S1 -- demo-box admin row gated on the flagship account
+  existing -- and nit S5-S2 -- bootstrap suppressed on the FULL dev
+  seed path -- both fixed with regression records, round-2
+  APPROVE). Merge commit: reported in the final answer to the lead,
+  per the standing no-direct-push-to-main rule.
 - Members wired: FULL ids 1-25 canonical UNCHANGED (member 1 Alicia
   Ramos; full rows byte-identical to a fresh SMALL seed, asserted in
   check.py), generated ids 26-1500 appended (1,475). Names via the S1
