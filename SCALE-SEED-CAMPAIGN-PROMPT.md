@@ -961,11 +961,13 @@ numbers live here.
   243/243 passed, 0 failed, 313.5s.
 - PR: [#43 Seed 1,500 members and full staff cohorts in the full
   profile](https://github.com/not-wowmagic/libdesk/pull/43)
-  (sol-loop: 2 rounds, session-default model, APPROVE; round-1
+  (sol-loop: 3 rounds, session-default model, APPROVE; round-1
   should S5-S1 -- demo-box admin row gated on the flagship account
   existing -- and nit S5-S2 -- bootstrap suppressed on the FULL dev
   seed path -- both fixed with regression records, round-2
-  APPROVE). Merge commit: reported in the final answer to the lead,
+  APPROVE; round-3 APPROVE on the D-S5-9 drive-by lint fix. CI on
+  the PR: check (3.11) and check (3.12) both pass). Merge commit:
+  reported in the final answer to the lead,
   per the standing no-direct-push-to-main rule.
 - Members wired: FULL ids 1-25 canonical UNCHANGED (member 1 Alicia
   Ramos; full rows byte-identical to a fresh SMALL seed, asserted in
