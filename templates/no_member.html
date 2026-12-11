@@ -6,6 +6,9 @@
   {{ icon("alert") }}
   <h3>This account is not linked to a member record</h3>
   <p>Ask a librarian to connect your portal account to a member profile.</p>
-  <a class="btn secondary" href="{{ url_for('logout') }}">Sign out</a>
+  <form class="logout-form" method="post" action="{{ url_for('logout') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="btn secondary" type="submit">Sign out</button>
+  </form>
 </div>
 {% endblock %}

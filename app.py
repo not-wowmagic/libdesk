@@ -27,6 +27,7 @@ import time
 from collections import defaultdict
 from datetime import date, timedelta
 from functools import wraps
+from hmac import compare_digest
 from pathlib import Path
 
 from flask import (
@@ -210,6 +211,38 @@ def get_current_member() -> sqlite3.Row | None:
 # Authentication
 # ---------------------------------------------------------------------------
 
+def generate_csrf_token() -> str:
+    if "_csrf_token" not in session:
+        session["_csrf_token"] = secrets.token_urlsafe(32)
+    return session["_csrf_token"]
+
+
+def rotate_csrf_token() -> str:
+    # Call after login and after a password change so a token issued to the
+    # pre-auth session cannot be replayed. PR-6 seam: when its session
+    # rotation in change_password lands, keep this call right after its
+    # session.clear()/user_id reset there and after login's session.clear().
+    session["_csrf_token"] = secrets.token_urlsafe(32)
+    return session["_csrf_token"]
+
+
+@app.before_request
+def validate_csrf_token():
+    # Every POST, no exemptions: registered before load_current_user so a
+    # forged request dies here with no state change (and, after PR-6, no
+    # login-throttle stamp) before any user-loading DB work.
+    if request.method != "POST":
+        return
+    expected = session.get("_csrf_token") or ""
+    supplied = request.form.get("csrf_token") or ""
+    # Compare as bytes: compare_digest on str raises TypeError for
+    # non-ASCII input, which must be a plain 400 like any bad token.
+    if not expected or not compare_digest(
+        expected.encode(), supplied.encode()
+    ):
+        abort(400)
+
+
 @app.before_request
 def load_current_user() -> None:
     g.user = None
@@ -276,6 +309,7 @@ def inject_layout() -> dict:
         "overdue_badge": overdue_badge,
         "today": date.today(),
         "loan_lengths": LOAN_LENGTHS,
+        "csrf_token": generate_csrf_token(),
     }
 
 
@@ -404,6 +438,7 @@ def login():
                 session.clear()
                 session["user_id"] = user["id"]
                 session.permanent = True
+                rotate_csrf_token()
                 flash(f"Signed in as {user['display_name']}.", "success")
                 return redirect(
                     safe_next(next_url, url_for("dashboard"))
@@ -418,10 +453,11 @@ def login():
     )
 
 
-@app.get("/logout")
+@app.post("/logout")
 def logout():
     session.clear()
     flash("You have been signed out.", "success")
+    generate_csrf_token()
     return redirect(url_for("login"))
 
 
@@ -1900,13 +1936,15 @@ def change_password():
             (generate_password_hash(new, method="pbkdf2:sha256"), user["id"]),
         )
         # Rotate the session: drop everything the old session carried and
-        # re-issue only the fresh auth keys. Limitation: sessions are
-        # client-side signed cookies, so a copy of the pre-change cookie
-        # stays cryptographically valid until it expires; clearing the
-        # session here cannot revoke copies already handed out.
+        # re-issue only the fresh auth keys, then rotate the CSRF token so
+        # the re-issued session carries a fresh one. Limitation: sessions
+        # are client-side signed cookies, so a copy of the pre-change
+        # cookie stays cryptographically valid until it expires; clearing
+        # the session here cannot revoke copies already handed out.
         session.clear()
         session["user_id"] = user["id"]
         session.permanent = True
+        rotate_csrf_token()
         flash("Password changed.", "success")
 
     return redirect(url_for("settings"))

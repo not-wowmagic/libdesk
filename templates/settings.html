@@ -30,6 +30,7 @@
         </div>
 
         <form class="stack-form" method="post" action="{{ url_for('settings') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="field">
             <label for="library_name">Library name</label>
             <input id="library_name" name="library_name" type="text"
@@ -118,6 +119,7 @@
         </div>
       </div>
       <form class="stack-form" method="post" action="{{ url_for('change_password') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="field">
           <label for="current_password">Current password</label>
           <input id="current_password" name="current_password" type="password" required
@@ -158,7 +160,10 @@
           <div><dt>Member record</dt><dd>{{ current_user.member_name }}</dd></div>
         {% endif %}
       </dl>
-      <a class="btn secondary block" href="{{ url_for('logout') }}">{{ icon("logout") }} Sign out</a>
+      <form class="logout-form" method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="btn secondary block" type="submit">{{ icon("logout") }} Sign out</button>
+      </form>
     </section>
 
     <section class="card">

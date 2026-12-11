@@ -26,7 +26,9 @@
     } else {
       dialog.setAttribute("open", "");
     }
-    const firstField = dialog.querySelector("input, select, textarea");
+    const firstField = dialog.querySelector(
+      'input:not([type="hidden"]), select, textarea'
+    );
     if (firstField) {
       window.setTimeout(() => firstField.focus(), 40);
     }
