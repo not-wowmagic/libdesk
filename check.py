@@ -10,10 +10,18 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# Testing seam (PR-4 revisits the TESTING bypass): importing the app must not
+# require LIBDESK_SECRET here. Production paths never set this variable.
+os.environ["LIBDESK_TESTING"] = "1"
+# Cookie assertions below are about defaults; caller env must not skew them.
+os.environ.pop("LIBDESK_SECURE_COOKIE", None)
 
 import app as app_module
 import libdesk_math as dm
@@ -493,6 +501,134 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Secret gate, cookie policy, and request-size bound (PR-2)
+        # ------------------------------------------------------------------
+        def _import_probe(code: str, extra_env: dict):
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key
+                not in {
+                    "LIBDESK_SECRET",
+                    "LIBDESK_DEV",
+                    "LIBDESK_TESTING",
+                    "LIBDESK_SECURE_COOKIE",
+                }
+            }
+            env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(Path(__file__).resolve().parent),
+                timeout=60,
+            )
+
+        def test_secret_gate():
+            refused = _import_probe("import app", {})
+            dev = _import_probe(
+                "import app; print('IMPORT_OK')", {"LIBDESK_DEV": "1"}
+            )
+            dummy = _import_probe(
+                "import app; print('IMPORT_OK')",
+                {"LIBDESK_SECRET": "dummy-throwaway-check-secret"},
+            )
+            source = Path(app_module.__file__).read_text(encoding="utf-8")
+            fallback_gone = "libdesk-offline-class-project" not in source
+            refused_ok = (
+                refused.returncode != 0 and "LIBDESK_SECRET" in refused.stderr
+            )
+            ok = (
+                refused_ok
+                and dev.returncode == 0
+                and "IMPORT_OK" in dev.stdout
+                and dummy.returncode == 0
+                and "IMPORT_OK" in dummy.stdout
+                and fallback_gone
+            )
+            return (
+                ok,
+                f"no-secret exit={refused.returncode} names LIBDESK_SECRET={refused_ok}; "
+                f"LIBDESK_DEV=1 starts={'IMPORT_OK' in dev.stdout}; "
+                f"dummy secret starts={'IMPORT_OK' in dummy.stdout}; "
+                f"published fallback absent={fallback_gone}",
+            )
+
+        def test_cookie_policy():
+            cfg = app_module.app.config
+            config_ok = (
+                cfg.get("SESSION_COOKIE_HTTPONLY") is True
+                and cfg.get("SESSION_COOKIE_SAMESITE") == "Lax"
+                and cfg.get("SESSION_COOKIE_SECURE") is False
+                and cfg.get("MAX_CONTENT_LENGTH") == 1024 * 1024
+            )
+            # Real login with the TESTING auto-librarian bypass off, so the
+            # response carries the actual session Set-Cookie header.
+            app_module.app.config["TESTING"] = False
+            try:
+                response = app_module.app.test_client().post(
+                    "/login",
+                    data={"username": "librarian", "password": "library123"},
+                )
+                cookie = response.headers.get("Set-Cookie", "")
+            finally:
+                app_module.app.config["TESTING"] = True
+            cookie_ok = (
+                response.status_code in (301, 302)
+                and "HttpOnly" in cookie
+                and "SameSite=Lax" in cookie
+                and "Secure" not in cookie
+            )
+            secure_probe = _import_probe(
+                "import app; print(app.app.config['SESSION_COOKIE_SECURE'])",
+                {
+                    "LIBDESK_SECRET": "dummy-throwaway-check-secret",
+                    "LIBDESK_SECURE_COOKIE": "1",
+                },
+            )
+            secure_ok = (
+                secure_probe.returncode == 0
+                and secure_probe.stdout.strip() == "True"
+            )
+            return (
+                config_ok and cookie_ok and secure_ok,
+                f"config HttpOnly/SameSite=Lax/Secure-off/1MiB={config_ok}; "
+                f"login Set-Cookie flags ok={cookie_ok} (status {response.status_code}); "
+                f"LIBDESK_SECURE_COOKIE=1 flips Secure on={secure_ok}",
+            )
+
+        def test_request_size_bound():
+            from werkzeug.exceptions import RequestEntityTooLarge
+
+            payload = {
+                "username": "librarian",
+                "password": "library123",
+                "pad": "x" * (2 * 1024 * 1024),
+            }
+            # TESTING off so /login reads the form (the auto-librarian bypass
+            # would redirect before the body is ever parsed).
+            previous = app_module.app.config.get("PROPAGATE_EXCEPTIONS")
+            app_module.app.config["TESTING"] = False
+            app_module.app.config["PROPAGATE_EXCEPTIONS"] = False
+            try:
+                try:
+                    response = app_module.app.test_client().post(
+                        "/login", data=payload
+                    )
+                    status = response.status_code
+                except RequestEntityTooLarge:
+                    status = 413
+            finally:
+                app_module.app.config["TESTING"] = True
+                app_module.app.config["PROPAGATE_EXCEPTIONS"] = previous
+            return (
+                status == 413,
+                f"2 MiB POST /login status={status}, "
+                f"MAX_CONTENT_LENGTH={app_module.app.config.get('MAX_CONTENT_LENGTH')}",
+            )
+
+        # ------------------------------------------------------------------
         # Borrow and return through the real HTTP endpoints
         # ------------------------------------------------------------------
         def test_borrow_return():
@@ -739,6 +875,15 @@ def main() -> int:
         run_test("transitive matches hand-computed expectation", test_transitive)
         run_test("optional author closure contains R and is transitive", test_author_closure)
         run_test("report queries execute and agree with the data", test_reports)
+        run_test(
+            "startup refuses without LIBDESK_SECRET unless dev/test bypass",
+            test_secret_gate,
+        )
+        run_test(
+            "session cookie is HttpOnly SameSite=Lax, Secure off by default",
+            test_cookie_policy,
+        )
+        run_test("oversized request body is refused (413)", test_request_size_bound)
         run_test(
             "borrowing decrements by 1 and returning restores availability",
             test_borrow_return,

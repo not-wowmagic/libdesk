@@ -25,6 +25,7 @@ Requires Python 3.11 or newer and Flask.
 ```powershell
 python -m pip install -r requirements.txt
 python seed.py
+$env:LIBDESK_DEV="1"   # local demo only; production sets LIBDESK_SECRET instead
 python app.py
 ```
 
@@ -43,6 +44,26 @@ python check.py
 ```
 
 `check.py` builds a temporary database, so it never changes the demo data.
+
+## Environment variables
+
+Copy the names from `.env.example` into your shell or a local `.env.local`
+file. Never commit real secret values.
+
+| Variable | Required | What it does |
+|---|---|---|
+| `LIBDESK_SECRET` | Yes, outside local dev | Signs session cookies. The app refuses to start without it (fail closed, no default secret). Set it in the Vercel dashboard **before** deploying the secret gate, or the demo goes down by design. |
+| `LIBDESK_DEV` | No | `1` allows local demo startup without `LIBDESK_SECRET` (an ephemeral per-process key is generated). Never set in production. |
+| `LIBDESK_SECURE_COOKIE` | No | `1` adds the `Secure` flag to the session cookie; set it whenever serving over HTTPS. Off by default so local http works. |
+| `LIBDESK_DB` | No | SQLite path override. Defaults to `libdesk.db`; Vercel uses `/tmp/libdesk.db`. |
+| `LIBDESK_TESTING` | No | Lets `check.py` import the app without a secret. Test seam only (see `check.py`). |
+| `PORT` | No | Local dev port. Defaults to 5050. |
+
+> **Vercel is an ephemeral demo only — not production.** Each serverless
+> instance keeps its SQLite database in `/tmp`, rebuilt from `seed.py` on
+> cold start. Writes are lost when the instance is recycled and are not
+> shared between instances, so the Vercel demo must never be treated as the
+> system of record. Production is a single VM (campaign PR-13).
 
 ## What the app does
 
@@ -135,7 +156,7 @@ libdesk_math.py           math functions used by the app
 reports.py                exact SQL strings for the Reports screen
 support.py                support tables, defaults, demo accounts
 seed.py                   deterministic database rebuild
-check.py                  15 acceptance checks (temporary database)
+check.py                  18 acceptance checks (temporary database)
 templates/
   base.html               app shell, sidebar, top bar, toasts
   login.html              split login screen
@@ -176,7 +197,7 @@ demo-script.md            2-minute walkthrough
 
 ## Acceptance checks
 
-`python check.py` covers 15 checks:
+`python check.py` covers 18 checks:
 
 - seed counts and the 12-overdue state
 - set difference equals the SQL count of available copies
@@ -191,6 +212,9 @@ demo-script.md            2-minute walkthrough
 - all five report queries execute and agree with the data
 - borrowing decrements availability by exactly one and returning restores it
 - borrowing an already-loaned copy is refused with no state change
+- startup refuses without `LIBDESK_SECRET` unless `LIBDESK_DEV=1` (throwaway subprocess probes)
+- session cookie is `HttpOnly` + `SameSite=Lax`; `Secure` only via `LIBDESK_SECURE_COOKIE=1`
+- an oversized request body is refused with 413
 
 ## Demo
 

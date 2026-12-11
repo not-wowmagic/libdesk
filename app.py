@@ -4,7 +4,7 @@ Run:
     python seed.py
     python app.py
 
-Then open http://127.0.0.1:5000 and sign in with a demo account:
+Then open http://127.0.0.1:5050 and sign in with a demo account:
 
     librarian / library123
     student   / student123
@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import secrets
 import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
@@ -45,11 +46,34 @@ from support import DEFAULT_SETTINGS, ensure_support_schema
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BASE_DIR / "libdesk.db"
 
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+
+def _resolve_secret_key() -> str:
+    # Fail closed: no published fallback secret. Dev/testing get an ephemeral
+    # per-process key; production (including Vercel) must set LIBDESK_SECRET.
+    secret = os.environ.get("LIBDESK_SECRET")
+    if secret:
+        return secret
+    if _env_flag("LIBDESK_DEV") or _env_flag("LIBDESK_TESTING"):
+        return secrets.token_urlsafe(32)
+    raise RuntimeError(
+        "LIBDESK_SECRET is not set. Set a secret value in the environment "
+        "(see .env.example), or set LIBDESK_DEV=1 for local demo use."
+    )
+
+
 app = Flask(__name__)
 app.config.update(
-    DB_PATH=os.environ.get("LIBDESK_DB", str(DEFAULT_DB)),
-    SECRET_KEY=os.environ.get("LIBDESK_SECRET", "libdesk-offline-class-project"),
+    DB_PATH=os.environ.get("LIBDESK_DB") or str(DEFAULT_DB),
+    SECRET_KEY=_resolve_secret_key(),
     PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=_env_flag("LIBDESK_SECURE_COOKIE"),
+    MAX_CONTENT_LENGTH=1024 * 1024,
 )
 
 # Support tables are added once per database path, not on every request.

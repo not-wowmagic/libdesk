@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT))
 DB_PATH = Path(tempfile.gettempdir()) / "libdesk.db"
 os.environ.setdefault("LIBDESK_DB", str(DB_PATH))
 
+# Importing app refuses to start unless LIBDESK_SECRET is set in the Vercel
+# dashboard (LIBDESK_DEV must never be set there) — see README.
 from app import app  # noqa: E402  (name `app` is what Vercel's adapter looks for)
 
 
