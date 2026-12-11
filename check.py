@@ -10,6 +10,8 @@ return endpoints. It never touches the demo database.
 
 from __future__ import annotations
 
+import io
+import re
 import sqlite3
 import sys
 import tempfile
@@ -631,6 +633,389 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # CSV import: books and members (librarian-only, all-or-nothing)
+        # ------------------------------------------------------------------
+        def _import_counts():
+            return {
+                table: conn.execute(
+                    f"SELECT COUNT(*) FROM {table}"
+                ).fetchone()[0]
+                for table in ("books", "copies", "members", "users")
+            }
+
+        def _import_token(http_client, page):
+            html = http_client.get(page).get_data(as_text=True)
+            match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+            return match.group(1) if match else ""
+
+        def _upload(http_client, path, payload, token="TOKEN", filename="import.csv"):
+            data = {"csv_file": (io.BytesIO(payload), filename)}
+            if token == "TOKEN":
+                page = "/catalog" if path.startswith("/catalog") else "/members"
+                data["csrf_token"] = _import_token(http_client, page)
+            elif token is not None:
+                data["csrf_token"] = token
+            return http_client.post(
+                path,
+                data=data,
+                content_type="multipart/form-data",
+                follow_redirects=True,
+            )
+
+        def test_import_books_happy():
+            before = _import_counts()
+            payload = (
+                "title,author,isbn,category,copies\n"
+                "CSVIMPORT Alpha,Author One,9789990000011,Testing,2\n"
+                "=CSVIMPORT Formula Title,Author Two,9789990000012,Testing,1\n"
+                "CSVIMPORT Gamma,Author Three,9789990000013,Testing,3\n"
+            ).encode()
+            response = _upload(client, "/catalog/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            rows = conn.execute(
+                "SELECT title, author, isbn, category FROM books "
+                "WHERE isbn LIKE '978999000001%' ORDER BY isbn"
+            ).fetchall()
+            copies = conn.execute(
+                "SELECT COUNT(*) FROM copies c JOIN books b ON b.id = c.book_id "
+                "WHERE b.isbn LIKE '978999000001%' AND c.status = 'available'"
+            ).fetchone()[0]
+            ok = (
+                response.status_code == 200
+                and "Imported 3 book(s) with 6 copies" in text
+                and after["books"] == before["books"] + 3
+                and after["copies"] == before["copies"] + 6
+                and [tuple(row) for row in rows] == [
+                    ("CSVIMPORT Alpha", "Author One", "9789990000011", "Testing"),
+                    ("=CSVIMPORT Formula Title", "Author Two", "9789990000012", "Testing"),
+                    ("CSVIMPORT Gamma", "Author Three", "9789990000013", "Testing"),
+                ]
+                and copies == 6
+            )
+            return (
+                ok,
+                f"books {before['books']}->{after['books']}, "
+                f"copies {before['copies']}->{after['copies']}; "
+                "formula-led title stored literally",
+            )
+
+        def test_import_members_happy():
+            before = _import_counts()
+            payload = (
+                "name,course,year_level\n"
+                "CSVIMPORT Person One,BS Computer Science,2\n"
+                "CSVIMPORT Person Two,BS Mathematics,4\n"
+            ).encode()
+            response = _upload(client, "/members/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            rows = conn.execute(
+                "SELECT name, course, year_level FROM members "
+                "WHERE name LIKE 'CSVIMPORT%' ORDER BY name"
+            ).fetchall()
+            ok = (
+                response.status_code == 200
+                and "Imported 2 member(s)" in text
+                and after["members"] == before["members"] + 2
+                and after["users"] == before["users"]
+                and [tuple(row) for row in rows] == [
+                    ("CSVIMPORT Person One", "BS Computer Science", 2),
+                    ("CSVIMPORT Person Two", "BS Mathematics", 4),
+                ]
+            )
+            return (
+                ok,
+                f"members {before['members']}->{after['members']}, "
+                f"users unchanged at {after['users']} (no portal accounts)",
+            )
+
+        def test_import_bad_header():
+            problems = []
+            cases = [
+                ("/catalog/import", b"wrong,header\nA,B\n",
+                 "title,author,isbn,category,copies"),
+                ("/members/import", b"name,course\nA,B\n",
+                 "name,course,year_level"),
+                ("/catalog/import", b"title,author,isbn,category,copies\n",
+                 "no data rows"),
+            ]
+            for path, payload, needle in cases:
+                before = _import_counts()
+                response = _upload(client, path, payload)
+                text = response.get_data(as_text=True)
+                after = _import_counts()
+                if not (
+                    response.status_code == 200
+                    and "Import refused" in text
+                    and "nothing was imported" in text
+                    and needle in text
+                    and after == before
+                ):
+                    problems.append(f"{path} payload={payload[:24]!r} after={after} before={before}")
+            return (
+                not problems,
+                "; ".join(problems[:3]) or "bad/missing headers and header-only file refused, zero delta",
+            )
+
+        def test_import_one_bad_row_all_or_nothing():
+            before = _import_counts()
+            payload = (
+                "title,author,isbn,category,copies\n"
+                "CSVIMPORT Atomic One,Author,9789990000021,Testing,1\n"
+                "CSVIMPORT Atomic Two,Author,9789990000022,Testing,99\n"
+                "CSVIMPORT Atomic Three,Author,9789990000023,Testing,1\n"
+            ).encode()
+            response = _upload(client, "/catalog/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            leaked = conn.execute(
+                "SELECT COUNT(*) FROM books WHERE isbn = '9789990000021'"
+            ).fetchone()[0]
+            ok = (
+                response.status_code == 200
+                and "Import refused" in text
+                and "line 3" in text
+                and "copies must be a whole number between 1 and 20" in text
+                and after == before
+                and leaked == 0
+            )
+            return (
+                ok,
+                f"line 3 copies=99 refused; books/copies delta "
+                f"{after['books'] - before['books']}/{after['copies'] - before['copies']}, clean row absent",
+            )
+
+        def test_import_duplicate_isbn():
+            problems = []
+            cases = [
+                (
+                    "title,author,isbn,category,copies\n"
+                    "CSVIMPORT Dup DB,Author,9780000000001,Testing,1\n",
+                    "line 2",
+                ),
+                (
+                    "title,author,isbn,category,copies\n"
+                    "CSVIMPORT Dup File A,Author,9789990000031,Testing,1\n"
+                    "CSVIMPORT Dup File B,Author,9789990000031,Testing,1\n",
+                    "line 3",
+                ),
+            ]
+            for body, needle in cases:
+                before = _import_counts()
+                response = _upload(client, "/catalog/import", body.encode())
+                text = response.get_data(as_text=True)
+                after = _import_counts()
+                if not (
+                    "Import refused" in text
+                    and "already exists" in text
+                    and needle in text
+                    and after == before
+                ):
+                    problems.append(f"needle={needle} text_ok={'already exists' in text}")
+            return (
+                not problems,
+                "; ".join(problems[:2]) or "DB duplicate (line 2) and within-file duplicate (line 3) refused, zero delta",
+            )
+
+        def test_import_missing_and_malformed_rows():
+            problems = []
+            cases = [
+                ("/catalog/import",
+                 "title,author,isbn,category,copies\n"
+                 ",Author,9789990000071,Testing,1\n", "title is required"),
+                ("/catalog/import",
+                 "title,author,isbn,category,copies\n"
+                 "CSVIMPORT Short Row,Author,9789990000072\n",
+                 "expected 5 columns, found 3"),
+                ("/members/import",
+                 "name,course,year_level\nCSVIMPORT No Course,,2\n",
+                 "course is required"),
+                ("/members/import",
+                 "name,course,year_level\nCSVIMPORT Bad Year,BS CS,9\n",
+                 "year_level must be 1, 2, 3, or 4"),
+                ("/catalog/import",
+                 "title,author,isbn,category,copies\n"
+                 "CSVIMPORT Bad ISBN,Author,12345,Testing,1\n",
+                 "ISBN must be a valid ISBN-10 or ISBN-13"),
+            ]
+            for path, body, needle in cases:
+                before = _import_counts()
+                response = _upload(client, path, body.encode())
+                text = response.get_data(as_text=True)
+                after = _import_counts()
+                if not (
+                    "Import refused" in text and needle in text and after == before
+                ):
+                    problems.append(f"{path} needle={needle!r} found={needle in text}")
+            return (
+                not problems,
+                "; ".join(problems[:3]) or "missing fields, short row, bad year, malformed ISBN refused with reasons, zero delta",
+            )
+
+        def test_import_caps():
+            problems = []
+            before = _import_counts()
+            many_rows = ["name,course,year_level"] + [
+                f"CSVIMPORT Cap {i},BS CS,1" for i in range(1001)
+            ]
+            response = _upload(
+                client, "/members/import", ("\n".join(many_rows) + "\n").encode()
+            )
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            if not (
+                "Import refused" in text and "more than 1000 data rows" in text
+                and after == before
+            ):
+                problems.append("row cap (1001 rows) not refused cleanly")
+            before = _import_counts()
+            huge = (
+                "title,author,isbn,category,copies\n"
+                + ("x" * (1024 * 1024 + 16))
+                + ",Author,9789990000081,Testing,1\n"
+            ).encode()
+            response = _upload(client, "/catalog/import", huge)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            if not (
+                response.status_code == 200
+                and "Import refused" in text and "KiB limit" in text
+                and after == before
+            ):
+                problems.append(f"byte cap status={response.status_code}")
+            return (
+                not problems,
+                "; ".join(problems[:2]) or "1001 rows and >1 MiB file refused cleanly (no 500), zero delta",
+            )
+
+        def test_import_bom_tolerated():
+            before = _import_counts()
+            payload = b"\xef\xbb\xbf" + (
+                "title,author,isbn,category,copies\n"
+                "CSVIMPORT Bom Book,Author,9789990000041,Testing,1\n"
+            ).encode()
+            response = _upload(client, "/catalog/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            ok = (
+                "Imported 1 book(s)" in text
+                and after["books"] == before["books"] + 1
+                and after["copies"] == before["copies"] + 1
+            )
+            return ok, f"UTF-8 BOM file imported; books {before['books']}->{after['books']}"
+
+        def test_import_blank_lines_skipped():
+            before = _import_counts()
+            payload = (
+                "title,author,isbn,category,copies\n"
+                "\n"
+                "CSVIMPORT Blank One,Author,9789990000051,Testing,1\n"
+                "   \n"
+                "CSVIMPORT Blank Two,Author,9789990000052,Testing,2\n"
+                ",,,,\n"
+            ).encode()
+            response = _upload(client, "/catalog/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            ok = (
+                "Imported 2 book(s) with 3 copies" in text
+                and after["books"] == before["books"] + 2
+                and after["copies"] == before["copies"] + 3
+            )
+            return ok, "blank lines skipped; 2 books / 3 copies imported"
+
+        def test_import_export_format_round_trip():
+            problems = []
+            before = _import_counts()
+            payload = (
+                "book_id,title,author,isbn,category,total_copies,"
+                "available_copies,on_loan_copies\n"
+                "777,CSVIMPORT Export Book,Author,9789990000061,Testing,2,2,0\n"
+            ).encode()
+            response = _upload(client, "/catalog/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            if not (
+                "Imported 1 book(s) with 2 copies" in text
+                and after["books"] == before["books"] + 1
+            ):
+                problems.append("books export-format file did not import")
+            before = _import_counts()
+            payload = (
+                "member_id,name,course,year_level,total_loans,"
+                "active_loans,overdue_loans\n"
+                "888,CSVIMPORT Export Person,BS IT,3,0,0,0\n"
+            ).encode()
+            response = _upload(client, "/members/import", payload)
+            text = response.get_data(as_text=True)
+            after = _import_counts()
+            if not (
+                "Imported 1 member(s)" in text
+                and after["members"] == before["members"] + 1
+            ):
+                problems.append("members export-format file did not import")
+            return (
+                not problems,
+                "; ".join(problems[:2]) or "PR-32 export-format files re-import unchanged (ids/derived columns ignored)",
+            )
+
+        def test_import_authz():
+            problems = []
+            payload = (
+                "title,author,isbn,category,copies\n"
+                "CSVIMPORT Authz,Author,9789990000091,Testing,1\n"
+            ).encode()
+            app_module.app.config["TESTING"] = False
+            try:
+                before = _import_counts()
+                anon = app_module.app.test_client()
+                for path in ("/catalog/import", "/members/import"):
+                    response = anon.post(
+                        path,
+                        data={"csv_file": (io.BytesIO(payload), "x.csv")},
+                        content_type="multipart/form-data",
+                    )
+                    location = response.headers.get("Location", "")
+                    if response.status_code != 302 or "/login" not in location:
+                        problems.append(
+                            f"anon {path} status={response.status_code} location={location}"
+                        )
+                student = app_module.app.test_client()
+                student.post(
+                    "/login", data={"username": "student", "password": "student123"}
+                )
+                for path in ("/catalog/import", "/members/import"):
+                    response = student.post(
+                        path,
+                        data={"csv_file": (io.BytesIO(payload), "x.csv")},
+                        content_type="multipart/form-data",
+                    )
+                    if response.status_code != 302:
+                        problems.append(f"student {path} status={response.status_code}")
+                librarian = app_module.app.test_client()
+                librarian.post(
+                    "/login",
+                    data={"username": "librarian", "password": "library123"},
+                )
+                for path in ("/catalog/import", "/members/import"):
+                    response = _upload(librarian, path, payload, token=None)
+                    if response.status_code != 400:
+                        problems.append(f"librarian tokenless {path} status={response.status_code}")
+                response = _upload(librarian, "/catalog/import", payload, token="wrong-token")
+                if response.status_code != 400:
+                    problems.append(f"librarian wrong-token status={response.status_code}")
+                after = _import_counts()
+                if after != before:
+                    problems.append(f"authz attempts changed counts {before}->{after}")
+            finally:
+                app_module.app.config["TESTING"] = True
+            return (
+                not problems,
+                "; ".join(problems[:3]) or "anon->login, student refused, librarian tokenless/wrong-token 400 on both kinds, zero delta",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +1038,17 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        run_test("CSV import: books happy path (books+copies, fields exact)", test_import_books_happy)
+        run_test("CSV import: members happy path (no portal accounts)", test_import_members_happy)
+        run_test("CSV import: bad header refused, zero delta", test_import_bad_header)
+        run_test("CSV import: one bad row in many imports nothing", test_import_one_bad_row_all_or_nothing)
+        run_test("CSV import: duplicate ISBN vs DB and within file refused", test_import_duplicate_isbn)
+        run_test("CSV import: missing/malformed rows refused with reasons", test_import_missing_and_malformed_rows)
+        run_test("CSV import: row and byte caps refused cleanly", test_import_caps)
+        run_test("CSV import: UTF-8 BOM file imports", test_import_bom_tolerated)
+        run_test("CSV import: blank lines skipped", test_import_blank_lines_skipped)
+        run_test("CSV import: export-format files re-import (round-trip)", test_import_export_format_round_trip)
+        run_test("CSV import: anon/student/tokenless authz on both kinds", test_import_authz)
 
         conn.close()
 

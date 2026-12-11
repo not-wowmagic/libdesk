@@ -19,6 +19,29 @@
   {% endif %}
 </div>
 
+{% if is_librarian %}
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Import books from CSV</h2>
+      <p>Header: <code>title,author,isbn,category,copies</code> — an exported
+        catalog file also works unchanged. Max 1 MiB and 1000 rows; every row
+        is checked first, and if any row is bad nothing is imported.</p>
+    </div>
+  </header>
+  <div class="dialog-body">
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('import_books') }}">
+    <input type="hidden" name="csrf_token" value="{{ import_csrf_token }}">
+    <div class="field">
+      <label for="books-csv-file">Books CSV file</label>
+      <input id="books-csv-file" type="file" name="csv_file" accept=".csv,text/csv" required>
+    </div>
+    <button class="btn secondary" type="submit">{{ icon("download") }} Import books</button>
+  </form>
+  </div>
+</section>
+{% endif %}
+
 <form class="toolbar" method="get" action="{{ url_for('catalog') }}" role="search">
   <div class="search-field">
     {{ icon("search") }}
