@@ -1377,109 +1377,233 @@ def related_books(
     ).fetchall()
 
 
+# --- Member-detail suggestions (Decision 9, PR-S7b) ------------------------
+# Ready-to-borrow and recommendations are SQL predicates over the catalog,
+# paged PAGE_SIZE rows at a time, never Python loops over the whole
+# population. The member x title product is arithmetic only.
+
+_READY_TO_BORROW_FROM = """
+    FROM books b
+    WHERE EXISTS (
+        SELECT 1 FROM copies free
+        WHERE free.book_id = b.id AND free.status = 'available')
+      AND NOT EXISTS (
+        SELECT 1 FROM loans held
+        JOIN copies held_copy ON held_copy.id = held.copy_id
+        WHERE held.member_id = ? AND held.returned_on IS NULL
+          AND held_copy.book_id = b.id)
+"""
+
+_MEMBER_PEER_CTE = """
+    WITH peers AS (
+            SELECT DISTINCT peer.member_id AS member_id
+            FROM loans mine
+            JOIN copies mine_copy ON mine_copy.id = mine.copy_id
+            JOIN loans peer ON peer.returned_on IS NULL
+                           AND peer.member_id <> mine.member_id
+            JOIN copies peer_copy ON peer_copy.id = peer.copy_id
+                               AND peer_copy.book_id = mine_copy.book_id
+            WHERE mine.member_id = ? AND mine.returned_on IS NULL
+        ),
+        read_books AS (
+            SELECT DISTINCT c.book_id AS book_id
+            FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            WHERE l.member_id = ?
+        ),
+        peer_books AS (
+            SELECT c.book_id AS book_id, COUNT(*) AS score
+            FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            JOIN peers p ON p.member_id = l.member_id
+            WHERE l.returned_on IS NULL
+              AND c.book_id NOT IN (SELECT book_id FROM read_books)
+            GROUP BY c.book_id
+        )
+"""
+
+_MEMBER_READ_CTE = """
+    WITH read_books AS (
+            SELECT DISTINCT c.book_id AS book_id
+            FROM loans l
+            JOIN copies c ON c.id = l.copy_id
+            WHERE l.member_id = ?
+        )
+"""
+
+# Ranking rule: co-borrower picks first, by how many peers currently hold
+# the title (score DESC), then title, then id so the order is total.
+_MEMBER_PEER_ROWS = """
+    SELECT b.id, b.title, b.author, b.category, pb.score,
+           (SELECT COUNT(*) FROM copies free
+            WHERE free.book_id = b.id AND free.status = 'available') AS available
+    FROM peer_books pb
+    JOIN books b ON b.id = pb.book_id
+    WHERE EXISTS (
+        SELECT 1 FROM copies free
+        WHERE free.book_id = b.id AND free.status = 'available')
+    ORDER BY pb.score DESC, b.title COLLATE NOCASE, b.id
+"""
+
+# Fallback pool when no co-borrower pick survives the exclusions: titles
+# this member has never read, ranked by all-time loans, then title and id.
+_MEMBER_POPULAR_ROWS = """
+    SELECT b.id, b.title, b.author, b.category,
+           COALESCE(pop.loans, 0) AS score,
+           (SELECT COUNT(*) FROM copies free
+            WHERE free.book_id = b.id AND free.status = 'available') AS available
+    FROM books b
+    LEFT JOIN (
+        SELECT c.book_id AS book_id, COUNT(*) AS loans
+        FROM loans l
+        JOIN copies c ON c.id = l.copy_id
+        GROUP BY c.book_id
+    ) pop ON pop.book_id = b.id
+    WHERE b.id NOT IN (SELECT book_id FROM read_books)
+      AND EXISTS (
+        SELECT 1 FROM copies free
+        WHERE free.book_id = b.id AND free.status = 'available')
+    ORDER BY score DESC, b.title COLLATE NOCASE, b.id
+"""
+
+
+def _member_ready_total(db: sqlite3.Connection, member_id: int) -> int:
+    return db.execute(
+        "SELECT COUNT(*) " + _READY_TO_BORROW_FROM, (member_id,)
+    ).fetchone()[0]
+
+
+def _member_ready_rows(
+    db: sqlite3.Connection, member_id: int, limit: int, offset: int
+) -> list[sqlite3.Row]:
+    return db.execute(
+        "SELECT b.id, b.title, b.author, b.category "
+        + _READY_TO_BORROW_FROM
+        + " ORDER BY b.title COLLATE NOCASE, b.id LIMIT ? OFFSET ?",
+        (member_id, int(limit), int(offset)),
+    ).fetchall()
+
+
+def member_recommendation_basis(
+    db: sqlite3.Connection, member_id: int
+) -> tuple[str, int]:
+    """(basis, candidate total) for this member's recommendation pool.
+
+    "peers" = books held right now by readers who share a current title;
+    "popular" = the library-wide fallback, used only when the shared
+    pool is empty. Both totals are SQL counts, never truncated.
+    """
+    peers_total = db.execute(
+        _MEMBER_PEER_CTE
+        + """
+        SELECT COUNT(*) FROM peer_books pb
+        WHERE EXISTS (
+            SELECT 1 FROM copies free
+            WHERE free.book_id = pb.book_id AND free.status = 'available')
+        """,
+        (member_id, member_id),
+    ).fetchone()[0]
+    if peers_total:
+        return "peers", peers_total
+    popular_total = db.execute(
+        _MEMBER_READ_CTE
+        + """
+        SELECT COUNT(*)
+        FROM books b
+        WHERE b.id NOT IN (SELECT book_id FROM read_books)
+          AND EXISTS (
+            SELECT 1 FROM copies free
+            WHERE free.book_id = b.id AND free.status = 'available')
+        """,
+        (member_id,),
+    ).fetchone()[0]
+    return "popular", popular_total
+
+
+def member_recommendation_rows(
+    db: sqlite3.Connection,
+    member_id: int,
+    basis: str,
+    limit: int,
+    offset: int,
+) -> list[sqlite3.Row]:
+    if basis == "peers":
+        return db.execute(
+            _MEMBER_PEER_CTE
+            + _MEMBER_PEER_ROWS
+            + " LIMIT ? OFFSET ?",
+            (member_id, member_id, int(limit), int(offset)),
+        ).fetchall()
+    return db.execute(
+        _MEMBER_READ_CTE
+        + _MEMBER_POPULAR_ROWS
+        + " LIMIT ? OFFSET ?",
+        (member_id, int(limit), int(offset)),
+    ).fetchall()
+
+
 def recommendations_for_member(
     db: sqlite3.Connection, member_id: int, limit: int = 4
 ) -> list[dict]:
     """Books held by readers who share at least one current title.
 
-    This is the co-borrowing relation used as a recommendation, not as a
-    matrix to explain.
+    Kept for the student dashboard's short list; the member page pages the
+    same SQL pool through member_suggestions.
     """
-    active_books = {
-        row[0]
-        for row in db.execute(
-            """
-            SELECT DISTINCT c.book_id
-            FROM loans l
-            JOIN copies c ON c.id = l.copy_id
-            WHERE l.member_id = ? AND l.returned_on IS NULL
-            """,
-            (member_id,),
+    basis, total = member_recommendation_basis(db, member_id)
+    reason = (
+        "Readers who share your titles also borrowed this"
+        if basis == "peers"
+        else "Popular across the library right now"
+    )
+    rows = (
+        member_recommendation_rows(db, member_id, basis, limit, 0)
+        if total
+        else []
+    )
+    return [{**dict(row), "reason": reason} for row in rows]
+
+
+def member_suggestions(
+    db: sqlite3.Connection,
+    member_id: int,
+    ready_page: int = 1,
+    rec_page: int = 1,
+) -> dict:
+    """Paged member-detail candidates: ready-to-borrow and recommendations."""
+    ready_total = _member_ready_total(db, member_id)
+    ready_pager = paginate(ready_total, ready_page)
+    ready_rows = _member_ready_rows(
+        db, member_id, PAGE_SIZE, ready_pager["offset"]
+    )
+
+    rec_basis, rec_total = member_recommendation_basis(db, member_id)
+    rec_pager = paginate(rec_total, rec_page)
+    rec_rows = (
+        member_recommendation_rows(
+            db, member_id, rec_basis, PAGE_SIZE, rec_pager["offset"]
         )
+        if rec_total
+        else []
+    )
+
+    product_count = db.execute(
+        "SELECT (SELECT COUNT(*) FROM members) * (SELECT COUNT(*) FROM books)"
+    ).fetchone()[0]
+    return {
+        "ready": {
+            "rows": ready_rows,
+            "pager": ready_pager,
+            "total": ready_total,
+        },
+        "recommendations": {
+            "rows": rec_rows,
+            "pager": rec_pager,
+            "total": rec_total,
+            "basis": rec_basis,
+        },
+        "product_count": product_count,
     }
-    read_books = {
-        row[0]
-        for row in db.execute(
-            """
-            SELECT DISTINCT c.book_id
-            FROM loans l
-            JOIN copies c ON c.id = l.copy_id
-            WHERE l.member_id = ?
-            """,
-            (member_id,),
-        )
-    }
-
-    results: list[dict] = []
-    if active_books:
-        placeholders = ", ".join("?" for _ in active_books)
-        peer_ids = [
-            row[0]
-            for row in db.execute(
-                f"""
-                SELECT DISTINCT l.member_id
-                FROM loans l
-                JOIN copies c ON c.id = l.copy_id
-                WHERE l.returned_on IS NULL
-                  AND l.member_id <> ?
-                  AND c.book_id IN ({placeholders})
-                """,
-                [member_id, *active_books],
-            )
-        ]
-
-        if peer_ids:
-            peer_placeholders = ", ".join("?" for _ in peer_ids)
-            exclude = set(read_books) | set(active_books)
-            exclude_sql = ""
-            exclude_params: list[object] = []
-            if exclude:
-                exclude_sql = (
-                    "AND b.id NOT IN ("
-                    + ", ".join("?" for _ in exclude)
-                    + ")"
-                )
-                exclude_params = list(exclude)
-
-            rows = db.execute(
-                f"""
-                SELECT b.id, b.title, b.author, b.category,
-                       COUNT(*) AS score,
-                       (SELECT COUNT(*) FROM copies c
-                        WHERE c.book_id = b.id AND c.status = 'available') AS available
-                FROM loans l
-                JOIN copies c ON c.id = l.copy_id
-                JOIN books b ON b.id = c.book_id
-                WHERE l.returned_on IS NULL
-                  AND l.member_id IN ({peer_placeholders})
-                  {exclude_sql}
-                GROUP BY b.id
-                HAVING (SELECT COUNT(*) FROM copies c
-                        WHERE c.book_id = b.id AND c.status = 'available') > 0
-                ORDER BY score DESC, b.title COLLATE NOCASE
-                LIMIT ?
-                """,
-                [*peer_ids, *exclude_params, limit],
-            ).fetchall()
-            results = [
-                {
-                    **dict(row),
-                    "reason": "Readers who share your titles also borrowed this",
-                }
-                for row in rows
-            ]
-
-    if not results:
-        results = [
-            {
-                **dict(row),
-                "reason": "Popular across the library right now",
-            }
-            for row in popular_books(db, limit=limit * 3)
-            if row["id"] not in read_books and row["available"] > 0
-        ][:limit]
-
-    return results
 
 
 def _catalog_query(
@@ -2773,7 +2897,12 @@ def _member_detail_page(member_id: int, portal_old=None, portal_field=None):
 
     active_loans = loan_rows(db, member_id=member_id)
     history = history_rows(db, member_id, limit=10)
-    recommendations = recommendations_for_member(db, member_id, limit=4)
+    suggestions = member_suggestions(
+        db,
+        member_id,
+        ready_page=request.args.get("ready_page", type=int) or 1,
+        rec_page=request.args.get("rec_page", type=int) or 1,
+    )
 
     totals = db.execute(
         """
@@ -2787,8 +2916,6 @@ def _member_detail_page(member_id: int, portal_old=None, portal_field=None):
         (member_id,),
     ).fetchone()
 
-    pairs = dm.candidate_pairs(db)
-    eligible = [pair for pair in pairs["after"] if pair[0] == member_id]
     account = db.execute(
         "SELECT id, username, role FROM users WHERE member_id = ? "
         "ORDER BY id LIMIT 1",
@@ -2800,13 +2927,11 @@ def _member_detail_page(member_id: int, portal_old=None, portal_field=None):
         member=member,
         active_loans=active_loans,
         history=history,
-        recommendations=recommendations,
+        suggestions=suggestions,
         totals=totals,
         borrow_state=member_borrow_state(db, member_id),
         overdue=sum(1 for loan in active_loans if loan["days_late"] > 0),
-        eligible=eligible[:4],
-        eligible_count=len(eligible),
-        product_count=pairs["product_count"],
+        product_count=suggestions["product_count"],
         account=account,
         portal_old=portal_old or {},
         portal_field=portal_field,

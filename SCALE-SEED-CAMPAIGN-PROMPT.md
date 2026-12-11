@@ -516,8 +516,8 @@ numbers live here.
 - [x] PR-S4b Wire the catalog
 - [x] PR-S5 Members, students, staff at scale
 - [x] PR-S6 Circulation history at scale
-- [ ] PR-S7 Scale-proof Insights & recommendations (split: S7a
-      Insights landed; S7b member detail/recommendations pending)
+- [x] PR-S7 Scale-proof Insights & recommendations (split: S7a
+      Insights landed; S7b member detail/recommendations landed)
 - [ ] PR-S8 Docs + full-scale gate
 
 ### PR-S1
@@ -1391,3 +1391,158 @@ numbers live here.
   ~250 lines of behavior code, so `app.py` sits at 203 logic
   lines (250 is the raw added count, not a second budget) and
   the template is markup, like `staff.html` in PR-S3.
+
+### PR-S7b (member detail + recommendations half of Decision 9)
+
+- Branch: `scale-s7b-member-recs`, based on clean `origin/main`
+  (`b8b254c`, Merge PR #45).
+- Base verification (untouched worktree): `python check.py` ->
+  262/262 passed, 0 failed, 516.3s (Python 3.12.10, machine "Gab").
+- PR: [#46 Paginate member borrowing suggestions with SQL-side policy filters](https://github.com/not-wowmagic/libdesk/pull/46) (sol-loop:
+  session-default model, NO override; verdict below). Merge commit:
+  reported in the final answer to the lead, per the standing
+  no-direct-push-to-main rule.
+- Audit before the change (FULL build, 1,500 members x 10,000 books /
+  23,042 copies / 16,040 loans): `_member_detail_page` called
+  `libdesk_math.candidate_pairs(db)` on every request, which
+  materialises member x title as real ordered pairs and runs three
+  copy queries per title. Measured: 15,000,000 pairs built in 6.14s
+  (13,471,382 survived the policy filter, 8,980 for M26), 0.539s to
+  scan that list for one member, then the old
+  `recommendations_for_member` fallback (`popular_books`, a
+  whole-table GROUP BY over books/copies/loans with limit 12) took
+  24.009s. Whole old page work ~30.7s of the ~32.8s the page actually
+  served: the 5 new records against the stashed (old) behavior
+  measured page1 32.770s and last page 32.294s -- silence was also
+  literal, the page showed the first 4 of 8,980 candidates ("35 of
+  1000 pairs" at SMALL) with no pager.
+- Fix: one SQL predicate per list, policy exclusions in SQL, both
+  paged 15 rows with the catalog `paginate()`/`page_nav()` pattern.
+  `libdesk_math.py` has an empty diff; the page no longer calls
+  `candidate_pairs` (the demo/test caller at check.py stays).
+- Candidate predicates (read from the real pre-change code, not
+  assumed):
+  - ready-to-borrow: EXISTS a copy with `status = 'available'` AND
+    NOT EXISTS an active loan of this member on the same title. Order
+    `title COLLATE NOCASE, id` (catalog default). `product_count` stays
+    arithmetic (`members x books` = 15,000,000) and is labelled
+    "N of M pairs".
+  - recommendations, co-borrower basis: peers = distinct members with
+    an active loan on any title this member holds actively; candidates
+    = those peers' active loans, book not in this member's read set
+    (the old code's `read | active` union is exactly `read`, since
+    active loans are loans), and at least one available copy. Rank
+    `score DESC, title COLLATE NOCASE, id` where score = COUNT of peer
+    active loans on the title -- the old query's ORDER BY plus an id
+    tie-break so the order is total across pages.
+  - recommendations, fallback basis (only when the co-borrower pool is
+    empty): books this member never read with an available copy, ranked
+    by all-time loan count DESC, then title, then id. This is the old
+    `popular_books(db, limit=12)` candidate order minus the silent
+    `limit=12`; the old top-4 is a prefix of it.
+- Exclusion list, proven in SQL and on the rendered page for M26:
+  3 actively held titles and 1,017 titles with no available copy are
+  absent from both ready-to-borrow and recommendations. Member-level
+  blocks (cap / overdue / fines) stay display-only in
+  `member_borrow_state` exactly as before: the fine-blocked member 27
+  page still says "Borrowing is blocked for this member right now"
+  and still lists ready candidates (asserted).
+- Decision D-S7b-1 (pager params): `?ready_page=` and `?rec_page=` on
+  `/members/<id>`; one `page` param cannot drive two independent
+  lists, and keeping the default URLs unchanged preserves every
+  existing member link. `page_nav()` gained optional `page_param` /
+  `path_args` arguments (existing three callers untouched).
+- Decision D-S7b-2 (ready ordering): title NOCASE then id, i.e. the
+  catalog's default sort. The old page showed the first 4 in book-id
+  order; the candidate SET is unchanged (SMALL set equality below), so
+  this is a display-order default, not a policy change.
+- Decision D-S7b-3 (recommendation ranking): co-borrower support first
+  (score as above), title, id; the library-wide fallback is
+  all-time-loan popularity. Chosen because it is the existing rule in
+  SQL form -- no new affinity model was invented. At FULL no member's
+  co-borrower pool exceeds 15 rows (measured max 15, 721 of 1,475
+  generated members non-empty), so the multi-page recommendation path
+  is exercised by the fallback pool (8,972 rows, 599 pages); the SMALL
+  record pages a co-borrower list too (targeted fixture).
+- Decision D-S7b-4 (SMALL fixture): at SMALL every canonical
+  co-borrowed title is fully out on loan, so no member has a
+  co-borrower candidate. The check flips one on-loan copy of such a
+  title to `available` on its own throwaway SMALL copy, then compares
+  the old loop with the new pages for that member (book 11, M1: ready
+  36, co-borrower 1 = M2/M4's other title). The flip is test-local
+  data surgery, never seed logic.
+- Decision D-S7b-5 (labels, no silent truncation): the ready badge
+  prints the true total with thousands separators ("8,980 of
+  15,000,000 pairs"), each list has a pager ("Page 1 of 599 · 8,980
+  total"), and the fallback basis is stated in the card ("No
+  shared-borrower matches yet -- popular across the library right
+  now."). No candidate pool is capped; there is nothing to disclaim.
+- Decision D-S7b-6 (seed warning): the FULL stderr warning's last
+  clause now says member-detail suggestions are SQL-filtered and
+  paged 15 at a time (PR-S7b), and the S1-profile record asserts the
+  new sentence. Message text only -- no seed data, schema or
+  generation change.
+- Decision D-S7b-7 (indexes): no new index or migration. EXPLAIN
+  QUERY PLAN at FULL shows the existing v5/v6 set doing the work:
+  ready count/rows SEARCH `idx_copies_book_id_status (book_id=?
+  AND status=?)` and `idx_loans_member_id_returned_on (member_id=?
+  AND returned_on=?)` (+ `idx_copies_book_id` for the join); the
+  co-borrower CTE uses the same loans index plus
+  `idx_loans_one_active_per_copy` / `idx_copies_book_id`; the fallback
+  count/rows use `idx_copies_book_id_status` with a materialized
+  read set. Whole-catalog COUNT/ORDER scans are honest and cheap
+  (measured below), not index claims.
+- Measured numbers after (check record, shared real-today FULL build,
+  page = 15; final tree, re-run 267/267 in 463.1s): M26 ready
+  candidates 8,980 / 599 pages, page1 0.134s
+  (15 rows), last page 0.138s (10 rows), pager (1,599,8980),
+  page-through pages 1-3 = 45 SQL-ordered ids, no dup/missing.
+  Recommendations M26 fallback 8,972 / 599 pages, page1 0.140s,
+  last 0.159s, pager (1,599,8972), page-through exact (last-page
+  fetch 0.147s); co-borrower M27
+  2 candidates / 1 page, exact. Exclusions: 3 held + 1,017
+  unavailable titles absent everywhere; fine-blocked M27 keeps its
+  candidates. No-truncation: badge "8,980 of 15,000,000 pairs", both
+  pagers exact, page 2 = rows 16-30 of the SQL order.
+- SMALL set equality (old full-loop logic re-created in the check,
+  not left as dead code; 25 members x 40 books): all 25 members
+  compared -- ready totals 33-35 per member, every page-through set
+  equal to the old loop's set; recommendations 33-35, all `popular`
+  basis, sets equal and the first 4 rows in the old order; fixture M1
+  peers 1 = old logic.
+- Live probes (throwaway DBs, port 5320 SMALL base tree / 5321 FULL
+  this tree, `LIBDESK_DEV=1`): before page /members/1 shows "35 of
+  1000 pairs" with 4 cards and 4 recommendations; after /members/26
+  (Noah Turner) page1 0.214s with 15 cards, "8,980 of 15,000,000
+  pairs", pager "Page 1 of 599 · 8980 total" and 15 recommendations
+  on the popular basis; ready last page 0.145s ("Page 599 of 599",
+  10 cards), page 2 0.128s, rec page 1 0.128s, rec last 0.155s (2
+  rows), M27 0.134s ("Page 1 of 1 · 2 total", co-borrower basis);
+  browser console 0 errors on every page (before and after).
+- Negative control: behavior files stashed, tests kept -> 261/267 with
+  exactly the S1-profile warning record and the five PR-S7b records
+  failing (old page served in 32.770s/32.294s); restored -> 267/267.
+- Screenshots: `screenshots/upgrade/scale-s7b-before-member.png`
+  (SMALL base tree: 4 of 35 cards, 4 recommendations),
+  `scale-s7b-after-member-ready.png` (FULL: 15 cards, pager, 8,980 of
+  15,000,000 pairs), `scale-s7b-after-member-ready-last.png`
+  (page 599, 10 cards), `scale-s7b-after-member-recommendations.png`
+  (fallback basis, 15 rows, 599 pages).
+- Logic lines: 199 non-blank non-comment insertions in `app.py`
+  (226 added incl. comments/blank, 98 removed) + 26 lines of
+  presentation markup (`member_detail.html` 23, `pagination.html` 3)
+  + 4/4 in `seed.py` (warning text). check.py/screenshots/log exempt.
+- sol-loop (session-default model, NO override), round 1 on the
+  frozen diff: APPROVE, six nits. Fixed S1 (stale "S7b outstanding"
+  comment), S2 (false warm-up rationale; the member page is read-only,
+  warm-up dropped), S3 (SMALL equality now walks all 25 members, not a
+  five-member sample), S4 (recommendation record now follows whichever
+  basis the timed member actually gets, pages the co-borrower member's
+  last page too, and uses a dedicated fallback member for the
+  multi-page pool). S5 (screenshots are gitignored like the earlier
+  campaign images) fixed by `git add -f`. S6 declined as out of scope:
+  `popular_books` still takes ~24s on the staff dashboard at FULL; it
+  was measured in the S7a audit (D-S7a-5) and predates S7b, and
+  changing a shared dashboard/Insights query here would add untested
+  surface -- follow-up for PR-S8's full-scale gate. No behavior
+  change from the fixes; check.py re-run: 267/267 in 463.1s.
