@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon, loan_badge, avatar %}
+{% from "pagination.html" import page_nav %}
 {% block title %}Circulation{% endblock %}
 {% block breadcrumb %}Circulation{% endblock %}
 {% block content %}
@@ -203,4 +204,6 @@
     {% endif %}
   </section>
 </div>
+
+{{ page_nav('circulation', pager, 'Circulation pages', {'q': query, 'status': status, 'member': selected_member, 'copy': selected_copy}) }}
 {% endblock %}

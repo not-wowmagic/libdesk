@@ -4790,6 +4790,291 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Pagination
+        # ------------------------------------------------------------------
+        page_size = getattr(app_module, "PAGE_SIZE", 0)
+
+        def page_ids(text: str, pattern: str) -> list[int]:
+            seen: list[int] = []
+            for match in re.finditer(pattern, text):
+                value = int(match.group(1))
+                if value not in seen:
+                    seen.append(value)
+            return seen
+
+        def pager_info(text: str):
+            match = re.search(r"Page (\d+) of (\d+) · (\d+) total", text)
+            if match is None:
+                return None
+            return tuple(int(match.group(i)) for i in (1, 2, 3))
+
+        def collect_pages(url_template: str, pattern: str, expected_total: int):
+            got: list[int] = []
+            sizes: list[int] = []
+            for page in range(1, 12):
+                response = client.get(url_template.format(page=page))
+                if response.status_code != 200:
+                    return None, f"page {page} status {response.status_code}"
+                text = response.get_data(as_text=True)
+                info = pager_info(text)
+                if info is None:
+                    return None, f"page {page}: no pager info"
+                if info[0] != page or info[2] != expected_total:
+                    return None, f"page {page}: info={info}, expected total={expected_total}"
+                ids = page_ids(text, pattern)
+                sizes.append(len(ids))
+                got.extend(ids)
+                if page == info[1]:
+                    break
+            return (got, sizes), ""
+
+        def test_catalog_pagination():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            expected = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM books ORDER BY title COLLATE NOCASE, id"
+                )
+            ]
+            result, error = collect_pages(
+                "/catalog?page={page}", r'href="/catalog/(\d+)"', len(expected)
+            )
+            if result is None:
+                return False, error
+            got, sizes = result
+            ok = (
+                got == expected
+                and all(size == page_size for size in sizes[:-1])
+                and 0 < sizes[-1] <= page_size
+            )
+            return ok, f"page sizes={sizes}, union equals catalog in order: {got == expected}"
+
+        def test_members_pagination():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            expected = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM members ORDER BY name COLLATE NOCASE, id"
+                )
+            ]
+            result, error = collect_pages(
+                "/members?page={page}", r'href="/members/(\d+)"', len(expected)
+            )
+            if result is None:
+                return False, error
+            got, sizes = result
+            ok = got == expected and all(size == page_size for size in sizes[:-1])
+            return ok, f"page sizes={sizes}, union equals directory in order: {got == expected}"
+
+        def test_circulation_pagination():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            expected = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM loans WHERE returned_on IS NULL "
+                    "ORDER BY due_on, id"
+                )
+            ]
+            result, error = collect_pages(
+                "/circulation?page={page}", r'name="loan_id" value="(\d+)"', len(expected)
+            )
+            if result is None:
+                return False, error
+            got, sizes = result
+            ok = got == expected and all(size == page_size for size in sizes[:-1])
+            return ok, f"page sizes={sizes}, union equals open loans in order: {got == expected}"
+
+        def test_catalog_search_pagination():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            term = "a"
+            expected = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM books WHERE title LIKE ? OR author LIKE ? "
+                    "OR isbn LIKE ? ORDER BY title COLLATE NOCASE, id",
+                    (f"%{term}%",) * 3,
+                )
+            ]
+            got: list[int] = []
+            hrefs_keep_query = True
+            for page in range(1, 12):
+                text = client.get(f"/catalog?q={term}&page={page}").get_data(as_text=True)
+                info = pager_info(text)
+                if info is None or info[2] != len(expected):
+                    return False, f"page {page}: info={info}, expected total={len(expected)}"
+                nav = text.split('class="pager"', 1)[-1]
+                for href in re.findall(r'href="(/catalog\?[^"]*)"', nav):
+                    if f"q={term}" not in href:
+                        hrefs_keep_query = False
+                got.extend(page_ids(text, r'href="/catalog/(\d+)"'))
+                if page == info[1]:
+                    break
+            ok = got == expected and hrefs_keep_query and len(expected) > page_size
+            return (
+                ok,
+                f"filtered total={len(expected)}, union in order: {got == expected}, "
+                f"pager hrefs keep q={term}: {hrefs_keep_query}",
+            )
+
+        def test_pagination_edges():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            book_total = conn.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+            last_page = -(-book_total // page_size)
+
+            def fetch(url: str):
+                response = client.get(url)
+                return response.status_code, response.get_data(as_text=True)
+
+            status1, text1 = fetch("/catalog?page=1")
+            first_ids = page_ids(text1, r'href="/catalog/(\d+)"')
+            checks = [status1 == 200 and len(first_ids) == page_size]
+            for bad in ("0", "-1", "abc"):
+                status, text = fetch(f"/catalog?page={bad}")
+                checks.append(
+                    status == 200 and page_ids(text, r'href="/catalog/(\d+)"') == first_ids
+                )
+            status_last, text_last = fetch("/catalog?page=9999")
+            checks.append(
+                status_last == 200
+                and pager_info(text_last) == (last_page, last_page, book_total)
+                and "page=0" not in text_last.split('class="pager"', 1)[-1]
+            )
+            status_empty, text_empty = fetch("/catalog?q=zzz-no-such-title-zzz")
+            checks.append(
+                status_empty == 200
+                and page_ids(text_empty, r'href="/catalog/(\d+)"') == []
+                and pager_info(text_empty) == (1, 1, 0)
+            )
+            nav_first = text1.split('class="pager"', 1)[-1]
+            checks.append(
+                'aria-disabled="true"' in nav_first and "page=0" not in nav_first
+            )
+            member_total = conn.execute("SELECT COUNT(*) FROM members").fetchone()[0]
+            member_last = -(-member_total // page_size)
+            status_m, text_m = fetch("/members?page=abc")
+            checks.append(
+                status_m == 200 and pager_info(text_m) == (1, member_last, member_total)
+            )
+            status_m2, text_m2 = fetch("/members?q=zzz-no-such-member-zzz")
+            checks.append(
+                status_m2 == 200 and pager_info(text_m2) == (1, 1, 0)
+                and page_ids(text_m2, r'href="/members/(\d+)"') == []
+            )
+            loan_total = conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL"
+            ).fetchone()[0]
+            loan_last = -(-loan_total // page_size)
+            status_c, text_c = fetch("/circulation?page=9999")
+            checks.append(
+                status_c == 200 and pager_info(text_c) == (loan_last, loan_last, loan_total)
+            )
+            status_c2, text_c2 = fetch("/circulation?page=0&status=overdue")
+            overdue_total = conn.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL "
+                "AND due_on < date('now', 'localtime')"
+            ).fetchone()[0]
+            overdue_last = max(1, -(-overdue_total // page_size))
+            checks.append(
+                status_c2 == 200
+                and pager_info(text_c2) == (1, overdue_last, overdue_total)
+            )
+            _status_c3, text_c3 = fetch("/circulation?page=1&status=current")
+            checks.append(
+                "status=current" in text_c3.split('class="pager"', 1)[-1]
+            )
+            labels = (
+                "page1, page=0->1, page=-1->1, page=abc->1, page=9999->last, "
+                "empty set, first-page disabled Previous, members abc/empty, "
+                "circulation 9999/filtered page=0"
+            )
+            return all(checks), f"{labels}: {checks}"
+
+        def test_members_tile_counts():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            conn.execute(
+                "INSERT INTO members (name, course, year_level) "
+                "VALUES ('Zzz Loanless', 'BS Test', 1)"
+            )
+
+            def tiles(url: str):
+                text = client.get(url).get_data(as_text=True)
+                open_match = re.search(
+                    r"<strong>(\d+)</strong>\s*<span>With open loans", text
+                )
+                overdue_match = re.search(
+                    r"<strong>(\d+)</strong>\s*<span>With overdue items", text
+                )
+                if open_match is None or overdue_match is None:
+                    return None
+                return int(open_match.group(1)), int(overdue_match.group(1))
+
+            expected = conn.execute(
+                """
+                SELECT
+                  (SELECT COUNT(*) FROM (
+                      SELECT m.id FROM members m WHERE EXISTS (
+                          SELECT 1 FROM loans l
+                          WHERE l.member_id = m.id AND l.returned_on IS NULL))
+                  ) AS open_count,
+                  (SELECT COUNT(*) FROM (
+                      SELECT m.id FROM members m WHERE EXISTS (
+                          SELECT 1 FROM loans l
+                          WHERE l.member_id = m.id AND l.returned_on IS NULL
+                            AND l.due_on < date('now', 'localtime')))
+                  ) AS overdue_count
+                """
+            ).fetchone()
+            page1 = tiles("/members?page=1")
+            page2 = tiles("/members?page=2")
+            none_text = client.get("/members?status=none").get_data(as_text=True)
+            ok = (
+                page1 is not None
+                and page1 == page2
+                and page1 == (expected[0], expected[1])
+                and "Zzz Loanless" in none_text
+            )
+            return (
+                ok,
+                f"tiles page1={page1}, page2={page2}, filtered-set counts="
+                f"{(expected[0], expected[1])}, loanless member in status=none: "
+                f"{'Zzz Loanless' in none_text}",
+            )
+
+        def test_edit_deep_link_page():
+            if not page_size:
+                return False, "PAGE_SIZE missing (pagination not implemented)"
+            book_order = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM books ORDER BY title COLLATE NOCASE, id"
+                )
+            ]
+            target_book = book_order[-1]
+            text = client.get(f"/catalog?edit={target_book}").get_data(as_text=True)
+            book_ids = page_ids(text, r'href="/catalog/(\d+)"')
+            member_order = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM members ORDER BY name COLLATE NOCASE, id"
+                )
+            ]
+            target_member = member_order[-1]
+            member_text = client.get(f"/members?edit={target_member}").get_data(as_text=True)
+            member_ids = page_ids(member_text, r'href="/members/(\d+)"')
+            ok = target_book in book_ids and target_member in member_ids
+            return (
+                ok,
+                f"?edit={target_book} on its page: {target_book in book_ids}; "
+                f"?edit={target_member} on its page: {target_member in member_ids}",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -5384,6 +5669,13 @@ def main() -> int:
         run_test("librarian renews at the desk", test_renew_librarian_at_desk_ok)
         run_test("anonymous renew redirects to login", test_renew_anonymous_redirects_to_login)
         run_test("tokenless renew POST refused 400", test_renew_tokenless_post_400)
+        run_test("catalog pages partition the catalog", test_catalog_pagination)
+        run_test("member pages partition the directory", test_members_pagination)
+        run_test("circulation pages partition open loans", test_circulation_pagination)
+        run_test("catalog search filters and pages together", test_catalog_search_pagination)
+        run_test("out-of-range pages clamp and empty sets render", test_pagination_edges)
+        run_test("edit deep link lands on the row's page", test_edit_deep_link_page)
+        run_test("member stat tiles count the filtered set, not the page", test_members_tile_counts)
 
         conn.close()
 
