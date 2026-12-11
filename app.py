@@ -791,7 +791,7 @@ def student_dashboard():
 def _renewals_used(loan) -> int:
     try:
         return int(loan["renewal_count"] or 0)
-    except (IndexError, TypeError, ValueError):
+    except (IndexError, KeyError, TypeError, ValueError):
         return 0
 
 
@@ -821,14 +821,16 @@ def _active_hold_by_another_member(db: sqlite3.Connection, loan) -> bool:
         return False
     conditions = ["member_id <> ?"]
     params: list[object] = [loan["member_id"]]
+    matches: list[str] = []
     if "copy_id" in columns:
-        conditions.append("copy_id = ?")
+        matches.append("copy_id = ?")
         params.append(loan["copy_id"])
-    elif "book_id" in columns and "book_id" in loan.keys():
-        conditions.append("book_id = ?")
+    if "book_id" in columns and "book_id" in loan.keys():
+        matches.append("book_id = ?")
         params.append(loan["book_id"])
-    else:
+    if not matches:
         return False
+    conditions.append("(" + " OR ".join(matches) + ")")
     if "status" in columns:
         conditions.append(
             "LOWER(COALESCE(status, 'active')) NOT IN "
@@ -1732,7 +1734,8 @@ def renew_loan():
             return back
         db.execute("COMMIT")
     except sqlite3.Error:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         flash("Renewal refused: the database rejected the update.", "error")
         return back
 
