@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block breadcrumb %}Audit log{% endblock %}
+{% block content %}
+<div class="page-head print-hide">
+  <div>
+    <p class="eyebrow">System</p>
+    <h1>Audit log</h1>
+    <p class="page-sub">Every sign-in, loan, catalog, member, and settings change — newest first. Entries cannot be edited or deleted.</p>
+  </div>
+</div>
+
+<form class="table-toolbar print-hide" method="get" action="{{ url_for('audit_log') }}" role="search">
+  <input type="search" name="q" placeholder="Filter by actor, action, or target…"
+         value="{{ query }}" aria-label="Filter audit events" autocomplete="off">
+  <button class="btn secondary small" type="submit">Filter</button>
+  {% if query %}<a class="btn small secondary" href="{{ url_for('audit_log') }}">Clear</a>{% endif %}
+</form>
+
+<section class="table-card">
+  {% if events %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">When</th>
+            <th scope="col">Actor</th>
+            <th scope="col">Action</th>
+            <th scope="col">Target</th>
+            <th scope="col">Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for event in events %}
+            <tr>
+              <td>{{ event.created_at|auditfmt }}</td>
+              <td>{{ event.actor_username }}{% if event.actor_role %} <span class="badge navy">{{ event.actor_role }}</span>{% endif %}</td>
+              <td>{{ event.action }}</td>
+              <td>{% if event.target_type %}{{ event.target_type }}{% if event.target_id is not none %} #{{ event.target_id }}{% endif %}{% else %}—{% endif %}</td>
+              <td>{{ event.details_text or "—" }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="empty-state">No audit events yet. Desk actions will appear here as they happen.</p>
+  {% endif %}
+</section>
+
+{% if total_pages > 1 %}
+  <nav class="pagination print-hide" aria-label="Audit log pages">
+    {% if page > 1 %}
+      <a class="btn secondary small" href="{{ url_for('audit_log', q=query, page=page - 1) }}">Newer</a>
+    {% endif %}
+    <span>Page {{ page }} of {{ total_pages }} · {{ total }} events</span>
+    {% if page < total_pages %}
+      <a class="btn secondary small" href="{{ url_for('audit_log', q=query, page=page + 1) }}">Older</a>
+    {% endif %}
+  </nav>
+{% endif %}
+{% endblock %}

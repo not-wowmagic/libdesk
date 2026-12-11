@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import sqlite3
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import wraps
 from pathlib import Path
 
@@ -104,6 +105,65 @@ def set_settings(db: sqlite3.Connection, values: dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Audit log (append-only; helper is one call per mutation site)
+# ---------------------------------------------------------------------------
+#
+# Transaction semantics: call sites that already run inside an explicit
+# BEGIN IMMEDIATE block call log_event() before COMMIT with the default
+# guarded=False, so the audit row commits or rolls back with the mutation
+# (atomic by design; a failed audit insert rolls the mutation back).
+# Call sites with no transaction (single autocommit statement) call
+# log_event(..., guarded=True) after success, so an audit failure cannot
+# turn a successful action into a 500. Refused mutations write no row;
+# the only logged refusal is a failed login (auth.login_failed).
+# Secrets are never logged: keys hinting at passwords/hashes/tokens are
+# dropped here as a backstop, and callers pass only small safe fields.
+
+_SECRET_KEY_HINTS = ("password", "hash", "token", "secret", "session")
+
+
+def _actor_field(actor, key):
+    if actor is None:
+        return None
+    try:
+        return actor[key]
+    except (KeyError, IndexError, TypeError):
+        return getattr(actor, key, None)
+
+
+def log_event(db, action, target_type=None, target_id=None, details=None,
+              actor="__current__", guarded=False):
+    if actor == "__current__":
+        actor = g.get("user")
+    safe_details = {
+        str(key): value
+        for key, value in (details or {}).items()
+        if not any(hint in str(key).lower() for hint in _SECRET_KEY_HINTS)
+    }
+    try:
+        db.execute(
+            """
+            INSERT INTO audit_events
+                (actor_id, actor_username, actor_role, action,
+                 target_type, target_id, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                _actor_field(actor, "id"),
+                _actor_field(actor, "username") or "",
+                _actor_field(actor, "role") or "",
+                action,
+                target_type or "",
+                target_id,
+                json.dumps(safe_details),
+            ),
+        )
+    except sqlite3.Error:
+        if not guarded:
+            raise
+
+
+# ---------------------------------------------------------------------------
 # Template filters and helpers
 # ---------------------------------------------------------------------------
 
@@ -115,6 +175,19 @@ def datefmt(value) -> str:
         return date.fromisoformat(str(value)).strftime("%b %d, %Y")
     except ValueError:
         return str(value)
+
+
+@app.template_filter("auditfmt")
+def auditfmt(value) -> str:
+    if value is None or value == "":
+        return "—"
+    text = str(value)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text[:19], fmt).strftime("%b %d, %Y %I:%M %p")
+        except ValueError:
+            continue
+    return text
 
 
 @app.template_filter("mid")
@@ -282,10 +355,18 @@ def login():
                 user["password_hash"], password
             ):
                 error = "Invalid username or password."
+                log_event(
+                    get_db(), "auth.login_failed", actor={
+                        "id": None, "username": username, "role": None,
+                    }, guarded=True,
+                )
             else:
                 session.clear()
                 session["user_id"] = user["id"]
                 session.permanent = True
+                log_event(
+                    get_db(), "auth.login", actor=user, guarded=True,
+                )
                 flash(f"Signed in as {user['display_name']}.", "success")
                 return redirect(
                     safe_next(next_url, url_for("dashboard"))
@@ -301,6 +382,8 @@ def login():
 
 @app.get("/logout")
 def logout():
+    if g.get("user") is not None:
+        log_event(get_db(), "auth.logout", guarded=True)
     session.clear()
     flash("You have been signed out.", "success")
     return redirect(url_for("login"))
@@ -940,6 +1023,8 @@ def add_book():
                 "VALUES (?, ?, ?, 'available')",
                 (copy_id, book_id, f"A{copy_id:04d}"),
             )
+        log_event(db, "book.created", "book", book_id,
+                  {"title": title, "isbn": isbn, "copies": copies_count})
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
         db.execute("ROLLBACK")
@@ -981,6 +1066,7 @@ def edit_book(book_id: int):
         flash("Update refused: that ISBN already belongs to another title.", "error")
         return redirect(url_for("catalog"))
 
+    log_event(db, "book.edited", "book", book_id, {"title": title}, guarded=True)
     flash(f"Updated '{title}'.", "success")
     return redirect(url_for("book_detail", book_id=book_id))
 
@@ -1010,6 +1096,8 @@ def add_copies(book_id: int):
                 "VALUES (?, ?, ?, 'available')",
                 (copy_id, book_id, f"A{copy_id:04d}"),
             )
+        log_event(db, "book.copies_added", "book", book_id,
+                  {"title": book["title"], "copies": copies_count})
         db.execute("COMMIT")
     except sqlite3.Error:
         db.execute("ROLLBACK")
@@ -1053,6 +1141,7 @@ def delete_book(book_id: int):
         )
         db.execute("DELETE FROM copies WHERE book_id = ?", (book_id,))
         db.execute("DELETE FROM books WHERE id = ?", (book_id,))
+        log_event(db, "book.deleted", "book", book_id, {"title": book["title"]})
         db.execute("COMMIT")
     except sqlite3.Error:
         db.execute("ROLLBACK")
@@ -1155,10 +1244,13 @@ def add_member():
         flash("Add member refused: name, course, and year are required.", "error")
         return redirect(url_for("members"))
 
-    db.execute(
+    cursor = db.execute(
         "INSERT INTO members (name, course, year_level) VALUES (?, ?, ?)",
         (name, course, year_level),
     )
+    log_event(db, "member.created", "member", cursor.lastrowid,
+              {"name": name, "course": course, "year_level": year_level},
+              guarded=True)
     flash(f"Added member {name}.", "success")
     return redirect(url_for("members"))
 
@@ -1185,6 +1277,9 @@ def edit_member(member_id: int):
         "UPDATE members SET name = ?, course = ?, year_level = ? WHERE id = ?",
         (name, course, year_level, member_id),
     )
+    log_event(db, "member.edited", "member", member_id,
+              {"name": name, "course": course, "year_level": year_level},
+              guarded=True)
     flash(f"Updated member {name}.", "success")
     return redirect(url_for("member_detail", member_id=member_id))
 
@@ -1225,6 +1320,8 @@ def delete_member(member_id: int):
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM loans WHERE member_id = ?", (member_id,))
         db.execute("DELETE FROM members WHERE id = ?", (member_id,))
+        log_event(db, "member.deleted", "member", member_id,
+                  {"name": member["name"]})
         db.execute("COMMIT")
     except sqlite3.Error:
         db.execute("ROLLBACK")
@@ -1428,13 +1525,18 @@ def borrow():
 
         borrowed_on = date.today()
         due_on = borrowed_on + timedelta(days=days)
-        db.execute(
+        cursor = db.execute(
             """
             INSERT INTO loans (copy_id, member_id, borrowed_on, due_on, returned_on)
             VALUES (?, ?, ?, ?, NULL)
             """,
             (copy["id"], member["id"], borrowed_on.isoformat(), due_on.isoformat()),
         )
+        log_event(db, "loan.borrowed", "loan", cursor.lastrowid, {
+            "copy_id": copy["id"], "accession_no": copy["accession_no"],
+            "member_id": member["id"], "book_id": copy["book_id"],
+            "title": copy["title"], "due_on": due_on.isoformat(),
+        })
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
         db.execute("ROLLBACK")
@@ -1442,6 +1544,10 @@ def borrow():
             "Borrow refused: this copy already has an active loan.",
             "error",
         )
+        return back
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        flash("Borrow refused: the database rejected the loan.", "error")
         return back
 
     owned, _on_loan, available = dm.available_copies(db, copy["book_id"])
@@ -1509,8 +1615,17 @@ def return_loan():
             "UPDATE copies SET status = 'available' WHERE id = ?",
             (loan["copy_id"],),
         )
+        log_event(db, "loan.returned", "loan", loan["id"], {
+            "copy_id": loan["copy_id"], "accession_no": loan["accession_no"],
+            "member_id": loan["member_id"], "book_id": loan["book_id"],
+            "title": loan["title"],
+        })
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
+        db.execute("ROLLBACK")
+        flash("Return refused: the database rejected the update.", "error")
+        return back
+    except sqlite3.Error:
         db.execute("ROLLBACK")
         flash("Return refused: the database rejected the update.", "error")
         return back
@@ -1672,6 +1787,67 @@ def export_report(number: str):
 
 
 # ---------------------------------------------------------------------------
+# Audit log (librarian-only, append-only: no edit or delete route exists)
+# ---------------------------------------------------------------------------
+
+AUDIT_PAGE_SIZE = 50
+
+
+@app.get("/audit-log")
+@librarian_required
+def audit_log():
+    db = get_db()
+    query = (request.args.get("q") or "").strip()
+    page = request.args.get("page", type=int) or 1
+    page = max(page, 1)
+
+    clauses: list[str] = []
+    params: list[object] = []
+    if query:
+        like = f"%{query}%"
+        clauses.append(
+            "(actor_username LIKE ? OR action LIKE ? OR target_type LIKE ?)"
+        )
+        params.extend([like, like, like])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    total = db.execute(
+        f"SELECT COUNT(*) FROM audit_events {where}", params
+    ).fetchone()[0]
+    total_pages = max(1, (total + AUDIT_PAGE_SIZE - 1) // AUDIT_PAGE_SIZE)
+    page = min(page, total_pages)
+
+    rows = db.execute(
+        f"""
+        SELECT * FROM audit_events {where}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, AUDIT_PAGE_SIZE, (page - 1) * AUDIT_PAGE_SIZE],
+    ).fetchall()
+
+    events = []
+    for row in rows:
+        try:
+            parsed = json.loads(row["details"] or "{}")
+        except ValueError:
+            parsed = {}
+        details_text = ", ".join(
+            f"{key}={value}" for key, value in parsed.items()
+        )
+        events.append({**dict(row), "details_text": details_text})
+
+    return render_template(
+        "audit_log.html",
+        events=events,
+        total=total,
+        page=page,
+        total_pages=total_pages,
+        query=query,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Settings and account
 # ---------------------------------------------------------------------------
 
@@ -1710,6 +1886,9 @@ def settings():
             else:
                 new_values["fine_per_day"] = f"{fine:.2f}"
                 set_settings(db, new_values)
+                log_event(db, "settings.updated", "settings", None,
+                          {"changed": sorted(new_values)},
+                          guarded=True)
                 flash("Library settings saved.", "success")
                 return redirect(url_for("settings"))
 
@@ -1771,6 +1950,8 @@ def change_password():
             "UPDATE users SET password_hash = ? WHERE id = ?",
             (generate_password_hash(new, method="pbkdf2:sha256"), user["id"]),
         )
+        log_event(db, "account.password_changed", "user", user["id"],
+                  guarded=True)
         flash("Password changed.", "success")
 
     return redirect(url_for("settings"))
