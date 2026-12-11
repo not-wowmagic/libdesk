@@ -3262,6 +3262,10 @@ button {
    Print
    -------------------------------------------------------------------------- */
 
+@page {
+  margin: 18mm 16mm;
+}
+
 @media print {
   body {
     background: #fff;
@@ -3272,8 +3276,14 @@ button {
   .topbar,
   .app-footer,
   .toasts,
+  .page-actions,
   .print-hide {
     display: none !important;
+  }
+
+  .receipt-card {
+    border: 1px solid #111827;
+    box-shadow: none;
   }
 
   .app-shell {

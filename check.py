@@ -13,7 +13,9 @@ from __future__ import annotations
 import sqlite3
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
+from werkzeug.security import generate_password_hash
 
 import app as app_module
 import libdesk_math as dm
@@ -631,6 +633,117 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Fine receipts. Ledger schema is owned by PR #28; on a clean
+        # origin/main DB the test fixture creates the same tables and
+        # seeds ledger rows directly (throwaway DB only). Amounts are
+        # integer cents: capped assessment 5000, then payment 2000,
+        # waiver 1000, payment 500 -> balances 3000 / 2000 / 1500.
+        # ------------------------------------------------------------------
+        def test_receipt_assessment_capped():
+            page = client.get(f"/fines/{_fine_id}/receipt")
+            text = page.get_data(as_text=True)
+            ok = (
+                page.status_code == 200
+                and "Fine assessment" in text
+                and f"FINE-{_fine_id:06d}" in text
+                and "LibDesk Library" in text
+                and _member_name in text
+                and _book_title in text
+                and "50.00" in text
+                and "37 billable" in text
+                and "capped — charged 10 day(s)" in text
+                and "Balance after assessment</strong></td><td><strong>50.00</strong>" in text
+                and f"FTX-{_tx_ids[0]:06d}" not in text
+            )
+            return ok, "assessment receipt capped 50.00 (37d x 5.00, cap 10d), member/book shown"
+
+        def test_receipt_payment_sequential():
+            first = client.get(f"/fines/{_fine_id}/transactions/{_tx_ids[0]}/receipt")
+            last = client.get(f"/fines/{_fine_id}/transactions/{_tx_ids[2]}/receipt")
+            t1, t3 = first.get_data(as_text=True), last.get_data(as_text=True)
+            ok = (
+                first.status_code == 200 and last.status_code == 200
+                and "Payment receipt" in t1 and "20.00" in t1
+                and "Balance after this payment" in t1 and "30.00" in t1
+                and "25.00" in t3 and "15.00" in t3
+            )
+            return ok, "payment receipts sequential: 50.00-20.00=30.00, later paid 25.00/balance 15.00"
+
+        def test_receipt_waiver_labeled():
+            page = client.get(f"/fines/{_fine_id}/transactions/{_tx_ids[1]}/receipt")
+            text = page.get_data(as_text=True)
+            ok = (
+                page.status_code == 200
+                and "Waiver receipt" in text
+                and "Waiver recorded" in text
+                and "10.00" in text
+                and "Balance after this waiver</strong></td><td><strong>20.00</strong>" in text
+            )
+            return ok, "waiver receipt labeled waiver, 10.00, balance-after 20.00"
+
+        def test_receipt_entry_points_librarian():
+            page = client.get("/members/1")
+            text = page.get_data(as_text=True)
+            ok = (
+                page.status_code == 200
+                and f'href="/fines/{_fine_id}/receipt"' in text
+                and f'href="/fines/{_fine_id}/transactions/{_tx_ids[0]}/receipt"' in text
+            )
+            return ok, "desk member view links assessment + transaction receipts"
+
+        def test_receipt_student_own():
+            # TESTING force-logs-in a librarian; real student auth needs it off.
+            app_module.app.config["TESTING"] = False
+            client.get("/logout")
+            client.post("/login", data={"username": "student", "password": "student123"})
+            page = client.get(f"/fines/{_fine_id}/transactions/{_tx_ids[2]}/receipt")
+            mine = client.get("/my-loans")
+            ok = (
+                page.status_code == 200
+                and "15.00" in page.get_data(as_text=True)
+                and mine.status_code == 200
+                and f'href="/fines/{_fine_id}/receipt"' in mine.get_data(as_text=True)
+            )
+            return ok, "student (member 1) own receipt 200 + My loans receipt links"
+
+        def test_receipt_other_student_refused():
+            client.get("/logout")
+            client.post("/login", data={"username": "student2", "password": "student123"})
+            page = client.get(f"/fines/{_fine_id}/receipt", follow_redirects=False)
+            ok = page.status_code == 404
+            return ok, f"other student (member 2) refused member-1 receipt as 404 ({page.status_code})"
+
+        def test_receipt_anon_redirect():
+            client.get("/logout")
+            page = client.get(f"/fines/{_fine_id}/receipt", follow_redirects=False)
+            ok = page.status_code == 302 and "/login" in (page.headers.get("Location") or "")
+            return ok, "anonymous redirected to login"
+
+        def test_receipt_nonexistent_404():
+            client.get("/logout")
+            app_module.app.config["TESTING"] = True
+            missing_fine = client.get("/fines/999999/receipt")
+            missing_tx = client.get(f"/fines/{_fine_id}/transactions/999999/receipt")
+            wrong_fine = client.get(f"/fines/{_fine_id}/transactions/{_tx2_id}/receipt")
+            ok = (
+                missing_fine.status_code == 404
+                and missing_tx.status_code == 404
+                and wrong_fine.status_code == 404
+            )
+            return ok, "nonexistent fine/transaction and cross-fine transaction all 404"
+
+        def test_receipt_print_source():
+            root = Path(app_module.__file__).resolve().parent
+            tpl = (root / "templates" / "receipt.html").read_text(encoding="utf-8")
+            css = (root / "static" / "style.css").read_text(encoding="utf-8")
+            print_css = css[css.index("@media print"):]
+            ok = (
+                "page-actions" in tpl and "window.print()" in tpl
+                and "@page" in css and ".page-actions" in print_css
+            )
+            return ok, "receipt actions in .page-actions + window.print; @page margins and print-hide present"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         run_test("available copies = owned - on loan = SQL count", test_sets)
@@ -653,6 +766,91 @@ def main() -> int:
             test_borrow_return,
         )
         run_test("borrowing an already-loaned copy is refused", test_refused_borrow)
+        # Receipt fixture is created only now, after the pre-existing
+        # records above have run, so its loan mutation cannot skew them.
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS fines (
+                id INTEGER PRIMARY KEY,
+                loan_id INTEGER NOT NULL UNIQUE REFERENCES loans(id) ON DELETE CASCADE,
+                member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                assessed_cents INTEGER NOT NULL CHECK (assessed_cents > 0),
+                rate_cents INTEGER NOT NULL CHECK (rate_cents > 0),
+                billable_days INTEGER NOT NULL CHECK (billable_days > 0),
+                assessed_on TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS fine_transactions (
+                id INTEGER PRIMARY KEY,
+                fine_id INTEGER NOT NULL REFERENCES fines(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK (kind IN ('payment', 'waiver')),
+                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+                created_on TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fines_member ON fines(member_id);
+            CREATE INDEX IF NOT EXISTS idx_fine_tx_fine ON fine_transactions(fine_id, kind);
+            """
+        )
+        _today = date.today()
+        _assessed_on = _today - timedelta(days=3)
+        _loan = conn.execute(
+            "SELECT id, copy_id FROM loans WHERE member_id = 1 "
+            "AND returned_on IS NULL ORDER BY id LIMIT 1"
+        ).fetchone()
+        _due_on = _assessed_on - timedelta(days=40)
+        conn.execute(
+            "UPDATE loans SET due_on = ?, borrowed_on = ?, returned_on = ? WHERE id = ?",
+            (_due_on.isoformat(), (_due_on - timedelta(days=14)).isoformat(),
+             _assessed_on.isoformat(), _loan["id"]),
+        )
+        _fine_id = conn.execute(
+            "INSERT INTO fines (loan_id, member_id, assessed_cents, rate_cents, "
+            "billable_days, assessed_on) VALUES (?, 1, 5000, 500, 37, ?)",
+            (_loan["id"], _assessed_on.isoformat()),
+        ).lastrowid
+        _tx_ids = []
+        for _kind, _amt, _off in (("payment", 2000, 1), ("waiver", 1000, 2), ("payment", 500, 3)):
+            _tx_ids.append(conn.execute(
+                "INSERT INTO fine_transactions (fine_id, kind, amount_cents, created_on) "
+                "VALUES (?, ?, ?, ?)",
+                (_fine_id, _kind, _amt, (_assessed_on + timedelta(days=_off)).isoformat()),
+            ).lastrowid)
+        _loan2 = conn.execute(
+            "SELECT id FROM loans WHERE member_id = 2 AND returned_on IS NULL ORDER BY id LIMIT 1"
+        ).fetchone()
+        _fine2_id = conn.execute(
+            "INSERT INTO fines (loan_id, member_id, assessed_cents, rate_cents, "
+            "billable_days, assessed_on) VALUES (?, 2, 500, 500, 1, ?)",
+            (_loan2["id"], _assessed_on.isoformat()),
+        ).lastrowid
+        _tx2_id = conn.execute(
+            "INSERT INTO fine_transactions (fine_id, kind, amount_cents, created_on) "
+            "VALUES (?, 'payment', 500, ?)",
+            (_fine2_id, _assessed_on.isoformat()),
+        ).lastrowid
+        _book_title = conn.execute(
+            "SELECT b.title FROM fines f JOIN loans l ON l.id = f.loan_id "
+            "JOIN copies c ON c.id = l.copy_id JOIN books b ON b.id = c.book_id "
+            "WHERE f.id = ?",
+            (_fine_id,),
+        ).fetchone()[0]
+        _member_name = conn.execute(
+            "SELECT name FROM members WHERE id = 1"
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT OR IGNORE INTO users (username, password_hash, role, member_id, display_name) "
+            "VALUES ('student2', ?, 'student', 2, 'Second Student')",
+            (generate_password_hash("student123", method="pbkdf2:sha256"),),
+        )
+
+        run_test("receipt: capped assessment receipt", test_receipt_assessment_capped)
+        run_test("receipt: payment balances sequential", test_receipt_payment_sequential)
+        run_test("receipt: waiver labeled with balance-after", test_receipt_waiver_labeled)
+        run_test("receipt: desk member entry links", test_receipt_entry_points_librarian)
+        run_test("receipt: student own receipt + links", test_receipt_student_own)
+        run_test("receipt: other student refused", test_receipt_other_student_refused)
+        run_test("receipt: anonymous to login", test_receipt_anon_redirect)
+        run_test("receipt: nonexistent 404", test_receipt_nonexistent_404)
+        run_test("receipt: print actions/margins source", test_receipt_print_source)
 
         conn.close()
 

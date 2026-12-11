@@ -118,4 +118,22 @@
     </div>
   {% endif %}
 </section>
+
+{% if receipt_fines %}
+<section class="table-card">
+  <header class="table-card-head">
+    <div><h2>My fine receipts</h2><p>Printable receipts for each fine assessment and transaction.</p></div>
+    <span class="count-pill">{{ receipt_fines|length }}</span>
+  </header>
+  <ul class="receipt-links">
+    {% for fine, txs in receipt_fines %}
+      <li>{{ fine.title }} ({{ fine.accession_no }}) — assessed {{ fine.assessed_cents|money_cents }},
+        balance {{ (fine.assessed_cents - fine.settled_cents)|money_cents }} ·
+        <a href="{{ url_for('fine_receipt', fine_id=fine.id) }}">Assessment FINE-{{ "%06d"|format(fine.id) }}</a>
+        {% for tx in txs %}· <a href="{{ url_for('fine_transaction_receipt', fine_id=fine.id, tx_id=tx.id) }}">{{ tx.kind|capitalize }} {{ tx.amount_cents|money_cents }}</a> {% endfor %}
+      </li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 {% endblock %}
