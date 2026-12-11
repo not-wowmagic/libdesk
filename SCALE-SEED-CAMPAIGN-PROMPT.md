@@ -514,7 +514,7 @@ numbers live here.
 - [x] PR-S3 Staff page (admin)
 - [x] PR-S4a Real book dataset
 - [x] PR-S4b Wire the catalog
-- [ ] PR-S5 Members, students, staff at scale
+- [x] PR-S5 Members, students, staff at scale
 - [ ] PR-S6 Circulation history at scale
 - [ ] PR-S7 Scale-proof Insights & recommendations (S7a/S7b if split)
 - [ ] PR-S8 Docs + full-scale gate
@@ -952,3 +952,110 @@ numbers live here.
   lines) across seed.py + seed_data.py + support.py -- under the
   ~250 gate; check.py/screenshots/log exempt. (Counts after the
   sol-loop round-1 fixes.)
+
+### PR-S5
+
+- Branch: `scale-s5-members-users`, based on clean `origin/main`
+  (`642f6ab`, Merge PR #42).
+- Base verification (untouched tree): `python check.py` ->
+  243/243 passed, 0 failed, 313.5s.
+- PR: pending -- link, sol-loop rounds/verdict, and merge note are
+  recorded here once the PR exists (same pattern as PR-S1..S4b);
+  merge commit is reported in the final answer to the lead.
+- Members wired: FULL ids 1-25 canonical UNCHANGED (member 1 Alicia
+  Ramos; full rows byte-identical to a fresh SMALL seed, asserted in
+  check.py), generated ids 26-1500 appended (1,475). Names via the S1
+  `generate_member_names` pools sampled without replacement, disjoint
+  from the canonical roster, all 1,500 rendered names unique
+  (asserted in seed + SQL). Courses = the 12 expected (existing 4 +
+  Decision 4's 8), year_level 1-4; generated ids contiguous 26..1500.
+- Users wired (dev-mode seeding ONLY, exactly like the demo users):
+  1,528 rows = 1,500 student (canonical `student`/member 1 plus
+  `student0002`..`student1500` by member id, display = member name,
+  member_id 1:1 -- join-both-ways SQL: zero members without exactly
+  one student login, zero student orphans) + 25 librarian (canonical
+  `librarian`/Elena Vargas plus `librarian02`..`librarian25`, generated
+  display names, member_id NULL) + 3 admin (`admin`/Adrian Soriano
+  plus `admin02`, `admin03`, member_id NULL); all 28 staff
+  member_id IS NULL; usernames unique COLLATE NOCASE; roles exactly
+  {student, librarian, admin}. Cohort passwords student123 /
+  library123 / admin12345, hash-once via `dev_password_hash`
+  (seed.py; one PBKDF2 per cohort, shared hash string per cohort --
+  SQL DISTINCT counts 1/1/1, pairwise distinct, each verifies its
+  password and rejects a wrong one; canonical student/librarian
+  still verify). SMALL dev seed stays exactly 2 users.
+- Decision D-S5-1 (RNG order): canonical members consume the seeded
+  RNG first exactly as before (choice over COURSES + randint per
+  member), so SMALL and FULL canonical rows are unchanged; generated
+  names are then sampled on the same RNG stream and each generated
+  member takes choice(FULL_COURSES) + randint(1,4) interleaved.
+  With the fixed seed all 12 courses occur among generated members.
+- Decision D-S5-2 (staff names + flagship admin): 26 staff display
+  names are sampled after the generated members, excluding canonical
+  members, generated members, Elena Vargas, and Adrian Soriano (24
+  librarians + admin02/03 in sample order). The flagship `admin` row
+  is created by seed.py's FULL dev path (support defaults carry no
+  admin, so SMALL is untouched); canonical `librarian`/`student`
+  rows still come from the support defaults in ensure. Test builds
+  pop LIBDESK_BOOTSTRAP_* so a stray bootstrap env cannot add a
+  non-cohort admin via ensure and skew cohort counts; bootstrap
+  behavior itself is unchanged (non-dev boot with
+  LIBDESK_BOOTSTRAP_PASSWORD still creates the single env admin via
+  the bootstrap path, never via seed).
+- Decision D-S5-3 (active-loan invariant): the seed asserted every
+  member has an active loan; generated FULL members have none until
+  generated loans land in PR-S6, so the assertion is now
+  members_without_active == members - 25 (canonical all-active still
+  enforced; SMALL unchanged at 0).
+- Decision D-S5-4 (no members index): Decision 10 lists no members
+  index, and none was added (no migration). EXPLAIN QUERY PLAN at
+  1,500 rows: name/course contains-LIKE and course equality are both
+  `SCAN members` -- recorded honestly in check.py; measured in-check
+  timings are far under 2s (below), which is the acceptance bar.
+- Decision D-S5-5 (warning): the FULL stderr warning now states
+  catalog, generated copies, members (1500) and dev-mode users are
+  wired (PR-S5), and generated loans/holds/fines remain
+  canonical-only until PR-S6; updated in place in the S1-profile and
+  S4b-timing records. SMALL stays silent. Non-dev FULL seeding still
+  creates books/copies/members with ZERO user rows.
+- Decision D-S5-6 (determinism): the record compares two pristine
+  FULL builds row-for-row over all 12 tables excluding
+  users.password_hash (salts differ), then verifies sampled hashes
+  (canonical student/librarian + one per cohort + flagship admin).
+  The shared _full DB is not used for the comparison because the
+  login probes legitimately append audit rows to it.
+- Measured numbers (Python 3.12.10, machine "Gab", this worktree):
+  base `check.py` 243/243 in 313.5s; after PR-S5 `check.py` 249/249
+  in 352.1s (6 new PR-S5 records; S1-profile and S4b-timing warning
+  assertions updated in place). With behavior files stashed
+  (`seed.py`, `templates/login.html`) and tests kept: 241/249,
+  failing exactly the S1-profile and S4b-timing records and the 6
+  PR-S5 records -- so each new/updated record fails without this
+  change. FULL dev seed: 4.73s for the shared in-check build
+  (4.56s/4.58s for the two determinism builds; 5.06s CLI smoke;
+  budget 120s, target 60s). Members probes (check.py test client,
+  each <2s): name fragment `Carter` 0.02s (5 = SQL), course
+  `BS Statistics` 131 rows over 9 pages sizes [15x8, 11] == SQL id
+  order with no dup/missing (last page 0.03s), unfiltered 0.14s
+  (Total members 1500, Page 1 of 100), deep page 100 0.20s (15
+  rows). Live probes (throwaway LIBDESK_DBs, ports 5199 FULL dev /
+  5200 SMALL dev / 5201 FULL non-dev): FULL login page demo box
+  shows Administrator `admin / admin12345` alongside librarian/
+  student; browser logins as student1500 and admin02 land on `/`,
+  wrong password shows "Invalid username or password." and stays
+  on /login; members search `Carter` 0.104s and deep page 100
+  0.279s (Playwright goto); browser console 0 errors on login and
+  members pages (before and after). Non-dev FULL server: login page
+  200 with NO demo accounts box and no demo credentials, student1500
+  login has no account to match (fails in check.py against the
+  seeded non-dev DB), /healthz 200, anon /catalog redirects to
+  /login (existing anon behavior, recorded as-is). Screenshots:
+  `screenshots/upgrade/scale-s5-before-login.png` (SMALL dev demo
+  box, librarian+student only -- captured under the base template),
+  `scale-s5-before-members.png` (25 total members),
+  `scale-s5-after-login.png` (Administrator row added),
+  `scale-s5-after-members.png` (1,500 total, `Carter` search,
+  generated student portal badges + new courses). Logic lines: 118
+  non-blank insertions (94 excluding comment-only lines) across
+  seed.py + templates/login.html -- under the ~250 gate;
+  check.py/screenshots/log exempt.

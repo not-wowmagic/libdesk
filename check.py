@@ -9783,8 +9783,9 @@ def main() -> int:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
-            # FULL in PR-S4b: catalog + generated copies wired, the
-            # rest canonical-only, warning even with verbose=False
+            # FULL in PR-S5: catalog + generated copies/members and
+            # dev-mode users wired, generated loans/holds/fines still
+            # canonical-only, warning even with verbose=False
             # (sol-loop S1-3) -- never silent.
             import contextlib as _contextlib
 
@@ -9804,9 +9805,9 @@ def main() -> int:
                 full_probe.close()
             full_warn_text = full_err.getvalue()
             full_warned = (
-                "generated copies are wired" in full_warn_text
-                and "canonical-only until PR-S5/PR-S6" in full_warn_text
-                and "canonical core only" not in full_warn_text
+                "dev-mode users are wired (PR-S5)" in full_warn_text
+                and "remain canonical-only until PR-S6" in full_warn_text
+                and "canonical-only until PR-S5" not in full_warn_text
             )
             full_file_books = len(seed_data.load_seed_books(
                 Path(__file__).resolve().parent / "seed_books.jsonl"
@@ -12163,13 +12164,28 @@ def main() -> int:
 
             full_path = Path(temp_dir) / "s4b-full.db"
             os.environ["LIBDESK_DEV"] = "1"
+            # A stray bootstrap env would add a non-cohort admin row
+            # via ensure_support_schema; isolate the FULL build (and
+            # restore) so cohort counts below are exact.
+            _boot_keys = (
+                "LIBDESK_BOOTSTRAP_PASSWORD", "LIBDESK_BOOTSTRAP_USERNAME",
+                "LIBDESK_BOOTSTRAP_DISPLAY_NAME",
+            )
+            _saved_boot = {k: os.environ.pop(k, None) for k in _boot_keys}
             warn = io.StringIO()
             started = _time.perf_counter()
-            with _contextlib.redirect_stderr(warn):
-                seed.seed_database(
-                    full_path, today=date(2026, 1, 15), verbose=False,
-                    scale=seed_data.FULL,
-                )
+            try:
+                with _contextlib.redirect_stderr(warn):
+                    seed.seed_database(
+                        full_path, today=date(2026, 1, 15), verbose=False,
+                        scale=seed_data.FULL,
+                    )
+            finally:
+                for _k, _v in _saved_boot.items():
+                    if _v is None:
+                        os.environ.pop(_k, None)
+                    else:
+                        os.environ[_k] = _v
             secs = _time.perf_counter() - started
             conn_f = sqlite3.connect(full_path)
             conn_f.row_factory = sqlite3.Row
@@ -12275,8 +12291,8 @@ def main() -> int:
                 and db_copies == 90 + expected_gen
                 and 2.2 <= db_copies / len(records) <= 2.4
                 and s["secs"] < 120
-                and "generated copies are wired" in s["warn"]
-                and "canonical-only until PR-S5/PR-S6" in s["warn"]
+                and "dev-mode users are wired (PR-S5)" in s["warn"]
+                and "remain canonical-only until PR-S6" in s["warn"]
             )
             return ok, (
                 f"books={len(db_rows)} (file={len(records)}) "
@@ -12715,6 +12731,563 @@ def main() -> int:
         run_test(
             "PR-S4b migration v5 + fresh SMALL/FULL index sets",
             test_s4b_migration_v5_and_indexes,
+        )
+
+        # ------------------------------------------------------------------
+        # PR-S5: FULL members (1,500) + dev-mode user cohorts (1,528 =
+        # 1,500 student + 25 librarian + 3 admin), hash-once. Reuses the
+        # one shared FULL DB above. Expected usernames/courses are
+        # recomputed from the Decision 4/5 patterns in this section;
+        # canonical rows are compared against a freshly seeded SMALL.
+        # ------------------------------------------------------------------
+        _S5_ENV_KEYS = (
+            "LIBDESK_DEV", "LIBDESK_BOOTSTRAP_PASSWORD",
+            "LIBDESK_BOOTSTRAP_USERNAME", "LIBDESK_BOOTSTRAP_DISPLAY_NAME",
+        )
+
+        def _s5_seed(path, scale, dev):
+            import contextlib as _ctx
+            import time as _time
+
+            saved = {k: os.environ.get(k) for k in _S5_ENV_KEYS}
+            try:
+                for k in _S5_ENV_KEYS:
+                    os.environ.pop(k, None)
+                if dev:
+                    os.environ["LIBDESK_DEV"] = "1"
+                err = io.StringIO()
+                started = _time.perf_counter()
+                with _ctx.redirect_stderr(err):
+                    seed.seed_database(
+                        path, today=date(2026, 1, 15), verbose=False,
+                        scale=scale,
+                    )
+                return _time.perf_counter() - started, err.getvalue()
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        def test_s5_counts_and_invariants():
+            s = _full_setup()
+            conn_f = s["conn"]
+            _s5_seed(Path(temp_dir) / "s5-small.db", seed_data.SMALL, True)
+            small = sqlite3.connect(
+                f"file:{Path(temp_dir) / 's5-small.db'}?mode=ro", uri=True
+            )
+            try:
+                canon_full = conn_f.execute(
+                    "SELECT id, name, course, year_level FROM members "
+                    "WHERE id <= 25 ORDER BY id"
+                ).fetchall()
+                canon_small = small.execute(
+                    "SELECT id, name, course, year_level FROM members "
+                    "ORDER BY id"
+                ).fetchall()
+                canon_users_full = {
+                    r[0]: tuple(r[1:]) for r in conn_f.execute(
+                        "SELECT username, role, member_id, display_name "
+                        "FROM users WHERE username IN ('librarian', 'student')"
+                    )
+                }
+                canon_users_small = {
+                    r[0]: tuple(r[1:]) for r in small.execute(
+                        "SELECT username, role, member_id, display_name "
+                        "FROM users WHERE username IN ('librarian', 'student')"
+                    )
+                }
+            finally:
+                small.close()
+            expected_usernames = (
+                {"student", "librarian", "admin"}
+                | {f"student{i:04d}" for i in range(2, 1501)}
+                | {f"librarian{i:02d}" for i in range(2, 26)}
+                | {"admin02", "admin03"}
+            )
+            db_usernames = {
+                r[0] for r in conn_f.execute("SELECT username FROM users")
+            }
+            roles = dict(conn_f.execute(
+                "SELECT role, COUNT(*) FROM users GROUP BY role"
+            ).fetchall())
+            courses = {
+                r[0] for r in conn_f.execute(
+                    "SELECT DISTINCT course FROM members"
+                )
+            }
+            gen_ids = conn_f.execute(
+                "SELECT MIN(id), MAX(id), COUNT(*), COUNT(DISTINCT id) "
+                "FROM members WHERE id > 25"
+            ).fetchone()
+            flagship = tuple(conn_f.execute(
+                "SELECT role, member_id, display_name FROM users "
+                "WHERE username = 'admin'"
+            ).fetchone())
+            ok = (
+                [tuple(r) for r in canon_full] == [tuple(r) for r in canon_small]
+                and conn_f.execute(
+                    "SELECT COUNT(*) FROM members"
+                ).fetchone()[0] == 1500
+                and conn_f.execute(
+                    "SELECT COUNT(DISTINCT name) FROM members"
+                ).fetchone()[0] == 1500
+                and tuple(gen_ids) == (26, 1500, 1475, 1475)
+                and courses == set(seed_data.FULL_COURSES)
+                and len(courses) == 12
+                and tuple(conn_f.execute(
+                    "SELECT MIN(year_level), MAX(year_level) FROM members"
+                ).fetchone()) == (1, 4)
+                and roles == {"student": 1500, "librarian": 25, "admin": 3}
+                and db_usernames == expected_usernames
+                and conn_f.execute(
+                    "SELECT COUNT(*) FROM users WHERE username COLLATE "
+                    "NOCASE IN (SELECT username COLLATE NOCASE FROM users "
+                    "GROUP BY username COLLATE NOCASE HAVING COUNT(*) > 1)"
+                ).fetchone()[0] == 0
+                and conn_f.execute(
+                    "SELECT COUNT(*) FROM members m WHERE "
+                    "(SELECT COUNT(*) FROM users u WHERE u.member_id = m.id "
+                    "AND u.role = 'student') != 1"
+                ).fetchone()[0] == 0
+                and conn_f.execute(
+                    "SELECT COUNT(*) FROM users u WHERE u.role = 'student' "
+                    "AND NOT EXISTS (SELECT 1 FROM members m "
+                    "WHERE m.id = u.member_id)"
+                ).fetchone()[0] == 0
+                and conn_f.execute(
+                    "SELECT COUNT(*) FROM users WHERE role IN "
+                    "('librarian', 'admin') AND member_id IS NOT NULL"
+                ).fetchone()[0] == 0
+                and canon_users_full == canon_users_small
+                and flagship == ("admin", None, "Adrian Soriano")
+                and conn_f.execute(
+                    "SELECT name FROM members WHERE id = 1"
+                ).fetchone()[0] == "Alicia Ramos"
+            )
+            return ok, (
+                f"members=1500 canonical25==SMALL="
+                f"{[tuple(r) for r in canon_full] == [tuple(r) for r in canon_small]} "
+                f"gen_ids={tuple(gen_ids)} courses={len(courses)} "
+                f"roles={roles} users={len(db_usernames)} "
+                f"expected_usernames={len(expected_usernames)} "
+                f"admin_flagship={flagship} warn_s5="
+                f"{'dev-mode users are wired (PR-S5)' in s['warn']}"
+            )
+
+        def test_s5_hash_once_cohorts():
+            s = _full_setup()
+            conn_f = s["conn"]
+
+            def _hashes(sql):
+                return {
+                    r[0] for r in conn_f.execute(sql)
+                }
+
+            gen_student = _hashes(
+                "SELECT password_hash FROM users WHERE role = 'student' "
+                "AND username != 'student'"
+            )
+            gen_librarian = _hashes(
+                "SELECT password_hash FROM users WHERE role = 'librarian' "
+                "AND username != 'librarian'"
+            )
+            admins = _hashes(
+                "SELECT password_hash FROM users WHERE role = 'admin'"
+            )
+            cohort_hash = {
+                "student": next(iter(gen_student)),
+                "librarian": next(iter(gen_librarian)),
+                "admin": next(iter(admins)),
+            }
+            canon = dict(conn_f.execute(
+                "SELECT username, password_hash FROM users WHERE username "
+                "IN ('student', 'librarian')"
+            ).fetchall())
+            ok = (
+                len(gen_student) == 1 and len(gen_librarian) == 1
+                and len(admins) == 1
+                and len(set(cohort_hash.values())) == 3
+                and check_password_hash(cohort_hash["student"], "student123")
+                and not check_password_hash(cohort_hash["student"], "library123")
+                and check_password_hash(cohort_hash["librarian"], "library123")
+                and not check_password_hash(cohort_hash["librarian"], "admin12345")
+                and check_password_hash(cohort_hash["admin"], "admin12345")
+                and not check_password_hash(cohort_hash["admin"], "student123")
+                and check_password_hash(canon["student"], "student123")
+                and check_password_hash(canon["librarian"], "library123")
+            )
+            return ok, (
+                f"gen_student_hashes={len(gen_student)} "
+                f"gen_librarian_hashes={len(gen_librarian)} "
+                f"admin_hashes={len(admins)} cohort_distinct="
+                f"{len(set(cohort_hash.values()))} "
+                f"verifies[student123/library123/admin12345]=True "
+                f"canonical_verifies=True"
+            )
+
+        def test_s5_login_flows_and_demo_box():
+            s = _full_setup()
+            saved_path = app_module.app.config.get("DB_PATH")
+            saved_dev_mode = app_module.app.config.get("DEV_MODE")
+            app_module.app.config["DB_PATH"] = str(s["path"])
+            results = {}
+            try:
+                for label, username, password in (
+                    ("canonical_student", "student", "student123"),
+                    ("student1500", "student1500", "student123"),
+                    ("librarian25", "librarian25", "library123"),
+                    ("admin02", "admin02", "admin12345"),
+                ):
+                    c = app_module.app.test_client()
+                    resp = login_with_csrf(c, username, password)
+                    home_ok = c.get("/").status_code == 200
+                    results[label] = (
+                        resp.status_code in (301, 302) and home_ok
+                    )
+                    if username in ("librarian25", "admin02"):
+                        results[label + "_members"] = (
+                            c.get("/members").status_code == 200
+                        )
+                    if username == "student1500":
+                        results[label + "_members_refused"] = (
+                            c.get("/members").status_code in (301, 302)
+                        )
+                # One wrong-password attempt only (throttling-safe).
+                c = app_module.app.test_client()
+                resp = login_with_csrf(c, "student1500", "wrong-password")
+                results["wrong_password"] = (
+                    resp.status_code == 200
+                    and "Invalid username or password."
+                    in resp.get_data(as_text=True)
+                    and c.get("/").status_code in (301, 302)
+                )
+                # Demo box: dev config shows the admin row; non-dev
+                # config leaks no demo credentials at all.
+                was_testing = app_module.app.config.get("TESTING")
+                app_module.app.config["TESTING"] = False
+                try:
+                    c = app_module.app.test_client()
+                    dev_text = c.get("/login").get_data(as_text=True)
+                    app_module.app.config["DEV_MODE"] = False
+                    c2 = app_module.app.test_client()
+                    nondev_text = c2.get("/login").get_data(as_text=True)
+                finally:
+                    app_module.app.config["TESTING"] = was_testing
+                results["demo_box_admin_in_dev"] = (
+                    'data-fill-username="admin"' in dev_text
+                    and "admin12345" in dev_text
+                    and "admin / admin12345" in dev_text
+                )
+                results["demo_box_absent_nondev"] = (
+                    "admin12345" not in nondev_text
+                    and "library123" not in nondev_text
+                    and "student123" not in nondev_text
+                    and "Demo accounts" not in nondev_text
+                )
+            finally:
+                app_module.app.config["DB_PATH"] = saved_path
+                app_module.app.config["DEV_MODE"] = saved_dev_mode
+            return all(results.values()), f"login_results={results}"
+
+        def test_s5_members_probes():
+            import time as _time
+            from urllib.parse import quote_plus as _quote
+
+            s = _full_setup()
+            conn_f = s["conn"]
+            c, saved = _full_login_client()
+            timings = {}
+            checks = {}
+            frag, page_total, sizes = "", 0, []
+            try:
+                def _get(label, path):
+                    started = _time.perf_counter()
+                    resp = c.get(path)
+                    timings[label] = _time.perf_counter() - started
+                    return resp
+
+                def _pager_total(text):
+                    m = re.search(r"Page (\d+) of (\d+) . (\d+) total", text)
+                    return (
+                        (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                        if m else (None, None, None)
+                    )
+
+                def _ids(text):
+                    return list(dict.fromkeys(
+                        int(x) for x in re.findall(
+                            r'href="/members/(\d+)"', text
+                        )
+                    ))
+
+                # Name-fragment search (mirrors _member_query LIKE).
+                m1500_name = conn_f.execute(
+                    "SELECT name FROM members WHERE id = 1500"
+                ).fetchone()[0]
+                frag = m1500_name.split()[-1]
+                like = f"%{frag}%"
+                expected_name_ids = [
+                    r[0] for r in conn_f.execute(
+                        "SELECT id FROM members WHERE name LIKE ? "
+                        "OR course LIKE ? ORDER BY name COLLATE NOCASE, id",
+                        (like, like),
+                    )
+                ]
+                r = _get("name_search", f"/members?q={_quote(frag)}")
+                text = r.get_data(as_text=True)
+                page, pages, total = _pager_total(text)
+                checks["name_search"] = (
+                    r.status_code == 200
+                    and total == len(expected_name_ids)
+                    and _ids(text) == expected_name_ids[:15]
+                    and timings["name_search"] < 2
+                )
+                # Course filter: full pagination walk, 15-row pages.
+                course = "BS Statistics"
+                expected_course_ids = [
+                    r[0] for r in conn_f.execute(
+                        "SELECT id FROM members WHERE course = ? "
+                        "ORDER BY name COLLATE NOCASE, id",
+                        (course,),
+                    )
+                ]
+                page_total = -(-len(expected_course_ids) // 15)
+                seen, sizes = [], []
+                for pg in range(1, page_total + 1):
+                    r = _get(
+                        f"course{pg}",
+                        f"/members?course={_quote(course)}&page={pg}",
+                    )
+                    ids = _ids(r.get_data(as_text=True))
+                    sizes.append(len(ids))
+                    seen.extend(ids)
+                last_size = len(expected_course_ids) - 15 * (page_total - 1)
+                checks["course_pagination"] = (
+                    sizes == [15] * (page_total - 1) + [last_size]
+                    and seen == expected_course_ids
+                    and len(set(seen)) == len(seen)
+                    and timings[f"course{page_total}"] < 2
+                )
+                # Unfiltered totals + deep last page (1500 = 100 pages).
+                r = _get("unfiltered", "/members")
+                text = r.get_data(as_text=True)
+                stat = re.search(
+                    r"<strong>(\d+)</strong><span>Total members</span>", text
+                )
+                checks["unfiltered"] = (
+                    r.status_code == 200
+                    and stat is not None and int(stat.group(1)) == 1500
+                    and _pager_total(text) == (1, 100, 1500)
+                    and timings["unfiltered"] < 2
+                )
+                expected_all = [
+                    r[0] for r in conn_f.execute(
+                        "SELECT id FROM members "
+                        "ORDER BY name COLLATE NOCASE, id"
+                    )
+                ]
+                r = _get("deep_page", "/members?page=100")
+                checks["deep_page"] = (
+                    r.status_code == 200
+                    and _ids(r.get_data(as_text=True))
+                    == expected_all[-15:]
+                    and timings["deep_page"] < 2
+                )
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            # Query-plan truth: no members index exists (Decision 10
+            # adds none), so name/course filters SCAN the 1,500-row
+            # table -- acceptable only because measured < 2s above.
+            name_plan = " | ".join(
+                str(tuple(r)) for r in conn_f.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM members "
+                    "WHERE name LIKE ? OR course LIKE ?",
+                    ("%Carter%", "%Carter%"),
+                )
+            )
+            course_plan = " | ".join(
+                str(tuple(r)) for r in conn_f.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM members "
+                    "WHERE course = ?",
+                    ("BS Statistics",),
+                )
+            )
+            checks["plans_are_scans"] = (
+                "SCAN members" in name_plan and "SCAN members" in course_plan
+            )
+            timing_text = ", ".join(
+                f"{k}={v:.2f}s" for k, v in timings.items()
+                if k in ("name_search", "unfiltered", "deep_page")
+                or k == f"course{page_total}"
+            )
+            return all(checks.values()), (
+                f"checks={checks}; frag={frag!r} sql={len(expected_name_ids)}; "
+                f"course={course} sql={len(expected_course_ids)} "
+                f"pages={page_total} sizes={sizes}; timings[{timing_text}] "
+                f"(each <2s); name_plan={name_plan}; "
+                f"course_plan={course_plan}"
+            )
+
+        def test_s5_determinism_and_timing():
+            # Two PRISTINE builds compared (the shared _full DB has
+            # since accumulated audit rows from the login probes).
+            path_a = Path(temp_dir) / "s5-full-det-a.db"
+            path_b = Path(temp_dir) / "s5-full-det-b.db"
+            secs_a, _warn_a = _s5_seed(path_a, seed_data.FULL, True)
+            secs_b, _warn_b = _s5_seed(path_b, seed_data.FULL, True)
+            conn_a = sqlite3.connect(f"file:{path_a}?mode=ro", uri=True)
+            conn_b = sqlite3.connect(f"file:{path_b}?mode=ro", uri=True)
+            try:
+                tables = [
+                    r[0] for r in conn_b.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' "
+                        "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                    )
+                ]
+                identical = True
+                for table in tables:
+                    cols = [
+                        r[1] for r in conn_b.execute(
+                            f"PRAGMA table_info({table})"
+                        ) if r[1] != "password_hash"
+                    ]
+                    collist = ", ".join(cols)
+                    rows1 = conn_a.execute(
+                        f"SELECT {collist} FROM {table} ORDER BY rowid"
+                    ).fetchall()
+                    rows2 = conn_b.execute(
+                        f"SELECT {collist} FROM {table} ORDER BY rowid"
+                    ).fetchall()
+                    identical = identical and rows1 == rows2
+                sampled = {}
+                for username, password in (
+                    ("student", "student123"),
+                    ("student1500", "student123"),
+                    ("librarian", "library123"),
+                    ("librarian25", "library123"),
+                    ("admin", "admin12345"),
+                    ("admin02", "admin12345"),
+                ):
+                    h = conn_b.execute(
+                        "SELECT password_hash FROM users WHERE username = ?",
+                        (username,),
+                    ).fetchone()[0]
+                    sampled[username] = check_password_hash(h, password)
+            finally:
+                conn_a.close()
+                conn_b.close()
+            ok = (
+                identical and all(sampled.values())
+                and secs_a < 120 and secs_b < 120
+            )
+            return ok, (
+                f"tables={tables} identical_excl_password_hash={identical} "
+                f"sampled_hashes={sampled} seed_secs_a={secs_a:.2f} "
+                f"seed_secs_b={secs_b:.2f} (each <120s)"
+            )
+
+        def test_s5_nondev_full_zero_users():
+            s = _full_setup()
+            path = Path(temp_dir) / "s5-full-nondev.db"
+            secs, warn = _s5_seed(path, seed_data.FULL, False)
+            probe = sqlite3.connect(path)
+            try:
+                books = probe.execute(
+                    "SELECT COUNT(*) FROM books"
+                ).fetchone()[0]
+                members = probe.execute(
+                    "SELECT COUNT(*) FROM members"
+                ).fetchone()[0]
+                users = probe.execute(
+                    "SELECT COUNT(*) FROM users"
+                ).fetchone()[0]
+            finally:
+                probe.close()
+            # Demo passwords must not log in against the non-dev DB
+            # (app boot without a bootstrap password): one attempt,
+            # env/config isolated so ensure cannot seed defaults.
+            saved_path = app_module.app.config.get("DB_PATH")
+            saved_dev_mode = app_module.app.config.get("DEV_MODE")
+            saved_env = {k: os.environ.get(k) for k in _S5_ENV_KEYS}
+            login_failed = False
+            users_after = None
+            try:
+                for k in _S5_ENV_KEYS:
+                    os.environ.pop(k, None)
+                app_module.app.config["DB_PATH"] = str(path)
+                app_module.app.config["DEV_MODE"] = False
+                app_module.app.config["TESTING"] = False
+                c = app_module.app.test_client()
+                token = fetch_csrf_token(c, "/login")
+                resp = c.post(
+                    "/login",
+                    data={
+                        "username": "student1500",
+                        "password": "student123",
+                        "csrf_token": token,
+                    },
+                    follow_redirects=False,
+                )
+                login_failed = (
+                    resp.status_code == 200
+                    and "Invalid username or password."
+                    in resp.get_data(as_text=True)
+                )
+                probe2 = sqlite3.connect(path)
+                try:
+                    users_after = probe2.execute(
+                        "SELECT COUNT(*) FROM users"
+                    ).fetchone()[0]
+                finally:
+                    probe2.close()
+            finally:
+                app_module.app.config["DB_PATH"] = saved_path
+                app_module.app.config["DEV_MODE"] = saved_dev_mode
+                app_module.app.config["TESTING"] = True
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            ok = (
+                books == len(s["records"]) == 10000
+                and members == 1500
+                and users == 0 and users_after == 0
+                and login_failed
+                and secs < 120
+                and "dev-mode users are wired (PR-S5)" in warn
+            )
+            return ok, (
+                f"nondev_full: books={books} members={members} "
+                f"users={users} users_after_login_attempt={users_after} "
+                f"demo_login_failed={login_failed} seed_secs={secs:.2f}"
+            )
+
+        run_test(
+            "PR-S5 FULL members/users counts and invariants (1500/1528)",
+            test_s5_counts_and_invariants,
+        )
+        run_test(
+            "PR-S5 hash-once cohorts verify (student/librarian/admin)",
+            test_s5_hash_once_cohorts,
+        )
+        run_test(
+            "PR-S5 real login flows + dev demo box admin row",
+            test_s5_login_flows_and_demo_box,
+        )
+        run_test(
+            "PR-S5 members search/course/pagination probes at 1500",
+            test_s5_members_probes,
+        )
+        run_test(
+            "PR-S5 determinism excl. salts + FULL seed timing <120s",
+            test_s5_determinism_and_timing,
+        )
+        run_test(
+            "PR-S5 non-dev FULL seed: 1500 members, zero users, no login",
+            test_s5_nondev_full_zero_users,
         )
         if _full:
             _full["conn"].close()

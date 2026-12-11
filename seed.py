@@ -19,11 +19,16 @@ from pathlib import Path
 
 from seed_data import (
     COURSES,
+    FULL_COURSES,
+    FULL_LIBRARIAN_USERNAMES,
     SEED_RNG_SEED,
     SMALL,
+    dev_password_hash,
     generated_copy_count,
     generated_copy_status,
     generated_staff_username,
+    generate_member_names,
+    generate_staff_names,
     load_seed_books,
     resolve_seed_scale,
 )
@@ -291,11 +296,12 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
     ``today`` exists for deterministic checks; the app and CLI use the
     actual current date. *scale* is a SeedScale (or profile name);
     programmatic callers pass it explicitly and the legacy default is
-    SMALL, which reproduces today's dataset exactly. FULL (PR-S4b)
-    loads the seed_books.jsonl catalog with generated copies after the
-    canonical core; members/users/loans beyond the canonical core,
-    holds, and fines remain canonical-only until PR-S5/PR-S6, and the
-    seed warns unconditionally so that is never silent.
+    SMALL, which reproduces today's dataset exactly. FULL (PR-S4b/S5)
+    loads the seed_books.jsonl catalog with generated copies and
+    generated members after the canonical core; dev-mode seeding also
+    adds the student/staff user cohorts (hash-once, dev only), while
+    generated loans/holds/fines remain canonical-only until PR-S6, and
+    the seed warns unconditionally so that is never silent.
     """
     scale = resolve_seed_scale(scale, default="small")
     # FULL loads the catalog before anything is backed up or deleted,
@@ -306,13 +312,14 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         book_records = load_seed_books(
             Path(__file__).resolve().with_name("seed_books.jsonl")
         )
-        # Unconditional (not verbose-gated): FULL is only partly
-        # wired until PR-S5/PR-S6 -- never silently (D-S1-1, PR-S4b).
+        # Unconditional (not verbose-gated): FULL generated
+        # loans/holds/fines are not wired until PR-S6 -- never
+        # silently (D-S1-1, PR-S4b/S5).
         print(
             f"profile full: seed_books.jsonl catalog "
-            f"({len(book_records)} books) and generated copies are "
-            "wired (PR-S4b); members, users, generated loans/holds/"
-            "fines remain canonical-only until PR-S5/PR-S6",
+            f"({len(book_records)} books), generated copies, members "
+            f"({scale.members}) and dev-mode users are wired (PR-S5); "
+            "generated loans/holds/fines remain canonical-only until PR-S6",
             file=sys.stderr,
         )
     target = Path(path)
@@ -398,19 +405,102 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                 generated_rows,
             )
 
-        # RNG call order per member is unchanged from the pre-refactor
-        # seed, so SMALL member courses/years reproduce exactly.
+        # RNG call order per canonical member is unchanged from the
+        # pre-refactor seed, so SMALL member courses/years (and the
+        # canonical 1-25 in FULL) reproduce exactly.
+        member_rows = [
+            (member_id, name, rng.choice(COURSES), rng.randint(1, 4))
+            for member_id, name in enumerate(MEMBER_NAMES, start=1)
+        ]
+        generated_staff_names: list[str] = []
+        generated_librarian_count = len(FULL_LIBRARIAN_USERNAMES) - 1
+        if book_records is not None:
+            # FULL members append after the canonical core: names
+            # sampled without replacement from the S1 pools, disjoint
+            # from the canonical roster, courses over FULL_COURSES.
+            generated_names = generate_member_names(
+                scale.members - len(MEMBER_NAMES), rng, exclude=MEMBER_NAMES
+            )
+            assert len(set(generated_names)) == len(generated_names)
+            assert not (set(generated_names) & set(MEMBER_NAMES))
+            member_rows += [
+                (
+                    member_id,
+                    name,
+                    rng.choice(FULL_COURSES),
+                    rng.randint(1, 4),
+                )
+                for member_id, name in zip(
+                    range(len(MEMBER_NAMES) + 1, scale.members + 1),
+                    generated_names,
+                )
+            ]
+            generated_staff_names = generate_staff_names(
+                generated_librarian_count + scale.admin_users - 1,
+                rng,
+                exclude=[
+                    *MEMBER_NAMES,
+                    *generated_names,
+                    "Elena Vargas",
+                    "Adrian Soriano",
+                ],
+            )
+            assert len(set(generated_staff_names)) == len(generated_staff_names)
         conn.executemany(
             "INSERT INTO members (id, name, course, year_level) VALUES (?, ?, ?, ?)",
-            [
-                (member_id, name, rng.choice(COURSES), rng.randint(1, 4))
-                for member_id, name in enumerate(MEMBER_NAMES, start=1)
-            ],
+            member_rows,
         )
 
         # Portal accounts and editable library settings. These are extra
         # support tables; the four required tables above are unchanged.
         ensure_support_schema(conn)
+
+        if book_records is not None and dev_mode_enabled():
+            # FULL dev-mode cohorts ONLY (Decisions 4-5): one student
+            # login per member (canonical `student` for member 1 was
+            # inserted by the support defaults above), generated
+            # librarians/admins with member_id NULL (the flagship
+            # `admin` row is FULL-only; support defaults carry no
+            # admin). Hash-once dev exception: one PBKDF2 computation
+            # per cohort password, reused for the cohort -- never for
+            # UI-created or bootstrap accounts. Non-dev seeding
+            # creates ZERO user rows here (bootstrap stays separate).
+            hash_cache: dict[str, str] = {}
+            cohort_hashes = {
+                password: dev_password_hash(password, hash_cache)
+                for password in ("student123", "library123", "admin12345")
+            }
+            name_by_id = {row[0]: row[1] for row in member_rows}
+            user_rows = [
+                (
+                    f"student{member_id:04d}",
+                    cohort_hashes["student123"],
+                    "student",
+                    member_id,
+                    name_by_id[member_id],
+                )
+                for member_id in range(2, scale.members + 1)
+            ]
+            user_rows += [
+                (
+                    username,
+                    cohort_hashes["library123"],
+                    "librarian",
+                    None,
+                    generated_staff_names[index],
+                )
+                for index, username in enumerate(FULL_LIBRARIAN_USERNAMES[1:])
+            ]
+            user_rows += [
+                ("admin", cohort_hashes["admin12345"], "admin", None, "Adrian Soriano"),
+                ("admin02", cohort_hashes["admin12345"], "admin", None, generated_staff_names[generated_librarian_count]),
+                ("admin03", cohort_hashes["admin12345"], "admin", None, generated_staff_names[generated_librarian_count + 1]),
+            ]
+            conn.executemany(
+                "INSERT INTO users (username, password_hash, role, member_id, display_name) "
+                "VALUES (?, ?, ?, ?, ?)",
+                user_rows,
+            )
 
         active_rows = []
         for cid, mid, due_offset, length in ACTIVE_LOANS:
@@ -454,14 +544,14 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                 (_iso(day),),
             ).fetchone()[0],
         }
-        # FULL (PR-S4b): books/copies from the JSONL + generated
-        # copies; members/loans are still the canonical core (S5/S6).
+        # FULL (PR-S4b/S5): books/copies from the JSONL + generated
+        # copies and members; loans are still the canonical core (S6).
         expected_counts = scale.expected_counts
         if expected_counts is None and book_records is not None:
             expected_counts = {
                 "books": len(book_records),
                 "copies": len(copy_rows) + generated_copies,
-                "members": len(MEMBER_NAMES),
+                "members": scale.members,
                 "loans": SMALL.canonical_loans,
                 "active": SMALL.canonical_active_loans,
                 "overdue": SMALL.canonical_overdue_loans,
@@ -488,8 +578,10 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         ).fetchone()[0]
         assert mismatches == 0
 
-        # Every member has at least one active loan (used by the reflexive
-        # co-borrowing property), and nobody has two copies of one title.
+        # Every canonical member has at least one active loan (used by
+        # the reflexive co-borrowing property); generated FULL members
+        # have none until generated loans land in PR-S6. Nobody has
+        # two copies of one title actively.
         members_without_active = conn.execute(
             """
             SELECT COUNT(*) FROM members m
@@ -499,7 +591,7 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
             )
             """
         ).fetchone()[0]
-        assert members_without_active == 0
+        assert members_without_active == counts["members"] - len(MEMBER_NAMES)
 
         duplicate_member_title = conn.execute(
             """
