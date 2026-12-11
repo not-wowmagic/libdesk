@@ -25,9 +25,9 @@ from seed_data import dev_password_hash
 # (including unset) is production mode.
 DEV_ENV = "LIBDESK_DEV"
 
-# First-librarian bootstrap (production mode): when no librarian exists yet,
-# the password below creates one. Names only here; values live in the
-# deployment environment and are never logged.
+# Bootstrap admin (production mode): when no admin exists yet, the
+# password below creates one (Decision 7). Names only here; values live
+# in the deployment environment and are never logged.
 BOOTSTRAP_USERNAME_ENV = "LIBDESK_BOOTSTRAP_USERNAME"
 BOOTSTRAP_PASSWORD_ENV = "LIBDESK_BOOTSTRAP_PASSWORD"
 BOOTSTRAP_DISPLAY_NAME_ENV = "LIBDESK_BOOTSTRAP_DISPLAY_NAME"
@@ -36,7 +36,7 @@ DEFAULT_BOOTSTRAP_DISPLAY_NAME = "Librarian"
 MIN_BOOTSTRAP_PASSWORD_LENGTH = 8
 
 # Bump only by appending a step to MIGRATIONS below.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 class MigrationError(RuntimeError):
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS users (
     id           INTEGER PRIMARY KEY,
     username     TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
-    role         TEXT NOT NULL CHECK (role IN ('librarian', 'student')),
+    role         TEXT NOT NULL CHECK (role IN ('student', 'librarian', 'admin')),
     member_id    INTEGER REFERENCES members(id) ON DELETE SET NULL,
     display_name TEXT NOT NULL
 );
@@ -296,19 +296,20 @@ def bootstrap_credentials() -> tuple[str, str, str] | None:
     return username, password, display_name
 
 
-def bootstrap_first_librarian(conn: sqlite3.Connection) -> bool:
-    """Create the first librarian from env when none exists yet.
+def bootstrap_first_admin(conn: sqlite3.Connection) -> bool:
+    """Create the first admin from env when no admin exists yet.
 
-    Idempotent: if any librarian row already exists, or the bootstrap
-    username is already taken, nothing changes — an existing librarian's
-    password is never reset or overwritten. Returns True only when a
-    librarian was created. Never logs the password.
+    Decision 7: fires iff zero admins exist (librarians may exist) and
+    a usable password is set. Idempotent: if any admin row exists, or
+    the bootstrap username is already taken, nothing changes -- an
+    existing account's password is never reset or overwritten. Returns
+    True only when an admin was created. Never logs the password.
     """
     credentials = bootstrap_credentials()
     if credentials is None:
         return False
     if conn.execute(
-        "SELECT 1 FROM users WHERE role = 'librarian' LIMIT 1"
+        "SELECT 1 FROM users WHERE role = 'admin' LIMIT 1"
     ).fetchone():
         return False
     username, password, display_name = credentials
@@ -320,7 +321,7 @@ def bootstrap_first_librarian(conn: sqlite3.Connection) -> bool:
         """
         INSERT INTO users
             (username, password_hash, role, member_id, display_name)
-        VALUES (?, ?, 'librarian', NULL, ?)
+        VALUES (?, ?, 'admin', NULL, ?)
         """,
         (
             username,
@@ -447,10 +448,43 @@ def _migration_3_renewal_count(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_4_admin_role(conn: sqlite3.Connection) -> None:
+    """Widen ``users.role`` CHECK to include 'admin' (3 -> 4).
+
+    SQLite cannot alter a CHECK in place, so rebuild ``users`` once on
+    the copies-lifecycle pattern, preserving every row verbatim --
+    usernames, password hashes, roles, member links. Nobody is
+    promoted: roles are copied unchanged. Idempotent: a missing table
+    (fresh DB, created wide by SUPPORT_SCHEMA next) or a CHECK that
+    already names 'admin' no-ops. Per-statement only, so the caller's
+    transaction/savepoint (see _run_migrations) owns rollback.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+    ).fetchone()
+    if row is None or "'admin'" in (row[0] or ""):
+        return
+    statements = (
+        "CREATE TABLE users_new (id INTEGER PRIMARY KEY, "
+        "username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, "
+        "role TEXT NOT NULL CHECK (role IN ('student', 'librarian', 'admin')), "
+        "member_id INTEGER REFERENCES members(id) ON DELETE SET NULL, "
+        "display_name TEXT NOT NULL)",
+        "INSERT INTO users_new (id, username, password_hash, role, "
+        "member_id, display_name) SELECT id, username, password_hash, "
+        "role, member_id, display_name FROM users",
+        "DROP TABLE users",
+        "ALTER TABLE users_new RENAME TO users",
+    )
+    for statement in statements:
+        conn.execute(statement)
+
+
 MIGRATIONS = (
     (1, _migration_1_core_tables),
     (2, _migration_2_loans_shape_and_indexes),
     (3, _migration_3_renewal_count),
+    (4, _migration_4_admin_role),
 )
 
 
@@ -525,7 +559,7 @@ def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
     user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     # Dev-seeded demo cohorts ONLY (Decision 5 hash-once): one PBKDF2
     # computation per distinct demo password, hash string reused for
-    # the cohort. UI-created accounts and bootstrap_first_librarian
+    # the cohort. UI-created accounts and bootstrap_first_admin
     # always get a fresh full-cost hash -- never this cache.
     dev_hash_cache: dict[str, str] = {}
     if user_count == 0 and dev_mode_enabled():
@@ -554,9 +588,10 @@ def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
                 ),
             )
 
-    # No-op when a librarian already exists (including just-seeded demo
-    # accounts) or when no usable bootstrap password is in the env.
-    bootstrap_first_librarian(conn)
+    # No-op when an admin already exists or when no usable bootstrap
+    # password is in the env (Decision 7). Dev-seeded demo accounts can
+    # collide with the default bootstrap username, which also no-ops.
+    bootstrap_first_admin(conn)
 
 
 def ensure_support_schema(conn: sqlite3.Connection) -> None:

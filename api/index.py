@@ -31,7 +31,7 @@ def _seed_once() -> None:
     # function down (every route 500s, including /healthz). In non-dev
     # mode without bootstrap credentials the seed creates the catalog
     # but no user accounts -- support.py seeds demo accounts only under
-    # LIBDESK_DEV=1 and the bootstrap librarian only from env -- so the
+    # LIBDESK_DEV=1 and the bootstrap admin only from env -- so the
     # deployment serves a locked-out login until LIBDESK_BOOTSTRAP_*
     # is set, instead of serving nothing at all.
     import seed

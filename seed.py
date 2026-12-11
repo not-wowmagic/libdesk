@@ -469,7 +469,7 @@ if __name__ == "__main__":
             f"{BOOTSTRAP_PASSWORD_ENV} is not set to a usable value. "
             "Set LIBDESK_DEV=1 for local demo data (see README), or "
             f"{BOOTSTRAP_PASSWORD_ENV} to seed the catalog with a "
-            "bootstrap librarian instead of demo accounts."
+            "bootstrap admin instead of demo accounts."
         )
     try:
         cli_scale = resolve_seed_scale(default="full")

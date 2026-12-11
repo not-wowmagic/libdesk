@@ -9,7 +9,7 @@
     <h1>{{ book.title }}</h1>
     <p class="page-sub">{{ book.author }} · {{ book.category }} · ISBN {{ book.isbn }}</p>
   </div>
-  {% if is_librarian %}
+  {% if is_staff %}
     <div class="page-actions">
       {% if available_copy_id %}
         <a class="btn primary" href="{{ url_for('circulation', copy=available_copy_id) }}">
@@ -137,7 +137,7 @@
                   {% endif %}
                 </small>
               </span>
-              {% if is_librarian or (own_hold and hold.id == own_hold.id) %}
+              {% if is_staff or (own_hold and hold.id == own_hold.id) %}
                 <form method="post" action="{{ url_for('cancel_hold', hold_id=hold.id) }}">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                   <input type="hidden" name="next" value="{{ url_for('book_detail', book_id=book.id) }}">
@@ -151,7 +151,7 @@
         <p class="muted small">No holds on this title yet.</p>
       {% endif %}
 
-      {% if is_librarian %}
+      {% if is_staff %}
         <form class="inline-form" method="post" action="{{ url_for('place_hold') }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="book_id" value="{{ book.id }}">
@@ -187,7 +187,7 @@
       {% endif %}
     </section>
 
-    {% if is_librarian %}
+    {% if is_staff %}
       <section class="card">
         <div class="card-head">
           <div>
@@ -216,7 +216,7 @@
   <header class="table-card-head">
     <div>
       <h2>Copies</h2>
-      <p>{% if is_librarian %}Every physical copy and its current borrower.{% else %}Every physical copy and whether it is available.{% endif %}</p>
+      <p>{% if is_staff %}Every physical copy and its current borrower.{% else %}Every physical copy and whether it is available.{% endif %}</p>
     </div>
     <span class="count-pill">{{ copies|length }}</span>
   </header>
@@ -226,7 +226,7 @@
         <tr>
           <th>Accession</th>
           <th>Status</th>
-          {% if is_librarian %}<th>Borrower</th>
+          {% if is_staff %}<th>Borrower</th>
           <th>Due</th>{% endif %}
           <th class="actions-col"></th>
         </tr>
@@ -255,7 +255,7 @@
                 <small class="muted">since {{ copy.status_changed_on|datefmt }}</small>
               {% endif %}
             </td>
-            {% if is_librarian %}
+            {% if is_staff %}
             <td>{{ copy.borrower or (("Held for " ~ copy.held_for) if copy.held_for else "—") }}</td>
             <td class="nowrap">
               {% if copy.due_on %}
@@ -268,11 +268,11 @@
             </td>
             {% endif %}
             <td>
-              {% if is_librarian and copy.status == "available" %}
+              {% if is_staff and copy.status == "available" %}
                 <a class="btn small secondary"
                    href="{{ url_for('circulation', copy=copy.id) }}">Issue</a>
               {% endif %}
-              {% if is_librarian and copy.status in ("available", "damaged", "on_loan") %}
+              {% if is_staff and copy.status in ("available", "damaged", "on_loan") %}
                 <form class="inline-form" method="post"
                       action="{{ url_for('copy_lifecycle', book_id=book.id, copy_id=copy.id) }}">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -334,7 +334,7 @@
     {% endif %}
   </section>
 
-  {% if is_librarian %}
+  {% if is_staff %}
   <section class="table-card">
     <header class="table-card-head">
       <div>

@@ -510,7 +510,7 @@ numbers live here.
 ### Roadmap
 
 - [x] PR-S1 Generator core + scale profiles (no visible change)
-- [ ] PR-S2 Admin role + migration v4 + permission matrix
+- [x] PR-S2 Admin role + migration v4 + permission matrix
 - [ ] PR-S3 Staff page (admin)
 - [ ] PR-S4a Real book dataset
 - [ ] PR-S4b Wire the catalog
@@ -574,3 +574,58 @@ numbers live here.
   `scale-s1-after-catalog.png` (40/40 titles, identical -- the
   no-visible-change proof). Pools: 134 given / 223 family names,
   102 categories. Behavior-logic lines: see PR body count.
+
+### PR-S2
+
+- Branch: `scale-s2-admin-role`, based on clean `origin/main`
+  (`93746ab`, Merge PR #38).
+- Base verification (untouched tree): `python check.py` ->
+  229/229 passed, 0 failed.
+- PR: [#39 Add admin role with migration v4 and permission
+  matrix](https://github.com/not-wowmagic/libdesk/pull/39)
+  (sol-loop: 2 rounds, session-default model, APPROVE; round-1
+  nits S2-1..S2-4 fixed, round-2 nit S2-5 test-probe fix).
+  Merge commit: reported in the final answer to the lead, per the
+  standing no-direct-push-to-main rule.
+- Decision D-S2-1 (bootstrap rename): `bootstrap_first_librarian`
+  renamed cleanly to `bootstrap_first_admin` (only caller was
+  support.py itself; check.py updated). No alias kept.
+- Decision D-S2-2 (bootstrap defaults unchanged): env username
+  default stays `librarian`, display-name default stays
+  `Librarian` -- Decision 7 pins only the username default as
+  "still librarian"; minimal-change reading. The sidebar/role
+  label renders "Admin" from the role regardless.
+- Decision D-S2-3 (`librarian_required` kept): the decorator name
+  stays on every desk route; its implementation is the new
+  `staff_required` widened to librarian|admin. `admin_required`
+  ships now (no route uses it until PR-S3) and is unit-probed.
+- Decision D-S2-4 (template flag): render-context `is_librarian`
+  renamed to `is_staff` (catalog/book_detail/settings), and
+  base/receipt/member_detail role checks made admin-aware, so no
+  template tests the old two-role equality.
+- Decision D-S2-5 (matrix construction): inventory from the app
+  `url_map` minus `static` and the check-only `_check_boom`
+  (49 rules / 51 method jobs); POST jobs send benign empty forms
+  with CSRF on a throwaway seeded DB, destructive-id endpoints
+  sampled at 999999, logout re-logs-in per role; one fine is
+  seeded so receipt parity is non-vacuous.
+- Decision D-S2-6 (helper defaults): `is_staff`/`is_admin` take a
+  user row/object or default to the current request user via a
+  sentinel; explicit `None` means no user (False).
+- Measured numbers (Python 3.12.10, this worktree): base
+  `check.py` 229/229; after PR-S2 `check.py` 231/231 (migration
+  round-trip + route matrix added; bootstrap record updated in
+  place). With behavior files stashed and tests kept: 227/231,
+  failing exactly bootstrap, portal-message, migration, matrix
+  -- so each new record fails without this change. Migration:
+  all 12 tables byte-identical (hashes included), roles
+  unchanged, admin insert admitted, bogus role rejected; failed
+  step (missing `password_hash`) rolls back to v3 with no
+  `users_new` leak; hand-fix recovers to v4. Matrix: admin ==
+  librarian on all 51 method jobs, no 500 for any role, 11
+  staff-only GETs asserted exactly, anon always to /login.
+  Live probes 19/19 (dev server + bootstrap-admin server on
+  throwaway LIBDESK_DBs; browser console 0 errors). Screenshots:
+  `screenshots/upgrade/scale-s2-before-librarian-settings.png`
+  and `scale-s2-after-admin-settings.png`. Behavior lines: 226
+  changed (155 insertions) across runtime files.

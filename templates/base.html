@@ -33,7 +33,7 @@
         {{ icon("book") }}<span>Catalog</span>
       </a>
 
-      {% if current_user.role == "librarian" %}
+      {% if current_user.role in ("librarian", "admin") %}
         <a class="nav-link {{ 'active' if request.endpoint in ('members', 'member_detail') }}"
            href="{{ url_for('members') }}"
            {% if request.endpoint in ('members', 'member_detail') %}aria-current="page"{% endif %}>
@@ -100,7 +100,7 @@
         {{ avatar(current_user.display_name) }}
         <div class="sidebar-user-text">
           <strong>{{ current_user.display_name }}</strong>
-          <span>{{ "Librarian" if current_user.role == "librarian" else "Student" }}</span>
+          <span>{{ "Admin" if current_user.role == "admin" else "Librarian" if current_user.role == "librarian" else "Student" }}</span>
         </div>
         <form class="logout-form" method="post" action="{{ url_for('logout') }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -136,7 +136,7 @@
       </form>
 
       <div class="topbar-actions">
-        {% if current_user.role == "librarian" and overdue_badge %}
+        {% if current_user.role in ("librarian", "admin") and overdue_badge %}
           <a class="alert-chip" href="{{ url_for('circulation', status='overdue') }}"
              title="Overdue loans">
             {{ icon("alert") }}<span>{{ overdue_badge }} overdue</span>
