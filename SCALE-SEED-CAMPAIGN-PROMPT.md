@@ -636,9 +636,11 @@ numbers live here.
   (`ad5df18`, Merge PR #39).
 - Base verification (untouched tree): `python check.py` ->
   231/231 passed, 0 failed.
-- PR: link recorded in the log-update commit on the PR branch before
-  merge (sol-loop on the behavior diff first; see PR body).
-  Merge commit: reported in the final answer to the lead, per the
+- PR: [#40 Add admin-only staff account management
+  page](https://github.com/not-wowmagic/libdesk/pull/40)
+  (sol-loop: 2 rounds, session-default model, APPROVE; round-1
+  nits S3-1..S3-3 fixed, round-2 doc-count recount). Merge
+  commit: reported in the final answer to the lead, per the
   standing no-direct-push-to-main rule.
 - Decision D-S3-1 (display name): create takes an optional display
   name, trimmed, capped at `MAX_MEMBER_NAME_LENGTH`, defaulting to
