@@ -27,13 +27,136 @@
   });
 
   /* Dialogs --------------------------------------------------------------- */
-  const openDialog = (dialog) => {
+  // Per-dialog open state: the element that opened it (focus returns there
+  // on close), a snapshot of form values at open (the dirty baseline), and
+  // whether the form was submitted (a submit is never a discard).
+  const dialogState = new WeakMap();
+  const DISCARD_MESSAGE = "Discard your changes and close this dialog?";
+
+  const snapshotForm = (dialog) => {
+    const form = dialog.querySelector("form");
+    if (!form) return [];
+    return Array.from(form.elements)
+      .filter((el) => el.name)
+      .map((el) => {
+        if (el.type === "checkbox" || el.type === "radio") {
+          return el.checked ? "1" : "0";
+        }
+        if (el.tagName === "SELECT" && el.multiple) {
+          return Array.from(el.selectedOptions)
+            .map((option) => option.value)
+            .join(",");
+        }
+        return el.value;
+      });
+  };
+
+  const isDirty = (dialog) => {
+    const state = dialogState.get(dialog);
+    if (!state || state.submitted || !state.snapshot) return false;
+    const current = snapshotForm(dialog);
+    return (
+      current.length !== state.snapshot.length ||
+      current.some((value, index) => value !== state.snapshot[index])
+    );
+  };
+
+  // The element that would have opened this dialog, for opens with no
+  // trigger (deep links). Catalog edit falls back to the row button named
+  // by ?edit=; member edit has no deep link, so it has no recorded opener.
+  const fallbackTrigger = (dialog) => {
+    if (dialog.id === "add-book-dialog") {
+      return (
+        document.getElementById("add-book") ||
+        document.querySelector('[data-open-dialog="add-book-dialog"]')
+      );
+    }
+    if (dialog.id === "edit-book-dialog") {
+      const id = new URLSearchParams(window.location.search).get("edit");
+      return id
+        ? document.querySelector(`[data-edit-book][data-id="${id}"]`)
+        : null;
+    }
+    if (dialog.id === "add-member-dialog") {
+      return document.querySelector('[data-open-dialog="add-member-dialog"]');
+    }
+    return null;
+  };
+
+  // Remove the open-on-load markers (?edit=, #add-book) without reloading
+  // or scrolling; every other part of the URL is preserved.
+  const stripDeepLinks = () => {
+    const url = new URL(window.location.href);
+    let changed = false;
+    if (url.hash === "#add-book") {
+      url.hash = "";
+      changed = true;
+    }
+    if (url.searchParams.has("edit")) {
+      url.searchParams.delete("edit");
+      changed = true;
+    }
+    if (changed) {
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    }
+  };
+
+  // Focus the opener again; with no identifiable opener, land on the page
+  // heading (given tabindex -1 here only) so keyboard users reorient at
+  // the top of the content instead of losing focus to the top of the page.
+  const restoreTriggerFocus = (dialog, state) => {
+    let target =
+      state && state.trigger && state.trigger.isConnected
+        ? state.trigger
+        : null;
+    if (!target) target = fallbackTrigger(dialog);
+    if (target) {
+      target.focus({ preventScroll: true });
+      return;
+    }
+    const heading = document.querySelector("h1");
+    if (heading) {
+      if (!heading.hasAttribute("tabindex")) {
+        heading.setAttribute("tabindex", "-1");
+      }
+      heading.focus({ preventScroll: true });
+    }
+  };
+
+  const finishClose = (dialog) => {
+    const state = dialogState.get(dialog);
+    if (!state || state.finished) return;
+    state.finished = true;
+    // An accepted discard clears the form so the discarded values do not
+    // resurface as the clean baseline the next time this dialog opens.
+    if (state.discarded) {
+      const form = dialog.querySelector("form");
+      if (form) form.reset();
+    }
+    // Restore focus before stripping: the edit-book fallback reads ?edit=.
+    restoreTriggerFocus(dialog, state);
+    stripDeepLinks();
+  };
+
+  const openDialog = (dialog, trigger) => {
     if (!dialog) return;
+    const opener =
+      (trigger && trigger.isConnected ? trigger : null) ||
+      fallbackTrigger(dialog);
     if (typeof dialog.showModal === "function") {
       dialog.showModal();
     } else {
       dialog.setAttribute("open", "");
     }
+    // Snapshot after the caller has populated edit forms, so their
+    // prefilled values are the clean baseline.
+    dialogState.set(dialog, {
+      trigger: opener,
+      snapshot: snapshotForm(dialog),
+      submitted: false,
+      discarded: false,
+      finished: false,
+    });
     const firstField = dialog.querySelector(
       'input:not([type="hidden"]), select, textarea'
     );
@@ -42,32 +165,63 @@
     }
   };
 
-  const closeDialog = (dialog) => {
-    if (!dialog) return;
+  // The actual close, with no dirty check; finishClose runs via the
+  // dialog "close" event (or directly for the attribute fallback).
+  const closeDialogNow = (dialog) => {
+    if (!dialog || !dialog.open) return;
     if (typeof dialog.close === "function") {
       dialog.close();
     } else {
       dialog.removeAttribute("open");
+      finishClose(dialog);
     }
+  };
+
+  // The one close path for X/Cancel, backdrop, and Esc fallbacks: a dirty
+  // form asks first, and declining leaves the dialog and its values intact.
+  const requestClose = (dialog) => {
+    if (!dialog || !dialog.open) return;
+    if (isDirty(dialog)) {
+      if (!window.confirm(DISCARD_MESSAGE)) return;
+      const state = dialogState.get(dialog);
+      if (state) state.discarded = true;
+    }
+    closeDialogNow(dialog);
   };
 
   document.querySelectorAll("[data-open-dialog]").forEach((button) => {
     button.addEventListener("click", () => {
-      openDialog(document.getElementById(button.dataset.openDialog));
+      openDialog(document.getElementById(button.dataset.openDialog), button);
     });
   });
 
   document.querySelectorAll("[data-close-dialog]").forEach((button) => {
     button.addEventListener("click", () => {
-      closeDialog(button.closest("dialog"));
+      requestClose(button.closest("dialog"));
     });
   });
 
   document.querySelectorAll("dialog").forEach((dialog) => {
     dialog.addEventListener("click", (event) => {
       if (event.target === dialog) {
-        closeDialog(dialog);
+        requestClose(dialog);
       }
+    });
+    // Native Esc: ask before discarding; accepting lets the close proceed
+    // and the "close" listener below restores focus and strips deep links.
+    dialog.addEventListener("cancel", (event) => {
+      if (!isDirty(dialog)) return;
+      if (!window.confirm(DISCARD_MESSAGE)) {
+        event.preventDefault();
+        return;
+      }
+      const state = dialogState.get(dialog);
+      if (state) state.discarded = true;
+    });
+    dialog.addEventListener("close", () => finishClose(dialog));
+    dialog.addEventListener("submit", () => {
+      const state = dialogState.get(dialog);
+      if (state) state.submitted = true;
     });
   });
 
@@ -100,7 +254,7 @@
       editBookForm.querySelector('[name="author"]').value = button.dataset.author || "";
       editBookForm.querySelector('[name="isbn"]').value = button.dataset.isbn || "";
       editBookForm.querySelector('[name="category"]').value = button.dataset.category || "";
-      openDialog(document.getElementById("edit-book-dialog"));
+      openDialog(document.getElementById("edit-book-dialog"), button);
     });
   });
 
@@ -113,7 +267,7 @@
       editMemberForm.querySelector('[name="name"]').value = button.dataset.name || "";
       editMemberForm.querySelector('[name="course"]').value = button.dataset.course || "";
       editMemberForm.querySelector('[name="year_level"]').value = button.dataset.year || "1";
-      openDialog(document.getElementById("edit-member-dialog"));
+      openDialog(document.getElementById("edit-member-dialog"), button);
     });
   });
 
@@ -269,6 +423,11 @@
   /* Keyboard -------------------------------------------------------------- */
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      // Modal dialogs handle Esc natively (the "cancel" listener above);
+      // this covers only the attribute-open fallback.
+      document.querySelectorAll("dialog[open]").forEach((dialog) => {
+        if (!dialog.matches(":modal")) requestClose(dialog);
+      });
       closeSidebar();
     }
   });

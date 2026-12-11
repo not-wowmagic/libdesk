@@ -4254,6 +4254,32 @@ def main() -> int:
             return response.status_code == 200 and not missing, detail
 
         # ------------------------------------------------------------------
+        # Dialog hygiene in the served JS
+        # ------------------------------------------------------------------
+        def test_dialog_hygiene():
+            response = client.get("/static/app.js")
+            js = response.get_data(as_text=True)
+            mechanisms = {
+                "focus restore": "target.focus({ preventScroll: true })" in js,
+                "deep-link strip": (
+                    "history.replaceState" in js
+                    and 'searchParams.delete("edit")' in js
+                ),
+                "dirty confirm": (
+                    "Discard your changes" in js
+                    and "window.confirm(DISCARD_MESSAGE)" in js
+                ),
+            }
+            missing = [name for name, ok in mechanisms.items() if not ok]
+            return (
+                response.status_code == 200 and not missing,
+                "served app.js carries focus restore (preventScroll), "
+                "replaceState deep-link strip, and the dirty-check confirm"
+                if not missing
+                else f"missing mechanisms: {missing}; status={response.status_code}",
+            )
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -4475,6 +4501,7 @@ def main() -> int:
             "served JS: error toasts persist, success pauses, POST pending",
             test_served_js_toast_and_submit_pending,
         )
+        run_test("served app.js dialog hygiene mechanisms", test_dialog_hygiene)
 
         conn.close()
 
