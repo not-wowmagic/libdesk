@@ -1038,6 +1038,13 @@ numbers live here.
   (`admin`/`librarian02`). Every other path (non-dev seed, SMALL,
   app boot) keeps bootstrap behavior unchanged; check.py pins the
   colliding-username FULL dev seed at exactly 1,528 users / 3 admins.
+- Decision D-S5-9 (drive-by CI lint fix): PR #43's CI failed in
+  26s on a pre-existing ruff F841 (`placed` assigned but never
+  read) in `scripts/fetch_seed_books.py` -- main has been red on
+  that step since PR #41. Both assignments are removed (behavior-
+  identical; the fetcher is build-time only and the variable was
+  never read), so CI lint passes and the 3.11/3.12 check jobs
+  actually run. Logged here rather than silently expanded scope.
 - Decision D-S5-6 (determinism): the record compares two pristine
   FULL builds row-for-row over all 12 tables excluding
   users.password_hash (salts differ), then verifies sampled hashes
