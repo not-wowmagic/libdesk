@@ -41,6 +41,32 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Fines ledger (integer cents; starts empty, no retroactive fines).
+-- fines: one assessment per returned-overdue loan, rate snapshot at return.
+-- fine_transactions: payment/waiver entries; balance is derivable in SQL as
+-- assessed - SUM(payments) - SUM(waivers), so partial actions keep history
+-- instead of overwriting a balance column.
+CREATE TABLE IF NOT EXISTS fines (
+    id             INTEGER PRIMARY KEY,
+    loan_id        INTEGER NOT NULL UNIQUE REFERENCES loans(id) ON DELETE CASCADE,
+    member_id      INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    assessed_cents INTEGER NOT NULL CHECK (assessed_cents > 0),
+    rate_cents     INTEGER NOT NULL CHECK (rate_cents > 0),
+    billable_days  INTEGER NOT NULL CHECK (billable_days > 0),
+    assessed_on    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fine_transactions (
+    id           INTEGER PRIMARY KEY,
+    fine_id      INTEGER NOT NULL REFERENCES fines(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL CHECK (kind IN ('payment', 'waiver')),
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_on   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fines_member ON fines(member_id);
+CREATE INDEX IF NOT EXISTS idx_fine_tx_fine ON fine_transactions(fine_id, kind);
 """
 
 

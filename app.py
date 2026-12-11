@@ -18,9 +18,11 @@ from __future__ import annotations
 import csv
 import io
 import os
+import secrets
 import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 
@@ -104,6 +106,96 @@ def set_settings(db: sqlite3.Connection, values: dict[str, str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Fines ledger (integer cents; balance always derived from ledger rows)
+# ---------------------------------------------------------------------------
+
+FINE_GRACE_DAYS = 3
+FINE_CAP_DAYS = 10
+
+
+def settings_rate_cents(db: sqlite3.Connection) -> int:
+    """fine_per_day setting (TEXT like '5.00') as integer cents, no floats."""
+    raw = (get_settings(db).get("fine_per_day") or "0").strip()
+    try:
+        cents = (Decimal(raw) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if not cents.is_finite():
+            return 0
+        return max(0, int(cents))
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return 0
+
+
+def parse_amount_cents(raw) -> int | None:
+    """Parse a form amount to integer cents; None if not exact to the cent."""
+    try:
+        cents = Decimal((raw or "").strip()) * 100
+    except (InvalidOperation, AttributeError, ArithmeticError):
+        return None
+    if not cents.is_finite() or abs(cents) > 10**12:
+        return None
+    if cents != cents.to_integral_value():
+        return None
+    return int(cents)
+
+
+def fine_rows(db: sqlite3.Connection, member_id: int) -> list[sqlite3.Row]:
+    return db.execute(
+        """
+        SELECT * FROM (
+            SELECT f.id, f.loan_id, f.member_id, f.assessed_cents,
+                   f.rate_cents, f.billable_days, f.assessed_on,
+                   l.due_on, l.returned_on, b.title, c.accession_no,
+                   COALESCE(SUM(CASE WHEN t.kind = 'payment'
+                                     THEN t.amount_cents END), 0) AS paid_cents,
+                   COALESCE(SUM(CASE WHEN t.kind = 'waiver'
+                                     THEN t.amount_cents END), 0) AS waived_cents
+            FROM fines f
+            JOIN loans l ON l.id = f.loan_id
+            JOIN copies c ON c.id = l.copy_id
+            JOIN books b ON b.id = c.book_id
+            LEFT JOIN fine_transactions t ON t.fine_id = f.id
+            WHERE f.member_id = ?
+            GROUP BY f.id
+        )
+        ORDER BY assessed_on DESC, id DESC
+        """,
+        (member_id,),
+    ).fetchall()
+
+
+def member_fine_balance_cents(db: sqlite3.Connection, member_id: int) -> int:
+    row = db.execute(
+        """
+        SELECT COALESCE(SUM(balance), 0) AS balance FROM (
+            SELECT f.assessed_cents
+                 - COALESCE(SUM(t.amount_cents), 0) AS balance
+            FROM fines f
+            LEFT JOIN fine_transactions t ON t.fine_id = f.id
+            WHERE f.member_id = ?
+            GROUP BY f.id
+        )
+        """,
+        (member_id,),
+    ).fetchone()
+    return int(row["balance"] or 0)
+
+
+def generate_csrf_token() -> str:
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
+
+def require_csrf() -> None:
+    expected = (session.get("_csrf_token") or "").encode("utf-8", "ignore")
+    supplied = (request.form.get("csrf_token") or "").encode("utf-8", "ignore")
+    if not expected or not secrets.compare_digest(expected, supplied):
+        abort(400)
+
+
+# ---------------------------------------------------------------------------
 # Template filters and helpers
 # ---------------------------------------------------------------------------
 
@@ -141,6 +233,14 @@ def comma(value) -> str:
 def money(value) -> str:
     try:
         return f"{float(value):,.2f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+@app.template_filter("money_cents")
+def money_cents(value) -> str:
+    try:
+        return f"{int(value) / 100:,.2f}"
     except (TypeError, ValueError):
         return str(value)
 
@@ -254,6 +354,7 @@ def inject_layout() -> dict:
         "overdue_badge": overdue_badge,
         "today": date.today(),
         "loan_lengths": LOAN_LENGTHS,
+        "csrf_token": generate_csrf_token(),
     }
 
 
@@ -793,6 +894,8 @@ def my_loans():
         member=member,
         active_loans=active_loans,
         history=history,
+        fines=fine_rows(db, member["id"]),
+        fines_balance=member_fine_balance_cents(db, member["id"]),
     )
 
 
@@ -1140,6 +1243,8 @@ def member_detail(member_id: int):
         eligible_count=len(eligible),
         product_count=pairs["product_count"],
         account=account,
+        fines=fine_rows(db, member_id),
+        fines_balance=member_fine_balance_cents(db, member_id),
     )
 
 
@@ -1462,7 +1567,7 @@ def return_loan():
 
     loan = db.execute(
         """
-        SELECT l.id, l.copy_id, l.member_id, l.returned_on,
+        SELECT l.id, l.copy_id, l.member_id, l.returned_on, l.due_on,
                c.accession_no, b.id AS book_id, b.title, m.name AS member_name
         FROM loans l
         JOIN copies c ON c.id = l.copy_id
@@ -1494,12 +1599,15 @@ def return_loan():
         flash("Return refused: that loan was already returned.", "error")
         return back
 
+    returned_on = date.today()
+    fine_cents = 0
+    billable_days = 0
     try:
         db.execute("BEGIN IMMEDIATE")
         changed = db.execute(
             "UPDATE loans SET returned_on = ? "
             "WHERE id = ? AND returned_on IS NULL",
-            (date.today().isoformat(), loan["id"]),
+            (returned_on.isoformat(), loan["id"]),
         )
         if changed.rowcount != 1:
             db.execute("ROLLBACK")
@@ -1509,6 +1617,42 @@ def return_loan():
             "UPDATE copies SET status = 'available' WHERE id = ?",
             (loan["copy_id"],),
         )
+        # Assess in this transaction vs current due_on (renewals applied):
+        # 3 grace days free, then settings rate, capped at 10 days per loan.
+        # On-time / grace-only / zero-rate returns get no row.
+        rate_cents = settings_rate_cents(db)
+        fresh = db.execute(
+            "SELECT due_on FROM loans WHERE id = ?", (loan["id"],)
+        ).fetchone()
+        try:
+            due_on = date.fromisoformat(
+                str(fresh["due_on"] if fresh else loan["due_on"])
+            )
+        except ValueError:
+            due_on = returned_on
+        billable_days = max(0, (returned_on - due_on).days - FINE_GRACE_DAYS)
+        if billable_days > 0 and rate_cents > 0:
+            fine_cents = min(billable_days, FINE_CAP_DAYS) * rate_cents
+            inserted = db.execute(
+                """
+                INSERT INTO fines
+                    (loan_id, member_id, assessed_cents, rate_cents,
+                     billable_days, assessed_on)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(loan_id) DO NOTHING
+                """,
+                (
+                    loan["id"],
+                    loan["member_id"],
+                    fine_cents,
+                    rate_cents,
+                    billable_days,
+                    returned_on.isoformat(),
+                ),
+            )
+            if inserted.rowcount != 1:
+                fine_cents = 0
+                billable_days = 0
         db.execute("COMMIT")
     except sqlite3.IntegrityError:
         db.execute("ROLLBACK")
@@ -1516,12 +1660,88 @@ def return_loan():
         return back
 
     owned, _on_loan, available = dm.available_copies(db, loan["book_id"])
-    flash(
+    message = (
         f"Returned '{loan['title']}' ({loan['accession_no']}) from "
-        f"{loan['member_name']} · {len(available)} of {len(owned)} available.",
+        f"{loan['member_name']} · {len(available)} of {len(owned)} available."
+    )
+    if fine_cents > 0:
+        message += (
+            f" Fine assessed: {fine_cents / 100:,.2f} "
+            f"({billable_days} billable day(s) beyond the 3 grace days)."
+        )
+    flash(message, "success")
+    return back
+
+
+# ---------------------------------------------------------------------------
+# Fines desk actions (librarian-only, CSRF; partial pay/waive allowed)
+# ---------------------------------------------------------------------------
+
+def _apply_fine_action(fine_id: int, kind: str):
+    require_csrf()
+    db = get_db()
+    fine = db.execute(
+        "SELECT id, member_id, assessed_cents FROM fines WHERE id = ?",
+        (fine_id,),
+    ).fetchone()
+    if fine is None:
+        abort(404)
+    back = redirect(url_for("member_detail", member_id=fine["member_id"]))
+    amount_cents = parse_amount_cents(request.form.get("amount"))
+    label = "Payment" if kind == "payment" else "Waiver"
+    if amount_cents is None or amount_cents <= 0:
+        flash(f"{label} refused: enter an amount greater than zero.", "error")
+        return back
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        settled = db.execute(
+            """
+            SELECT COALESCE(SUM(amount_cents), 0) AS settled
+            FROM fine_transactions WHERE fine_id = ?
+            """,
+            (fine_id,),
+        ).fetchone()["settled"]
+        balance = fine["assessed_cents"] - int(settled)
+        if balance <= 0:
+            db.execute("ROLLBACK")
+            flash(f"{label} refused: this fine is already settled.", "error")
+            return back
+        if amount_cents > balance:
+            db.execute("ROLLBACK")
+            flash(
+                f"{label} refused: {amount_cents / 100:,.2f} exceeds the "
+                f"outstanding balance of {balance / 100:,.2f}.",
+                "error",
+            )
+            return back
+        db.execute(
+            "INSERT INTO fine_transactions (fine_id, kind, amount_cents, created_on) "
+            "VALUES (?, ?, ?, ?)",
+            (fine_id, kind, amount_cents, date.today().isoformat()),
+        )
+        db.execute("COMMIT")
+    except sqlite3.Error:
+        db.execute("ROLLBACK")
+        flash(f"{label} refused: the database rejected the change.", "error")
+        return back
+    flash(
+        f"{label} recorded: {amount_cents / 100:,.2f}. "
+        f"Balance now {(balance - amount_cents) / 100:,.2f}.",
         "success",
     )
     return back
+
+
+@app.post("/fines/<int:fine_id>/pay")
+@librarian_required
+def pay_fine(fine_id: int):
+    return _apply_fine_action(fine_id, "payment")
+
+
+@app.post("/fines/<int:fine_id>/waive")
+@librarian_required
+def waive_fine(fine_id: int):
+    return _apply_fine_action(fine_id, "waiver")
 
 
 # ---------------------------------------------------------------------------
