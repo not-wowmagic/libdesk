@@ -17,7 +17,16 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from seed_data import COURSES, SEED_RNG_SEED, SMALL, resolve_seed_scale
+from seed_data import (
+    COURSES,
+    SEED_RNG_SEED,
+    SMALL,
+    generated_copy_count,
+    generated_copy_status,
+    generated_staff_username,
+    load_seed_books,
+    resolve_seed_scale,
+)
 from support import (
     BOOTSTRAP_PASSWORD_ENV,
     bootstrap_credentials,
@@ -68,6 +77,10 @@ CREATE TABLE loans (
 );
 
 CREATE INDEX idx_copies_book_id ON copies(book_id);
+CREATE INDEX idx_books_category ON books(category);
+CREATE INDEX idx_books_author ON books(author);
+CREATE INDEX idx_copies_status ON copies(status);
+CREATE INDEX idx_copies_book_id_status ON copies(book_id, status);
 CREATE INDEX idx_loans_member_id ON loans(member_id);
 CREATE INDEX idx_loans_returned_on ON loans(returned_on);
 
@@ -278,17 +291,28 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
     ``today`` exists for deterministic checks; the app and CLI use the
     actual current date. *scale* is a SeedScale (or profile name);
     programmatic callers pass it explicitly and the legacy default is
-    SMALL, which reproduces today's dataset exactly. FULL is not
-    wired until PR-S4b/PR-S5/PR-S6: it seeds the canonical core and
-    warns (campaign log decision D-S1-1).
+    SMALL, which reproduces today's dataset exactly. FULL (PR-S4b)
+    loads the seed_books.jsonl catalog with generated copies after the
+    canonical core; members/users/loans beyond the canonical core,
+    holds, and fines remain canonical-only until PR-S5/PR-S6, and the
+    seed warns unconditionally so that is never silent.
     """
     scale = resolve_seed_scale(scale, default="small")
+    # FULL loads the catalog before anything is backed up or deleted,
+    # so a malformed/missing JSONL fails without touching the target
+    # and the warning can state the count actually being loaded.
+    book_records = None
     if scale.name == "full":
-        # Unconditional (not verbose-gated): a FULL seed in PR-S1 is
-        # the canonical core only -- never silently (D-S1-1).
+        book_records = load_seed_books(
+            Path(__file__).resolve().with_name("seed_books.jsonl")
+        )
+        # Unconditional (not verbose-gated): FULL is only partly
+        # wired until PR-S5/PR-S6 -- never silently (D-S1-1, PR-S4b).
         print(
-            "profile full: canonical core only in PR-S1 "
-            "(FULL wiring lands in PR-S4b/PR-S5/PR-S6)",
+            f"profile full: seed_books.jsonl catalog "
+            f"({len(book_records)} books) and generated copies are "
+            "wired (PR-S4b); members, users, generated loans/holds/"
+            "fines remain canonical-only until PR-S5/PR-S6",
             file=sys.stderr,
         )
     target = Path(path)
@@ -307,12 +331,30 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA_SQL)
 
-        conn.executemany(
-            "INSERT INTO books (id, title, author, isbn, category) VALUES (?, ?, ?, ?, ?)",
-            [
+        # FULL loads the committed JSONL in file order (canonical 40
+        # first, so ids/titles/authors never move); the isbn column
+        # holds the record's real isbn13, or its source identifier
+        # when the source has none -- never a fabricated ISBN. SMALL
+        # keeps the legacy sequential ISBNs byte-exact by design.
+        if book_records is not None:
+            book_rows = [
+                (
+                    book_id,
+                    rec["title"],
+                    rec["author"],
+                    rec["isbn13"] if rec["isbn13"] is not None else rec["source_id"],
+                    rec["category"],
+                )
+                for book_id, rec in enumerate(book_records, start=1)
+            ]
+        else:
+            book_rows = [
                 (book_id, title, author, f"97800000{book_id:05d}", category)
                 for book_id, (title, author, category) in enumerate(BOOKS, start=1)
-            ],
+            ]
+        conn.executemany(
+            "INSERT INTO books (id, title, author, isbn, category) VALUES (?, ?, ?, ?, ?)",
+            book_rows,
         )
 
         copy_rows = []
@@ -326,6 +368,35 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
             "VALUES (?, ?, ?, 'available')",
             copy_rows,
         )
+
+        generated_copies = 0
+        if book_records is not None:
+            # Generated copies append after the canonical 90, never
+            # overwriting them: available, or lifecycle-unavailable
+            # (damaged/lost/withdrawn) stamped like the app's copy
+            # lifecycle marks -- seed date + staff username snapshot.
+            # No on_loan/held yet; PR-S6 flips generated copies.
+            generated_rows = []
+            for book_id in range(len(BOOKS) + 1, len(book_records) + 1):
+                for _ in range(generated_copy_count(book_id)):
+                    copy_id += 1
+                    status = generated_copy_status(copy_id)
+                    lifecycle = status != "available"
+                    generated_rows.append((
+                        copy_id,
+                        book_id,
+                        f"A{copy_id:04d}",
+                        status,
+                        day.isoformat() if lifecycle else None,
+                        generated_staff_username(copy_id) if lifecycle else None,
+                    ))
+            generated_copies = len(generated_rows)
+            conn.executemany(
+                "INSERT INTO copies (id, book_id, accession_no, status, "
+                "status_changed_on, status_changed_by) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                generated_rows,
+            )
 
         # RNG call order per member is unchanged from the pre-refactor
         # seed, so SMALL member courses/years reproduce exactly.
@@ -383,9 +454,24 @@ def seed_database(path: str | Path = DB_PATH, today: date | None = None,
                 (_iso(day),),
             ).fetchone()[0],
         }
-        # FULL unwired in PR-S1 seeds the canonical core (D-S1-1), so
-        # its expectation table is SMALL's until PR-S4b/PR-S5/PR-S6.
-        assert counts == (scale.expected_counts or SMALL.expected_counts), counts
+        # FULL (PR-S4b): books/copies from the JSONL + generated
+        # copies; members/loans are still the canonical core (S5/S6).
+        expected_counts = scale.expected_counts
+        if expected_counts is None and book_records is not None:
+            expected_counts = {
+                "books": len(book_records),
+                "copies": len(copy_rows) + generated_copies,
+                "members": len(MEMBER_NAMES),
+                "loans": SMALL.canonical_loans,
+                "active": SMALL.canonical_active_loans,
+                "overdue": SMALL.canonical_overdue_loans,
+            }
+        if expected_counts is None:
+            # A custom scale with neither an expectation table nor
+            # the FULL catalog falls back to SMALL's table (base
+            # behavior); book_records is None only off the FULL path.
+            expected_counts = SMALL.expected_counts
+        assert counts == expected_counts, counts
 
         # Every on-loan copy has exactly one active loan, and every active
         # loan points at an on-loan copy.

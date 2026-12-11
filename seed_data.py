@@ -10,6 +10,7 @@ FULL wiring lands in PR-S4b/S5/S6 (D-S1-1 in the campaign log).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -203,6 +204,49 @@ CATEGORIES = (
 # seeding keeps today's fixed shapes and never reads these).
 COPY_COUNT_WEIGHTS = {1: 30, 2: 30, 3: 25, 4: 10, 5: 5}  # Decision 3, sums to 100
 COPY_LIFECYCLE_SHARES = {"damaged": 0.03, "lost": 0.02, "withdrawn": 0.03}
+
+# FULL librarian usernames (Decision 5; user ROWS land in PR-S5). In
+# PR-S4b they exist only as deterministic status_changed_by stamp
+# strings on generated lifecycle-unavailable copies.
+FULL_LIBRARIAN_USERNAMES = ("librarian",) + tuple(
+    f"librarian{n:02d}" for n in range(2, 26)
+)
+
+
+def _spec_bucket(spec: str, ident: int, modulus: int) -> int:
+    payload = f"libdesk-{spec}:{SEED_RNG_SEED}:{ident}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(payload).digest()[:8]) % modulus
+
+
+def generated_copy_count(book_id: int) -> int:
+    """Deterministic 1-5 copies for a generated (non-canonical) book.
+
+    Spec bucket over COPY_COUNT_WEIGHTS; check.py re-derives the same
+    buckets independently from the weight table (Decision 11)."""
+    bucket = _spec_bucket("s4b-copies", book_id, 100)
+    edge = 0
+    for count in sorted(COPY_COUNT_WEIGHTS):
+        edge += COPY_COUNT_WEIGHTS[count]
+        if bucket < edge:
+            return count
+    return max(COPY_COUNT_WEIGHTS)
+
+
+def generated_copy_status(copy_id: int) -> str:
+    """available, or a lifecycle status at COPY_LIFECYCLE_SHARES."""
+    bucket = _spec_bucket("s4b-status", copy_id, 1000)
+    edge = 0
+    for status, share in COPY_LIFECYCLE_SHARES.items():
+        edge += round(share * 1000)
+        if bucket < edge:
+            return status
+    return "available"
+
+
+def generated_staff_username(copy_id: int) -> str:
+    """Deterministic FULL librarian username stamp for a copy."""
+    spot = _spec_bucket("s4b-staff", copy_id, len(FULL_LIBRARIAN_USERNAMES))
+    return FULL_LIBRARIAN_USERNAMES[spot]
 LOAN_LENGTH_DAYS = (7, 14, 21)
 RENEWAL_COUNTS = (0, 1, 2)
 ACTIVE_DUE_OFFSET_DAYS = (-40, 21)  # inclusive window (Decision 8)

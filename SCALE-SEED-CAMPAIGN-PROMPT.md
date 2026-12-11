@@ -513,7 +513,7 @@ numbers live here.
 - [x] PR-S2 Admin role + migration v4 + permission matrix
 - [x] PR-S3 Staff page (admin)
 - [x] PR-S4a Real book dataset
-- [ ] PR-S4b Wire the catalog
+- [x] PR-S4b Wire the catalog
 - [ ] PR-S5 Members, students, staff at scale
 - [ ] PR-S6 Circulation history at scale
 - [ ] PR-S7 Scale-proof Insights & recommendations (S7a/S7b if split)
@@ -819,3 +819,130 @@ numbers live here.
   comments) + check.py +99 -- mapping logic over the ~250 gate,
   reported honestly per the S4a brief; no app/seed behavior lines
   changed (app.py, seed.py, seed_data.py untouched).
+
+### PR-S4b
+
+- Branch: `scale-s4b-wire-catalog`, based on clean `origin/main`
+  (`88b29f7`, Merge PR #41).
+- Base verification (untouched tree): `python check.py` ->
+  237/237 passed, 0 failed, 302.7s.
+- PR: Wire the 10,000-book catalog into the full seed (number and
+  merge commit reported in the final answer to the lead, per the
+  standing no-direct-push-to-main rule).
+- Catalog wired: FULL `seed_database` loads `seed_books.jsonl` via
+  the S1 loader in file order -- canonical 40 first (ids 1-40,
+  titles/authors unchanged, isbn column = verified isbn13 for 38,
+  `CANON-16`/`CANON-17` for Bawden/Laudon exactly as stored), then
+  9,960 records in file order (isbn13, or the record's source
+  identifier where the source has none; no new book columns). DB
+  books 10,000 == JSONL lines (read independently in check.py);
+  102 categories. SMALL path is byte-exact as today (legacy
+  sequential ISBNs, 40 books) by design -- the S1 SMALL
+  determinism/count records stay green untouched.
+- Copies (exact): canonical 90 first (ids 1-90, statuses unchanged:
+  available 62 / on_loan 28, stamps NULL as today), then generated
+  copies appended: 22,952 generated + 90 = 23,042 total copies,
+  ratio 2.3042 copies/book. Generated statuses exactly: available
+  21,176 (92.26%), damaged 655 (2.85%), lost 461 (2.01%),
+  withdrawn 660 (2.88%); no on_loan/held on generated copies yet
+  (PR-S6 flips them). Lifecycle copies carry
+  `status_changed_on` = seed date and `status_changed_by` from the
+  25-name FULL staff set (`librarian`, `librarian02`..`librarian25`
+  -- stamp strings only; user rows land in PR-S5); available copies
+  NULL/NULL, mirroring canonical copies and the app's lifecycle
+  marking (`UPDATE copies SET status, status_changed_on,
+  status_changed_by = date('now'), current username` in app.py).
+- Decision D-S4b-1 (assignment mechanism): copy counts/statuses/
+  staff stamps are spec buckets -- SHA-256 of
+  `libdesk-s4b-<spec>:<SEED_RNG_SEED>:<id>` mod 100 (counts, over
+  COPY_COUNT_WEIGHTS 30/30/25/10/5), mod 1000 (statuses, over
+  COPY_LIFECYCLE_SHARES 3/2/3%), mod 25 (staff). Chosen over an RNG
+  stream or ordinal buckets because each row's assignment is
+  order-independent and check.py re-derives the exact totals from
+  the distribution tables alone (never calling the seed helpers).
+  Changing a spec string changes the pinned totals -- intended.
+- Decision D-S4b-2 (canonical stamps): canonical copies keep NULL
+  lifecycle stamps exactly as today (the canonical seed has no
+  damaged/lost/withdrawn copies to stamp); the app's lifecycle
+  stamp semantics are mirrored only on generated lifecycle copies.
+- Decision D-S4b-3 (indexes, migration v5): appended step 5 adds
+  `idx_books_category` ON books(category), `idx_books_author` ON
+  books(author), `idx_copies_status` ON copies(status),
+  `idx_copies_book_id_status` ON copies(book_id, status) -- in the
+  migration and in seed.py's fresh SCHEMA_SQL, IF NOT EXISTS in the
+  migration. Applied steps untouched; remaining Decision 10 indexes
+  (loans/holds/fines/users) are NOT here. The hand-built v3 fixture
+  in the migration test never had step 2's `idx_copies_book_id`, so
+  its migrated set is the fresh set minus that one index (stated in
+  the test); fresh SMALL and FULL seeds both expose exactly
+  {idx_books_category, idx_books_author, idx_copies_status,
+  idx_copies_book_id_status, idx_copies_book_id,
+  sqlite_autoindex_books_1, sqlite_autoindex_copies_1} for
+  books/copies, matching the migration result for the new four.
+- Decision D-S4b-4 (FULL warning): the D-S1-1 warning now states
+  precisely what is wired ("seed_books.jsonl catalog (10000 books)
+  and generated copies are wired (PR-S4b)") and what is not
+  ("members, users, generated loans/holds/fines remain
+  canonical-only until PR-S5/PR-S6"), still unconditional on
+  stderr; SMALL stays silent.
+- Decision D-S4b-5 (LIBDESK_DB CLI record): the pre-existing
+  "seed.py honors LIBDESK_DB" subprocess record expected SMALL
+  counts only because PR-S1 FULL was canonical-core-only. The CLI
+  default is FULL (Decision 2), so the record now removes any
+  inherited `LIBDESK_SEED_PROFILE`, expects books == JSONL lines,
+  and asserts the copies ratio band; the exact copies total is
+  pinned by the PR-S4b record.
+- Decision D-S4b-6 (source-id ISBNs vs book edit, sol-loop S4b-4
+  nit, declined here): 435 FULL books store a source identifier
+  (`GUT-`.../OL work key/`CANON-16`/`CANON-17`) in `isbn` per
+  Decision 3, and app.py's `isbn_shape_ok` rejects that shape, so
+  those books cannot be saved through `/catalog/<id>/edit` (or
+  round-tripped through CSV import) without changing the ISBN.
+  Storage is mandated by this PR's brief and app.py is out of
+  scope here; accepting an existing source-id shape on edit is a
+  follow-up (noted for PR-S8 docs / a later fix PR), not expanded
+  into S4b.
+- Decision D-S4b-7 (lifecycle rebuild vs v5 indexes, sol-loop
+  S4b-1 blocker, fixed): `_ensure_copy_lifecycle_statuses` rebuilds
+  `copies` after migrations run, which dropped the just-created
+  v5 copies indexes on legacy DBs (verified empirically; a second
+  ensure did not heal). The rebuild now recreates both copies
+  indexes, and `ensure_support_schema` re-asserts all four v5
+  indexes after the rebuild so already-stamped v5 DBs converge;
+  the migration record gained a legacy narrow-CHECK leg.
+- Measured numbers (Python 3.12.10, machine "Gab", this worktree):
+  base `check.py` 237/237 in 302.7s; after PR-S4b `check.py`
+  243/243 in 313.1s (6 new PR-S4b records; S1 profile-selection,
+  S2 migration, and LIBDESK_DB records updated in place). With
+  behavior files stashed (`seed.py`, `seed_data.py`, `support.py`)
+  and tests kept: 234/243, failing exactly the LIBDESK_DB record,
+  the updated S1-profile/S2-migration records, and the 6 PR-S4b
+  records -- so each new/updated record fails without this change.
+  FULL seed build: 2.26s inside check.py (2.16s standalone smoke;
+  budget 120s, target 60s). Catalog probes (check.py test client,
+  each <2s): title fragment `Computer Design` 0.02s (1 hit = SQL),
+  author fragment `Morris Mano` 0.02s (2 = SQL), category Computer
+  Science 0.01s (113 = SQL/file), deep page 667 0.05s (10 rows);
+  category pagination sizes [15x7, 8] over 8 pages == SQL id order,
+  no dup/missing. Curl against the live FULL server (port 5197):
+  /catalog 0.040s, author search 0.018s, title search 0.024s,
+  category 0.013s, page 667 0.055s, /catalog/10000 0.009s, all 200.
+  EXPLAIN QUERY PLAN: category_eq/author_eq USE COVERING INDEX
+  idx_books_category/idx_books_author, copies_status USES
+  idx_copies_status, copies book+status USES
+  idx_copies_book_id_status, catalog category join SEARCHES via
+  idx_books_category; title contains-LIKE is `SCAN books` (a
+  leading-% LIKE cannot use a btree index -- recorded honestly,
+  not claimed). Live probes (throwaway LIBDESK_DBs, ports
+  5197 FULL / 5198 SMALL, seeded via the documented CLI profiles):
+  FULL catalog 10000 of 10000 titles, deep page 667 (10 books),
+  category 113, author 2, title 1, book 10000 detail (4 available
+  copies A23039-A23042); SMALL catalog 40 of 40 titles; browser
+  console 0 errors on both. Screenshots:
+  `screenshots/upgrade/scale-s4b-before-catalog.png` (SMALL, 40
+  titles), `scale-s4b-after-catalog.png` (FULL, 10000 titles),
+  `scale-s4b-after-book-detail.png` (book 10000, last record).
+  Logic lines: 161 non-blank insertions (129 excluding comment-only
+  lines) across seed.py + seed_data.py + support.py -- under the
+  ~250 gate; check.py/screenshots/log exempt. (Counts after the
+  sol-loop round-1 fixes.)
