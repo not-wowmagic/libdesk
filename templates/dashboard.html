@@ -157,6 +157,11 @@
           </div>
           <div class="progress"><span style="width: {{ row.pct }}%"></span></div>
         </div>
+      {% else %}
+        <div class="mini-empty">
+          {{ icon("book") }}
+          <p>No copies catalogued yet.</p>
+        </div>
       {% endfor %}
     </section>
 
@@ -218,6 +223,13 @@
             <small>loans</small>
           </span>
         </li>
+      {% else %}
+        <li>
+          <div class="mini-empty">
+            {{ icon("book") }}
+            <p>No titles have been borrowed yet.</p>
+          </div>
+        </li>
       {% endfor %}
     </ol>
   </section>
@@ -240,6 +252,13 @@
               <em>{{ row.title }}</em>
             </p>
             <small>{{ (row.returned_on or row.borrowed_on)|datefmt }} · {{ row.accession_no }}</small>
+          </div>
+        </li>
+      {% else %}
+        <li>
+          <div class="mini-empty">
+            {{ icon("clock") }}
+            <p>No loan activity yet.</p>
           </div>
         </li>
       {% endfor %}

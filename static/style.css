@@ -634,6 +634,17 @@ main.content {
   flex: 1;
 }
 
+.btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.btn.primary:disabled:hover {
+  border-color: var(--navy);
+  background: var(--navy);
+  color: #fff;
+}
+
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -3443,6 +3454,10 @@ textarea::placeholder {
    Print
    -------------------------------------------------------------------------- */
 
+@page {
+  margin: 18mm 16mm;
+}
+
 @media print {
   body {
     background: #fff;
@@ -3453,6 +3468,7 @@ textarea::placeholder {
   .topbar,
   .app-footer,
   .toasts,
+  .page-actions,
   .print-hide {
     display: none !important;
   }

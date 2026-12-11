@@ -15,6 +15,10 @@
         <a class="btn primary" href="{{ url_for('circulation', copy=available_copy_id) }}">
           {{ icon("circulation") }} Issue a copy
         </a>
+      {% else %}
+        <button class="btn primary" type="button" disabled>
+          {{ icon("circulation") }} Issue a copy
+        </button>
       {% endif %}
       <a class="btn secondary" href="{{ url_for('catalog', edit=book.id) }}">{{ icon("edit") }} Edit in catalog</a>
     </div>
@@ -154,6 +158,15 @@
                 <a class="btn small secondary"
                    href="{{ url_for('circulation', copy=copy.id) }}">Issue</a>
               {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr>
+            <td colspan="5">
+              <div class="mini-empty">
+                {{ icon("book") }}
+                <p>No copies catalogued yet for this title.</p>
+              </div>
             </td>
           </tr>
         {% endfor %}
