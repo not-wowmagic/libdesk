@@ -42,6 +42,7 @@
       <div><dt>Open loans</dt><dd>{{ active_loans|length }}</dd></div>
       <div><dt>Lifetime loans</dt><dd>{{ totals.total_loans }}</dd></div>
       <div><dt>Titles read</dt><dd>{{ totals.books_read }}</dd></div>
+      <div><dt>Fines balance</dt><dd>{{ fines_balance|money_cents }}</dd></div>
     </dl>
   </section>
 
@@ -188,6 +189,57 @@
         <button class="btn primary" type="submit">{{ icon("plus") }} Create portal account</button>
       </div>
     </form>
+  {% endif %}
+</section>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>Fines</h2>
+      <p>Assessed on overdue returns (3 grace days free, capped at 10 days of the daily rate). Balance: {{ fines_balance|money_cents }}</p>
+    </div>
+    <span class="count-pill">{{ fines|length }}</span>
+  </header>
+  {% if fines %}
+    <div class="table-wrap">
+      <table class="data-table compact">
+        <thead><tr><th>Book</th><th>Copy</th><th>Due</th><th>Returned</th><th>Billable days</th><th>Assessed</th><th>Paid</th><th>Waived</th><th>Balance</th><th>Record</th></tr></thead>
+        <tbody>
+          {% for fine in fines %}
+            {% set bal = fine.assessed_cents - fine.paid_cents - fine.waived_cents %}
+            <tr>
+              <td>{{ fine.title }}</td>
+              <td class="mono">{{ fine.accession_no }}</td>
+              <td class="nowrap">{{ fine.due_on|datefmt }}</td>
+              <td class="nowrap">{{ fine.returned_on|datefmt }}</td>
+              <td>{{ fine.billable_days }}</td>
+              <td>{{ fine.assessed_cents|money_cents }}</td>
+              <td>{{ fine.paid_cents|money_cents }}</td>
+              <td>{{ fine.waived_cents|money_cents }}</td>
+              <td>{{ bal|money_cents }}</td>
+              <td>
+                {% if bal > 0 %}
+                  <form method="post" style="display:inline-flex;gap:.25rem">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input name="amount" inputmode="decimal" placeholder="Amount" style="width:6rem" required>
+                    <button class="btn small secondary" type="submit" formaction="{{ url_for('pay_fine', fine_id=fine.id) }}">Record payment</button>
+                    <button class="btn small secondary" type="submit" formaction="{{ url_for('waive_fine', fine_id=fine.id) }}">Waive</button>
+                  </form>
+                {% else %}
+                  <span class="badge green">Settled</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("check") }}
+      <h3>No fines</h3>
+      <p>No overdue return has been assessed for this member.</p>
+    </div>
   {% endif %}
 </section>
 

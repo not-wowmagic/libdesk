@@ -86,6 +86,32 @@ CREATE TABLE IF NOT EXISTS holds (
 CREATE INDEX IF NOT EXISTS idx_holds_book_id ON holds(book_id);
 CREATE INDEX IF NOT EXISTS idx_holds_member_id ON holds(member_id);
 CREATE INDEX IF NOT EXISTS idx_holds_copy_id ON holds(copy_id);
+
+-- Fines ledger (integer cents, starts empty, no retroactive fines).
+-- fines: one assessment per returned-overdue loan, rate snapshot at return.
+-- fine_transactions: payment/waiver entries; balance is derivable in SQL as
+-- assessed - SUM(payments) - SUM(waivers), so partial actions keep history
+-- instead of overwriting a balance column.
+CREATE TABLE IF NOT EXISTS fines (
+    id             INTEGER PRIMARY KEY,
+    loan_id        INTEGER NOT NULL UNIQUE REFERENCES loans(id) ON DELETE CASCADE,
+    member_id      INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    assessed_cents INTEGER NOT NULL CHECK (assessed_cents > 0),
+    rate_cents     INTEGER NOT NULL CHECK (rate_cents > 0),
+    billable_days  INTEGER NOT NULL CHECK (billable_days > 0),
+    assessed_on    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS fine_transactions (
+    id           INTEGER PRIMARY KEY,
+    fine_id      INTEGER NOT NULL REFERENCES fines(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL CHECK (kind IN ('payment', 'waiver')),
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_on   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fines_member ON fines(member_id);
+CREATE INDEX IF NOT EXISTS idx_fine_tx_fine ON fine_transactions(fine_id, kind);
 """
 
 # Canonical core schema: seed.py's SCHEMA_SQL with IF NOT EXISTS added.
@@ -387,8 +413,15 @@ def _run_migrations(conn: sqlite3.Connection) -> None:
 
 def _ensure_support_defaults(conn: sqlite3.Connection) -> None:
     # One by one, not executescript(): that would commit a caller-owned
-    # transaction (seed.py's stays open until its final commit).
-    for statement in SUPPORT_SCHEMA.split(";"):
+    # transaction (seed.py's stays open until its final commit). Comment
+    # lines are stripped first so a semicolon in a schema comment never
+    # splits a statement in half.
+    schema_sql = "\n".join(
+        line
+        for line in SUPPORT_SCHEMA.splitlines()
+        if not line.lstrip().startswith("--")
+    )
+    for statement in schema_sql.split(";"):
         if statement.strip():
             conn.execute(statement)
 

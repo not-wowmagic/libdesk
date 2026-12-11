@@ -40,7 +40,7 @@
     </div>
     <p class="stat-label">Loan period</p>
     <p class="stat-value">{{ library.default_loan_days }}d</p>
-    <p class="stat-foot">{{ library.fine_per_day|money }} per day after the due date</p>
+    <p class="stat-foot">{{ library.fine_per_day|money }} per day after 3 grace days, capped at 10 days</p>
   </article>
 </div>
 
@@ -183,6 +183,44 @@
       {{ icon("clock") }}
       <h3>No history yet</h3>
       <p>Your returned books will appear here.</p>
+    </div>
+  {% endif %}
+</section>
+
+<section class="table-card">
+  <header class="table-card-head">
+    <div>
+      <h2>My fines</h2>
+      <p>Fines assessed on overdue returns. Outstanding balance: {{ fines_balance|money_cents }}. Please settle at the circulation desk.</p>
+    </div>
+    <span class="count-pill">{{ fines|length }}</span>
+  </header>
+  {% if fines %}
+    <div class="table-wrap">
+      <table class="data-table compact">
+        <thead><tr><th>Book</th><th>Copy</th><th>Due</th><th>Returned</th><th>Billable days</th><th>Assessed</th><th>Paid</th><th>Waived</th><th>Balance</th></tr></thead>
+        <tbody>
+          {% for fine in fines %}
+            <tr>
+              <td>{{ fine.title }}</td>
+              <td class="mono">{{ fine.accession_no }}</td>
+              <td class="nowrap">{{ fine.due_on|datefmt }}</td>
+              <td class="nowrap">{{ fine.returned_on|datefmt }}</td>
+              <td>{{ fine.billable_days }}</td>
+              <td>{{ fine.assessed_cents|money_cents }}</td>
+              <td>{{ fine.paid_cents|money_cents }}</td>
+              <td>{{ fine.waived_cents|money_cents }}</td>
+              <td>{{ (fine.assessed_cents - fine.paid_cents - fine.waived_cents)|money_cents }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="empty-state">
+      {{ icon("check") }}
+      <h3>No fines</h3>
+      <p>You have no outstanding fines.</p>
     </div>
   {% endif %}
 </section>

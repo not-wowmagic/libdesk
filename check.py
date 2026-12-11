@@ -6255,6 +6255,349 @@ def main() -> int:
             )
 
         # ------------------------------------------------------------------
+        # Fines ledger: 3 grace days free, then fine_per_day, cap 10 days.
+        # Rate snapshot: seeded fine_per_day is 5.00 (500 cents).
+        # ------------------------------------------------------------------
+        fine_state: dict = {}
+        today = date.today()
+
+        def _return_case(days_late: int, member_id: int | None = None, exclude_member: int | None = None):
+            clause = "WHERE returned_on IS NULL"
+            params: list = []
+            if member_id is not None:
+                clause += " AND member_id = ?"
+                params.append(member_id)
+            if exclude_member is not None:
+                clause += " AND member_id <> ?"
+                params.append(exclude_member)
+            loan = conn.execute(
+                f"SELECT id, member_id FROM loans {clause} ORDER BY id LIMIT 1",
+                params,
+            ).fetchone()
+            if loan is None:
+                return None, ""
+            due_on = today - timedelta(days=days_late)
+            conn.execute(
+                "UPDATE loans SET due_on = ?, borrowed_on = ? WHERE id = ?",
+                (
+                    due_on.isoformat(),
+                    (due_on - timedelta(days=14)).isoformat(),
+                    loan["id"],
+                ),
+            )
+            page = csrf_post(
+                client, "/return",
+                {"loan_id": loan["id"], "member_id": loan["member_id"]},
+            )
+            return loan["id"], page.get_data(as_text=True)
+
+        def _fine(loan_id):
+            return conn.execute(
+                "SELECT * FROM fines WHERE loan_id = ?", (loan_id,)
+            ).fetchone()
+
+        def _tx_count(fine_id):
+            return conn.execute(
+                "SELECT COUNT(*) FROM fine_transactions WHERE fine_id = ?",
+                (fine_id,),
+            ).fetchone()[0]
+
+        def _fine_balance(fine_id):
+            row = conn.execute(
+                """
+                SELECT f.assessed_cents - COALESCE(SUM(t.amount_cents), 0) AS bal
+                FROM fines f
+                LEFT JOIN fine_transactions t ON t.fine_id = f.id
+                WHERE f.id = ? GROUP BY f.id
+                """,
+                (fine_id,),
+            ).fetchone()
+            return None if row is None else row["bal"]
+
+        def _csrf_for(member_id):
+            page = client.get(f"/members/{member_id}")
+            match = re.search(r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True))
+            return match.group(1) if match else ""
+
+        def test_fines_seeded_zero():
+            # Fresh seeded DB only: earlier merged records legitimately
+            # assess fines on this shared DB by returning overdue loans.
+            fresh_path = Path(temp_dir) / "fresh-fines.db"
+            seed.seed_database(fresh_path, verbose=False)
+            fresh = sqlite3.connect(fresh_path)
+            try:
+                count = fresh.execute(
+                    "SELECT COUNT(*) FROM fines"
+                ).fetchone()[0]
+            finally:
+                fresh.close()
+            return count == 0, f"fresh seeded fines={count} (no retroactive fines)"
+
+        def test_fine_grace_no_fine():
+            loan_id, text = _return_case(3, exclude_member=1)
+            ok = loan_id is not None and _fine(loan_id) is None and "Returned" in text
+            return ok, "due+3d -> no fine row"
+
+        def test_fine_plus4_one_day():
+            loan_id, text = _return_case(4, member_id=1)
+            fine = _fine(loan_id) if loan_id else None
+            fine_state["plus4"] = fine
+            ok = (
+                fine is not None
+                and fine["assessed_cents"] == 500
+                and fine["billable_days"] == 1
+                and fine["rate_cents"] == 500
+                and "Fine assessed: 5.00" in text
+            )
+            return ok, "due+4d -> 1 billable day x 5.00 = 500 cents"
+
+        def test_fine_rate_snapshot():
+            fine = fine_state.get("plus4")
+            conn.execute(
+                "UPDATE settings SET value = '99.00' WHERE key = 'fine_per_day'"
+            )
+            after = _fine(fine["loan_id"])
+            conn.execute(
+                "UPDATE settings SET value = '5.00' WHERE key = 'fine_per_day'"
+            )
+            ok = after is not None and after["assessed_cents"] == 500 and after["rate_cents"] == 500
+            # Corrupt stored rate must degrade to 0, never crash the return.
+            conn.execute(
+                "UPDATE settings SET value = 'nan' WHERE key = 'fine_per_day'"
+            )
+            nan_loan, nan_text = _return_case(0)
+            conn.execute(
+                "UPDATE settings SET value = '5.00' WHERE key = 'fine_per_day'"
+            )
+            ok = ok and nan_loan is not None and "Returned" in nan_text
+            conn.execute(
+                "UPDATE settings SET value = '1e1000000' WHERE key = 'fine_per_day'"
+            )
+            huge_loan, huge_text = _return_case(0)
+            conn.execute(
+                "UPDATE settings SET value = '5.00' WHERE key = 'fine_per_day'"
+            )
+            ok = ok and huge_loan is not None and "Returned" in huge_text
+            return ok, "rate 99.00/nan/1e1000000 after assessment; assessed stays 500c, returns survive"
+
+        def test_fine_cap40():
+            loan_id, _text = _return_case(40)
+            fine = _fine(loan_id) if loan_id else None
+            fine_state["cap"] = fine
+            ok = (
+                fine is not None
+                and fine["assessed_cents"] == 5000
+                and fine["billable_days"] == 37
+            )
+            return ok, "due+40d -> 37 billable days, capped at 10 x 500c = 5000c"
+
+        def test_fine_ontime_none():
+            loan_id, _text = _return_case(0)
+            ok = loan_id is not None and _fine(loan_id) is None
+            return ok, "on-time return -> no fine row"
+
+        def test_fine_renewed_then_late():
+            # Simulate a renewal already applied: stored due_on is extended,
+            # loan returned 5 days after that extended date.
+            loan_id, _text = _return_case(5)
+            fine = _fine(loan_id) if loan_id else None
+            ok = (
+                fine is not None
+                and fine["assessed_cents"] == 1000
+                and fine["billable_days"] == 2
+            )
+            return ok, "renewed due_on, returned due+5d -> 2 billable x 500c = 1000c"
+
+        def test_fine_partial_payment():
+            fine = fine_state["plus4"]
+            # Member SQL total before paying (earlier records may have
+            # assessed this member other fines in campaign order).
+            sql_before = conn.execute(
+                """
+                SELECT COALESCE(SUM(balance), 0) FROM (
+                    SELECT f.assessed_cents - COALESCE(SUM(t.amount_cents), 0) AS balance
+                    FROM fines f LEFT JOIN fine_transactions t ON t.fine_id = f.id
+                    WHERE f.member_id = ? GROUP BY f.id)
+                """,
+                (fine["member_id"],),
+            ).fetchone()[0]
+            token = _csrf_for(fine["member_id"])
+            page = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={"amount": "2.00", "csrf_token": token},
+                follow_redirects=True,
+            )
+            ok = (
+                page.status_code == 200
+                and _fine_balance(fine["id"]) == 300
+                and "Payment recorded: 2.00" in page.get_data(as_text=True)
+            )
+            # Second payment on the same fine: member total must not
+            # double-count the assessed amount across ledger rows.
+            page2 = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={"amount": "1.00", "csrf_token": token},
+                follow_redirects=True,
+            )
+            ok = ok and _fine_balance(fine["id"]) == 200 and "Balance now 2.00" in page2.get_data(as_text=True)
+            sql_balance = conn.execute(
+                """
+                SELECT COALESCE(SUM(balance), 0) FROM (
+                    SELECT f.assessed_cents - COALESCE(SUM(t.amount_cents), 0) AS balance
+                    FROM fines f LEFT JOIN fine_transactions t ON t.fine_id = f.id
+                    WHERE f.member_id = ? GROUP BY f.id)
+                """,
+                (fine["member_id"],),
+            ).fetchone()[0]
+            ok = ok and sql_balance == sql_before - 300
+            return ok, "paid 2.00 then 1.00 of 5.00 -> balance 200c (member SQL total agrees)"
+
+        def test_fine_overpay_refused():
+            fine = fine_state["plus4"]
+            before = _tx_count(fine["id"])
+            token = _csrf_for(fine["member_id"])
+            page = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={"amount": "99.00", "csrf_token": token},
+                follow_redirects=True,
+            )
+            ok = (
+                "refused" in page.get_data(as_text=True).lower()
+                and _tx_count(fine["id"]) == before
+                and _fine_balance(fine["id"]) == 200
+            )
+            for bad_amount in ("inf", "1e1000000"):
+                bad_page = client.post(
+                    f"/fines/{fine['id']}/pay",
+                    data={"amount": bad_amount, "csrf_token": token},
+                    follow_redirects=True,
+                )
+                ok = ok and (
+                    "refused" in bad_page.get_data(as_text=True).lower()
+                    and _tx_count(fine["id"]) == before
+                )
+            return ok, "overpay 99.00 and amounts inf/1e1000000 refused, no mutation, balance 200c"
+
+        def test_fine_waive_to_zero():
+            fine = fine_state["cap"]
+            token = _csrf_for(fine["member_id"])
+            page = client.post(
+                f"/fines/{fine['id']}/waive",
+                data={"amount": "50.00", "csrf_token": token},
+                follow_redirects=True,
+            )
+            ok = (
+                "Waiver recorded: 50.00" in page.get_data(as_text=True)
+                and _fine_balance(fine["id"]) == 0
+            )
+            return ok, "waived full 50.00 -> balance 0c"
+
+        def test_fine_pay_after_waive_refused():
+            fine = fine_state["cap"]
+            before = _tx_count(fine["id"])
+            # Settled fines render no form/token; the token is session-wide,
+            # so read it from the still-open plus4 fine's member page.
+            token = _csrf_for(fine_state["plus4"]["member_id"])
+            page = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={"amount": "1.00", "csrf_token": token},
+                follow_redirects=True,
+            )
+            ok = (
+                "refused" in page.get_data(as_text=True).lower()
+                and _tx_count(fine["id"]) == before
+                and _fine_balance(fine["id"]) == 0
+            )
+            return ok, "payment after full waiver refused, no mutation"
+
+        def test_fine_student_own_view():
+            # TESTING force-logs-in a librarian; real student auth needs it off.
+            app_module.app.config["TESTING"] = False
+            csrf_post(client, "/logout", {})
+            client.post(
+                "/login",
+                data={
+                    "username": "student",
+                    "password": "student123",
+                    "csrf_token": fetch_csrf_token(client, "/login"),
+                },
+                follow_redirects=True,
+            )
+            page = client.get("/my-loans")
+            text = page.get_data(as_text=True)
+            other = client.get("/members/2", follow_redirects=False)
+            ok = (
+                page.status_code == 200
+                and "My fines" in text
+                and "5.00" in text
+                and "2.00" in text
+                and other.status_code == 302
+            )
+            return ok, "student (member 1) sees own fine 5.00/balance 2.00; /members/2 refused"
+
+        def test_fine_student_mutation_refused():
+            fine = fine_state["plus4"]
+            before = _tx_count(fine["id"])
+            # Valid token: the global CSRF guard runs before auth, so a
+            # tokenless student POST would die 400 instead of reaching
+            # the librarian-only redirect asserted here.
+            page = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={
+                    "amount": "1.00",
+                    "csrf_token": fetch_csrf_token(client, "/my-loans"),
+                },
+                follow_redirects=False,
+            )
+            ok = page.status_code == 302 and _tx_count(fine["id"]) == before
+            return ok, "student payment refused (redirect), no mutation"
+
+        def test_fine_anon_redirect():
+            csrf_post(client, "/logout", {})
+            page = client.get("/my-loans", follow_redirects=False)
+            pay = client.post(
+                f"/fines/{fine_state['plus4']['id']}/pay",
+                data={
+                    "amount": "1.00",
+                    "csrf_token": fetch_csrf_token(client, "/login"),
+                },
+                follow_redirects=False,
+            )
+            ok = page.status_code == 302 and pay.status_code == 302
+            return ok, "anonymous redirected to login for view and payment"
+
+        def test_fine_tokenless_400():
+            fine = fine_state["plus4"]
+            client.post(
+                "/login",
+                data={
+                    "username": "librarian",
+                    "password": "library123",
+                    "csrf_token": fetch_csrf_token(client, "/login"),
+                },
+                follow_redirects=True,
+            )
+            _csrf_for(fine["member_id"])  # establish session token as real librarian
+            before = _tx_count(fine["id"])
+            page = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={"amount": "1.00"},
+                follow_redirects=False,
+            )
+            weird = client.post(
+                f"/fines/{fine['id']}/pay",
+                data={"amount": "1.00", "csrf_token": "éé-not-ascii"},
+                follow_redirects=False,
+            )
+            ok = (
+                page.status_code == 400
+                and weird.status_code == 400
+                and _tx_count(fine["id"]) == before
+            )
+            app_module.app.config["TESTING"] = True
+            return ok, "missing/non-ASCII CSRF token -> 400, no mutation"
+
+        # ------------------------------------------------------------------
         # Run the checks
         # ------------------------------------------------------------------
         # First request happens here, after PR #1's /__check_boom registration
@@ -6904,6 +7247,21 @@ def main() -> int:
         run_test("ready holder borrowing a different copy is refused", test_ready_elsewhere_borrow_refused)
         run_test("deleting a book removes its holds in the same transaction", test_delete_book_removes_holds)
         run_test("member delete refuses active holds, then clears hold history", test_delete_member_holds_lifecycle)
+        run_test("seeded database starts with zero fines", test_fines_seeded_zero)
+        run_test("fine: due+3d grace has no fine", test_fine_grace_no_fine)
+        run_test("fine: due+4d assesses exactly 1 day x rate", test_fine_plus4_one_day)
+        run_test("fine: rate snapshot survives settings change", test_fine_rate_snapshot)
+        run_test("fine: due+40d caps at 10 x rate", test_fine_cap40)
+        run_test("fine: on-time return has no fine", test_fine_ontime_none)
+        run_test("fine: renewed-then-late uses extended due_on", test_fine_renewed_then_late)
+        run_test("fine: partial payment reduces balance", test_fine_partial_payment)
+        run_test("fine: overpayment refused with no mutation", test_fine_overpay_refused)
+        run_test("fine: waiver to zero balance", test_fine_waive_to_zero)
+        run_test("fine: pay after full waiver refused", test_fine_pay_after_waive_refused)
+        run_test("fine: student sees only own fines", test_fine_student_own_view)
+        run_test("fine: student mutation refused", test_fine_student_mutation_refused)
+        run_test("fine: anonymous redirected to login", test_fine_anon_redirect)
+        run_test("fine: tokenless payment is 400", test_fine_tokenless_400)
 
         conn.close()
 
