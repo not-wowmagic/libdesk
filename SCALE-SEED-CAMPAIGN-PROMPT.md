@@ -1660,9 +1660,15 @@ numbers live here.
 - Base verification (untouched tree at `20bc53e`): `python check.py` ->
   270/270 passed, 0 failed (per PR-S8a's frozen-tree run, 412.8s;
   re-derived numbers below were measured fresh on this tree).
-- PR: reported in the final answer to the lead, per the standing
-  no-direct-push-to-main rule. Title: "Document library-scale seeding
-  and add the full-scale CI gate".
+- PR: [#48 Document library-scale seeding and add the full-scale CI
+  gate](https://github.com/not-wowmagic/libdesk/pull/48)
+  (sol-loop: 1 round, session-default model, NO override, APPROVE;
+  six nits S1-S6 fixed doc/test-only). Title as filed. Note: the
+  original push of this branch was refused for lack of the OAuth
+  `workflow` scope (the commit touches ci.yml); the lead pushed
+  `6f69f58` with a one-time workflow-scoped token. Merge commit:
+  reported in the final answer to the lead, per the standing
+  no-direct-push-to-main rule.
 - Decision D-S8-1 (check.py FULL consolidation, Decision 11): two new
   records only; no existing assertion weakened or removed. The
   end-state record runs on the pristine S6 FULL build (seed day
