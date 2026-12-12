@@ -17,9 +17,14 @@ way they are seeded or shown on the login page):
 |---|---|---|
 | Librarian | `librarian` | `library123` |
 | Student | `student` | `student123` |
+| Admin (FULL dev seed only) | `admin` | `admin12345` |
 
 The student account is linked to member **M01 · Alicia Ramos**. Accounts are
-stored locally in `libdesk.db`.
+stored locally in `libdesk.db`. The flagship `admin` account exists only in
+the FULL dev seed (see [Seed profiles and scale](#seed-profiles-and-scale)):
+the SMALL dev seed and app auto-seed create no admin, and the login demo box
+shows the Administrator row only when that account actually exists. Roles are
+ordered `student < librarian < admin`; "staff" means librarian or admin.
 
 In non-dev mode a fresh database gets **no** demo accounts. Create the first
 real admin from the environment instead (names only — never commit
@@ -79,6 +84,119 @@ python check.py
 
 `check.py` builds a temporary database, so it never changes the demo data.
 
+## Seed profiles and scale
+
+`python seed.py` takes a profile from `LIBDESK_SEED_PROFILE=small|full`. When
+the variable is unset the CLI defaults to **FULL**; an empty value counts as
+unset, and an unknown value is an error. Three callers always use SMALL
+explicitly: the app's auto-seed on a missing database, the Vercel entrypoint
+(`api/index.py`), and the bulk sections of `check.py`. Programmatic callers
+pass a `SeedScale` to `seed_database(...)` explicitly.
+
+| | SMALL (default for app/check/Vercel) | FULL (CLI default, dev demo at library scale) |
+|---|---|---|
+| Books | 40 canonical | 10,000 = 40 canonical + 9,611 Open Library + 349 Project Gutenberg |
+| Categories | — | 102 (min 30, General Knowledge & Miscellany; max 113, Computer Science = 1.13%) |
+| Real ISBN-13 | legacy sequential | 9,565 (95.65%); 8 anonymous authors (0.08%) |
+| Copies | 90 | 23,042 = 90 canonical + 22,952 generated (available 17,148 / on_loan 4,028 / held 90 / damaged 655 / lost 461 / withdrawn 660) |
+| Members | 25 (member 1 = Alicia Ramos) | 1,500 |
+| Users (dev only) | 2 (1 student + 1 librarian) | 1,528 = 1,500 student + 25 librarian + 3 admin |
+| Loans | 40 (28 active / 12 returned) | 16,040 = 40 canonical + 12,000 returned + 4,000 active (2,559 overdue-active: 2,547 generated + 12 canonical) |
+| Holds | 0 | 900 (queued 270 / ready 90 / fulfilled 270 / expired 135 / cancelled 135) |
+| Fines | 0 (starts empty) | 1,453 seeded demo-history fines (assessed 3,903,000c; paid 1,952,450c; waived 844,948c; balance 1,105,602c) |
+| Build time | ~1.5s | ~5.9s (5.68s measured standalone, Python 3.12.10, machine "Gab"; budget ≤120s) |
+
+### Real-book provenance
+
+Every FULL book record is a real published book fetched at dataset-build time
+from Open Library or Project Gutenberg — never an invented title and never an
+entry from memory alone. Sources actually used: Open Library `search.json`
+(`?subject=` / `?q=`) and `subjects/<term>.json`, and Project Gutenberg's
+bulk catalog at its current successor
+`https://gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz` (the legacy
+`pg_catalog.csv` feed paths now return 404), with download counts enriched
+from bounded Gutendex popular pages only. Retrieval date: 2026-12-11 (full
+query templates, per-category counts, and outcomes in
+`seed_books.provenance.json`). The committed `seed_books.jsonl` is the
+canonical seed input; rerunning `scripts/fetch_seed_books.py` may drift as
+both catalogs change daily. Funnel: mapped pool 82,982; unmapped excluded
+1,048; dedupe dropped 2,473 work-key duplicates + 27 canonical duplicates;
+exclusions — Open Library language 816 / no language evidence 5,930 / missing
+author 295, Gutenberg non-text 1,251 / language 15,408 / periodical-only
+3,586. Zero categories were merged: deeper paging lifted every category to
+at least 25 books. Canonical ISBNs: 38/40 verified real ISBN-13s via Open
+Library; #16 Bawden and #17 Laudon are `null` with `CANON-16`/`CANON-17`
+source IDs (no Open Library match). Where a source has no ISBN, the book's
+`isbn` column stores its source identifier (`GUT-<id>`, an Open Library work
+key, or `CANON-<nn>`) — never a fabricated checksum-valid ISBN. No
+descriptions, covers, or other expressive metadata were copied, only
+bibliographic facts. `check.py` validates the committed JSONL and manifest
+offline; CI never touches the network.
+
+Known consequence: those 435 source-identifier `isbn` values (e.g.
+`GUT-68711`, `CANON-16`) do not have ISBN-10/13 shape, so the book-edit form
+rejects saving such a book with its ISBN unchanged ("ISBN must be a valid
+ISBN-10 or ISBN-13") — editing its title/author requires also entering a
+real ISBN, and CSV import has the same rule. Books themselves display and
+circulate normally.
+
+### Account patterns (FULL dev seed)
+
+Dev-mode seeding only (`LIBDESK_DEV=1` is the only switch): `student` /
+`student123` (member 1), `student0002`…`student1500` / `student123`
+(zero-padded by member id, one per member), `librarian` / `library123` plus
+`librarian02`…`librarian25` / `library123`, and `admin` / `admin12345` plus
+`admin02`, `admin03` / `admin12345`. Passwords are cohort-shared by design;
+the seeder computes each cohort's PBKDF2 hash once and reuses the hash string
+for the cohort (hash-once rule). This applies only to dev-seeded demo
+cohorts — accounts created through the UI always get a fresh full-cost hash,
+as does the env bootstrap below. A non-dev FULL seed creates catalog,
+copies, and members but **zero dev-cohort user rows** (the env bootstrap
+below may still create its one admin).
+
+### Bootstrap admin (first real account)
+
+On a fresh production database the env bootstrap is the break-glass path: it
+fires iff **zero admins** exist (regardless of librarians) **and**
+`LIBDESK_BOOTSTRAP_PASSWORD` is set to at least 8 characters. It creates
+exactly one `admin` using `LIBDESK_BOOTSTRAP_USERNAME` (default `librarian`)
+and `LIBDESK_BOOTSTRAP_DISPLAY_NAME` (default `Librarian`). If that username
+is already taken by any account, it creates nothing. Once any admin exists
+the bootstrap is a no-op and never overwrites a password. Migration v4
+promotes nobody automatically. Unset `LIBDESK_BOOTSTRAP_PASSWORD` after the
+first admin sign-in. A trusted operator with env/shell access is the intended
+break-glass path for pre-admin databases.
+
+### Seeded vs lazy
+
+Seeded in FULL dev: the real catalog plus synthetic demo copies, loans,
+holds, and patched fine history — demo data, not real circulation. NOT
+seeded: notifications (generated lazily on demand, verified against a
+generated member in `check.py`) and announcements (empty by design). Fines
+start empty and are never retroactive on real/non-seed databases or on SMALL;
+only the fresh FULL rebuild writes demo fine history.
+
+### Roles and the admin upgrade
+
+`student < librarian < admin`; staff = librarian|admin, and no librarian
+capability was removed. Only admins may use `/staff` (staff-account
+management); librarians and students are refused, and every staff-management
+action writes an `audit_events` row. Existing v3 databases migrate in place
+to v4: rows, password hashes, settings, fines, holds, notifications,
+announcements, and audit history are byte-identical after migration, nobody
+is auto-promoted, and old librarian logins keep working.
+
+### Indexes at scale
+
+`books(category)`, `books(author)`, `copies(status)`,
+`copies(book_id, status)`, `loans(returned_on, due_on)`,
+`loans(member_id, returned_on)`, `holds(book_id, status)`,
+`holds(member_id, status)`, `fines(member_id)`, and `users(role)` exist in
+both fresh seeds and migrated databases. Title contains-search is still a
+leading-`%` LIKE over `books` — a full scan by construction, honestly
+measured at ~0.02–0.05s at FULL scale; category/author equality and the
+copy/loan/hold hot filters are the indexed paths.
+
 ## Environment variables
 
 Copy the names from `.env.example` into your shell or a local `.env.local`
@@ -90,6 +208,7 @@ file. Never commit real secret values.
 | `LIBDESK_DEV` | No | `1` allows local demo startup without `LIBDESK_SECRET` (an ephemeral per-process key is generated). Never set in production. |
 | `LIBDESK_SECURE_COOKIE` | No | `1` adds the `Secure` flag to the session cookie; set it whenever serving over HTTPS. Off by default so local http works. |
 | `LIBDESK_DB` | No | SQLite path override. Defaults to `libdesk.db`; Vercel uses `/tmp/libdesk.db`. |
+| `LIBDESK_SEED_PROFILE` | No | `small` or `full` seed profile for `seed.py`. Unset/empty means `full` for the CLI; the app auto-seed, Vercel entrypoint, and `check.py` bulk sections always use `small`. |
 | `LIBDESK_TESTING` | No | Lets `check.py` import the app without a secret. Test seam only (see `check.py`). |
 | `PORT` | No | Local dev port. Defaults to 5050. |
 
@@ -166,8 +285,8 @@ it nightly under systemd.
 
 **Restore (tested procedure).** Stop the service, copy a verified backup
 over the live `LIBDESK_DB` path, start the service, and confirm sign-in
-and the seed counts (books 40, copies 90, members 25, loans 40 on a
-seeded database). This exact round-trip — seed a throwaway database,
+and the seed counts (SMALL: books 40, copies 90, members 25, loans 40;
+FULL: books 10,000, copies 23,042, members 1,500, loans 16,040). This exact round-trip — seed a throwaway database,
 insert a sentinel row, back it up, open the restored copy, and check the
 counts plus sentinel — is automated in `check.py`
 ("backup round-trip preserves seed counts and a sentinel row").
@@ -210,7 +329,7 @@ The four required tables are unchanged:
 
 ```sql
 books(id, title, author, isbn, category)
-copies(id, book_id, accession_no, status)   -- available | on_loan
+copies(id, book_id, accession_no, status)   -- available | on_loan | held | damaged | lost | withdrawn
 members(id, name, course, year_level)
 loans(id, copy_id, member_id, borrowed_on, due_on, returned_on)
 ```
@@ -226,14 +345,12 @@ Foreign keys are enabled on every connection. A partial unique index prevents
 two active loans on the same physical copy. Loan dates are relative to the day
 `seed.py` runs.
 
-A fresh seed creates:
-
-- 40 books
-- 90 copies
-- 25 members
-- 40 loan records: 28 active (16 current, 12 overdue) and 12 returned
-
-Re-running `python seed.py` always deletes and rebuilds `libdesk.db`.
+A fresh SMALL seed creates 40 books, 90 copies, 25 members, and 40 loan
+records (28 active, 12 of them overdue, and 12 returned); a fresh FULL seed
+creates the library-scale dataset in the
+[scale table above](#seed-profiles-and-scale). Re-running `python seed.py`
+always deletes and rebuilds `libdesk.db` (backing up any existing database
+beside itself first).
 
 ## Where the math and SQL run
 
@@ -246,7 +363,7 @@ The math is not a separate tour. Each concept lives in a feature:
 | Relations and zero-one matrix | **Insights → Borrowing relation** grid |
 | Reflexive / symmetric / transitive | **Insights → Reader connections**, with the live counterexample |
 | Functions, domain, range, injectivity | `copy_to_book` and `member_to_active_loans` in `libdesk_math.py`; verified by `check.py` |
-| Product rule | **Insights → Loan state space**: 90 copies × 3 loan lengths = 270 |
+| Product rule | **Insights → Loan state space**: copies × 3 loan lengths (90 × 3 = 270 products on the SMALL seed; a labelled scoped slice at FULL scale) |
 | Demand vs supply | **Insights → Demand vs free copies**, and the zero-availability report |
 | Warshall transitive closure | **Insights → Author network** |
 | SQL reports | **Reports**; each report shows its exact query behind “View SQL query” |
@@ -263,7 +380,7 @@ libdesk_math.py           math functions used by the app
 reports.py                exact SQL strings for the Reports screen
 support.py                support tables, defaults, demo accounts
 seed.py                   deterministic database rebuild
-check.py                  28 acceptance checks (temporary database)
+check.py                  acceptance battery incl. the FULL-scale gate (temporary databases)
 templates/
   base.html               app shell, sidebar, top bar, toasts
   login.html              split login screen
@@ -304,7 +421,9 @@ demo-script.md            2-minute walkthrough
 
 ## Acceptance checks
 
-`python check.py` covers 70 checks:
+`python check.py` covers 272 records (SMALL bulk sections plus the
+FULL-scale sections from PR-S4b through PR-S8, which reuse shared
+full-profile builds):
 
 - seed counts and the 12-overdue state
 - set difference equals the SQL count of available copies
@@ -329,6 +448,8 @@ demo-script.md            2-minute walkthrough
 - `wsgi.application` is the Flask app, with loopback/port defaults from the env
 - a backup round-trip preserves the seed counts and a sentinel row, refuses in-repo destinations, and never overwrites
 - `seed.py` honors the `LIBDESK_DB` target path
+- at FULL scale: JSONL/database agreement, category bounds, real-ISBN share, copy/member/user/loan/hold/fine counts recomputed independently, the seed-invariant battery as SQL (one active loan per copy, ≤5 active per member, no duplicate active title, copy-status consistency, renewal arithmetic, fine arithmetic, exactly one student login per member), and consolidated hot-page timings within budget (catalog/members/circulation/dashboard/member detail <2s, Insights <3s, full seed ≤120s)
+- `scripts/full_seed_smoke.py` (the CI full-seed smoke) builds the FULL dev seed offline and asserts the headline counts plus one sampled cohort password per role
 
 ## Demo
 
