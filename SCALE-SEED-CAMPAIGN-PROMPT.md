@@ -1562,7 +1562,7 @@ numbers live here.
   and the dashboard is the staff entry point, so this is a gate
   input, not documentation. Authorized by that end state and logged
   here; PR-S8 (docs + gate) follows unchanged.
-- PR: PR-LINK-PLACEHOLDER
+- PR: [#47 Speed up the full-scale staff dashboard](https://github.com/not-wowmagic/libdesk/pull/47)
   (sol-loop: 1 round, session-default model, no override, APPROVE;
   nits S1/S3 declined with reasons, S2 applied as a test-only plan
   assertion -- see D-S8a-2). Merge commit: reported in the final
