@@ -15578,6 +15578,282 @@ def main() -> int:
             "PR-S8a popular-books plan: one loans pass, indexed lookup",
             test_s8a_full_popular_plan,
         )
+
+        # ------------------------------------------------------------------
+        # PR-S8 (Decision 11): consolidated FULL end-state gate. Every
+        # expectation below is recomputed HERE from the committed
+        # seed_books.jsonl, the seed_data distribution/spec tables, the
+        # settings row, and the app constants -- never copied from the
+        # generator's internals (the S4b bucket helper is re-derived
+        # above, not called through seed functions). SMALL keeps its
+        # expectation table (seed_data.SMALL.expected_counts, asserted
+        # at the top of this file) and never enters this section.
+        # ------------------------------------------------------------------
+        def test_s8_full_end_state():
+            import json as _json
+            from collections import Counter as _Counter
+            from decimal import Decimal as _Decimal
+
+            conn_f = _s6_setup()["conn"]  # pristine build, seed day fixed
+            full = seed_data.FULL
+            small = seed_data.SMALL
+            records = [
+                _json.loads(line)
+                for line in (
+                    Path(__file__).resolve().parent / "seed_books.jsonl"
+                ).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            file_categories = _Counter(r["category"] for r in records)
+            real_isbn = 0
+            for rec in records:
+                if rec.get("isbn13") is not None:
+                    try:
+                        seed_data.normalize_isbn13(rec["isbn13"])
+                        real_isbn += 1
+                    except seed_data.SeedBookError:
+                        pass
+            anonymous = sum(
+                1 for r in records
+                if r["author"].strip().lower() == "anonymous")
+            db_books = conn_f.execute(
+                "SELECT COUNT(*) FROM books").fetchone()[0]
+            db_book_rows = [tuple(r) for r in conn_f.execute(
+                "SELECT id, title, author, isbn, category FROM books "
+                "ORDER BY id")]
+            file_book_rows = [
+                (i, r["title"], r["author"],
+                 r["isbn13"] if r["isbn13"] is not None else r["source_id"],
+                 r["category"])
+                for i, r in enumerate(records, start=1)
+            ]
+            source_counts = _Counter(r["source"] for r in records)
+            min_cat = min(file_categories.items(), key=lambda kv: kv[1])
+            max_cat = max(file_categories.items(), key=lambda kv: kv[1])
+            expected_gen, exp_preflip = _s4b_expected_generated()
+            copy_status = dict(conn_f.execute(
+                "SELECT status, COUNT(*) FROM copies GROUP BY status"
+            ).fetchall())
+            # Canonical available copies from the SMALL spec (90 copies,
+            # 28 on loan), never read back from the DB under test.
+            canon_available = (
+                small.copies_target - small.canonical_active_loans)
+            expected_copies = dict(exp_preflip)
+            expected_copies["available"] = (
+                exp_preflip["available"] - full.generated_active_loans
+                - seed_data.HOLD_STATUS_MIX["ready"] + canon_available)
+            expected_copies["on_loan"] = (
+                full.generated_active_loans + small.canonical_active_loans)
+            expected_copies["held"] = seed_data.HOLD_STATUS_MIX["ready"]
+            copies_total = conn_f.execute(
+                "SELECT COUNT(*) FROM copies").fetchone()[0]
+            members_total = conn_f.execute(
+                "SELECT COUNT(*) FROM members").fetchone()[0]
+            member1 = conn_f.execute(
+                "SELECT name FROM members WHERE id = 1").fetchone()[0]
+            role_counts = dict(conn_f.execute(
+                "SELECT role, COUNT(*) FROM users GROUP BY role").fetchall())
+            split = dict(conn_f.execute(
+                "SELECT (member_id > 25) || ':' || "
+                "(returned_on IS NULL), COUNT(*) FROM loans "
+                "GROUP BY 1").fetchall())
+            gen_overdue = conn_f.execute(
+                "SELECT COUNT(*) FROM loans WHERE member_id > 25 "
+                "AND returned_on IS NULL AND due_on < ?",
+                (_S6_SEED_DAY,)).fetchone()[0]
+            total_overdue = conn_f.execute(
+                "SELECT COUNT(*) FROM loans WHERE returned_on IS NULL "
+                "AND due_on < ?", (_S6_SEED_DAY,)).fetchone()[0]
+            hold_mix = dict(conn_f.execute(
+                "SELECT status, COUNT(*) FROM holds GROUP BY status"
+            ).fetchall())
+            raw_rate = conn_f.execute(
+                "SELECT value FROM settings WHERE key = 'fine_per_day'"
+            ).fetchone()[0]
+            rate_cents = int((_Decimal(raw_rate) * 100).to_integral_value())
+            grace = app_module.FINE_GRACE_DAYS
+            expected_fines = conn_f.execute(
+                "SELECT COUNT(*) FROM loans WHERE member_id > 25 "
+                "AND returned_on IS NOT NULL AND "
+                "CAST(julianday(returned_on) - julianday(due_on) "
+                "AS INTEGER) > ?", (grace,)).fetchone()[0]
+            expected_assessed = conn_f.execute(
+                "SELECT COALESCE(SUM("
+                "(CAST(julianday(returned_on) - julianday(due_on) "
+                "AS INTEGER) - ?) * ?), 0) FROM loans "
+                "WHERE member_id > 25 AND returned_on IS NOT NULL AND "
+                "CAST(julianday(returned_on) - julianday(due_on) "
+                "AS INTEGER) > ?", (grace, rate_cents, grace)).fetchone()[0]
+            fine_totals = conn_f.execute(
+                "SELECT COUNT(*), COALESCE(SUM(assessed_cents), 0) "
+                "FROM fines").fetchone()
+            tx_kinds = dict(conn_f.execute(
+                "SELECT kind, COALESCE(SUM(amount_cents), 0) "
+                "FROM fine_transactions GROUP BY kind").fetchall())
+            _ext = seed_data.LOAN_RENEWAL_EXTENSION_DAYS
+            invariants = {
+                "one_active_per_copy": (
+                    "SELECT COUNT(*) FROM (SELECT copy_id FROM loans "
+                    "WHERE returned_on IS NULL GROUP BY copy_id "
+                    "HAVING COUNT(*) > 1)"),
+                "max5_active_per_member": (
+                    "SELECT COUNT(*) FROM (SELECT member_id FROM loans "
+                    "WHERE returned_on IS NULL GROUP BY member_id "
+                    f"HAVING COUNT(*) > {seed_data.MAX_ACTIVE_LOANS_PER_MEMBER})"),
+                "no_dup_active_title_per_member": (
+                    "SELECT COUNT(*) FROM (SELECT l.member_id, c.book_id "
+                    "FROM loans l JOIN copies c ON c.id = l.copy_id "
+                    "WHERE l.returned_on IS NULL "
+                    "GROUP BY l.member_id, c.book_id HAVING COUNT(*) > 1)"),
+                "generated_onloan_iff_active": (
+                    "SELECT COUNT(*) FROM copies c WHERE c.id > 90 AND ("
+                    "(c.status = 'on_loan' AND NOT EXISTS (SELECT 1 FROM "
+                    "loans l WHERE l.copy_id = c.id AND l.returned_on IS NULL)) "
+                    "OR (c.status <> 'on_loan' AND EXISTS (SELECT 1 FROM "
+                    "loans l WHERE l.copy_id = c.id "
+                    "AND l.returned_on IS NULL)))"),
+                "generated_held_iff_ready": (
+                    "SELECT COUNT(*) FROM copies c WHERE c.id > 90 AND ("
+                    "(c.status = 'held' AND NOT EXISTS (SELECT 1 FROM "
+                    "holds h WHERE h.copy_id = c.id AND h.status = 'ready')) "
+                    "OR (c.status <> 'held' AND EXISTS (SELECT 1 FROM "
+                    "holds h WHERE h.copy_id = c.id "
+                    "AND h.status = 'ready')))"),
+                "generated_loan_dates_ordered": (
+                    "SELECT COUNT(*) FROM loans WHERE member_id > 25 AND "
+                    "(due_on <= borrowed_on OR (returned_on IS NOT NULL "
+                    "AND returned_on <= borrowed_on))"),
+                "generated_renewal_arithmetic": (
+                    "SELECT COUNT(*) FROM loans WHERE member_id > 25 AND "
+                    "(renewal_count NOT BETWEEN 0 AND 2 OR "
+                    "CAST(julianday(due_on) - julianday(borrowed_on) "
+                    f"AS INTEGER) - {_ext} * renewal_count "
+                    "NOT IN (7, 14, 21))"),
+                "fine_only_on_returned_overdue": (
+                    "SELECT COUNT(*) FROM fines f JOIN loans l "
+                    "ON l.id = f.loan_id WHERE l.returned_on IS NULL "
+                    "OR CAST(julianday(l.returned_on) - julianday(l.due_on) "
+                    f"AS INTEGER) <= {grace}"),
+                "fine_assessed_eq_billable_x_rate": (
+                    "SELECT COUNT(*) FROM fines f JOIN loans l "
+                    "ON l.id = f.loan_id WHERE f.billable_days != "
+                    "CAST(julianday(l.returned_on) - julianday(l.due_on) "
+                    f"AS INTEGER) - {grace} OR f.assessed_cents != "
+                    "f.billable_days * f.rate_cents"),
+                "fine_pay_waive_within_assessed": (
+                    "SELECT COUNT(*) FROM (SELECT f.id FROM fines f "
+                    "LEFT JOIN fine_transactions t ON t.fine_id = f.id "
+                    "GROUP BY f.id HAVING COALESCE(SUM(t.amount_cents), 0) "
+                    "> f.assessed_cents)"),
+                "exactly_one_student_per_member": (
+                    "SELECT COUNT(*) FROM members m WHERE "
+                    "(SELECT COUNT(*) FROM users u WHERE "
+                    "u.member_id = m.id AND u.role = 'student') != 1"),
+                "staff_member_id_null": (
+                    "SELECT COUNT(*) FROM users WHERE "
+                    "role IN ('librarian', 'admin') "
+                    "AND member_id IS NOT NULL"),
+                "usernames_unique_nocase": (
+                    "SELECT COUNT(*) FROM (SELECT username FROM users "
+                    "GROUP BY username COLLATE NOCASE "
+                    "HAVING COUNT(*) > 1)"),
+                "roles_subset": (
+                    "SELECT COUNT(*) FROM users WHERE role NOT IN "
+                    "('student', 'librarian', 'admin')"),
+            }
+            invariant_results = {
+                name: conn_f.execute(sql).fetchone()[0]
+                for name, sql in invariants.items()
+            }
+            ok = (
+                db_books == len(records) == full.books_target
+                and db_book_rows == file_book_rows
+                and len(file_categories) >= 90
+                and min_cat[1] >= 25
+                and max_cat[1] / len(records) <= 0.08
+                and real_isbn / len(records) >= 0.60
+                and anonymous / len(records) <= 0.02
+                and copies_total == 90 + expected_gen
+                and copy_status == expected_copies
+                and members_total == full.members
+                and member1 == "Alicia Ramos"
+                and role_counts == {
+                    "student": full.student_users,
+                    "librarian": full.librarian_users,
+                    "admin": full.admin_users,
+                }
+                and split.get("0:1") == small.canonical_active_loans
+                and split.get("0:0") == small.canonical_returned_loans
+                and split.get("1:1") == full.generated_active_loans
+                and split.get("1:0") == full.generated_returned_loans
+                and total_overdue == gen_overdue + small.canonical_overdue_loans
+                and hold_mix == seed_data.HOLD_STATUS_MIX
+                and fine_totals[0] == expected_fines
+                and fine_totals[1] == expected_assessed
+                and tx_kinds.get("payment", 0) + tx_kinds.get("waiver", 0)
+                <= fine_totals[1]
+                and not any(invariant_results.values())
+            )
+            return ok, (
+                f"books={db_books}==jsonl={len(records)} sources={dict(source_counts)} "
+                f"cats={len(file_categories)} min={min_cat} max={max_cat} "
+                f"({max_cat[1] / len(records):.2%}) real_isbn={real_isbn} "
+                f"({real_isbn / len(records):.2%}) anonymous={anonymous} | "
+                f"copies={copies_total} (90+{expected_gen}) {copy_status} | "
+                f"members={members_total} m1={member1} users={role_counts} | "
+                f"loans split={split} overdue_active={total_overdue} "
+                f"(gen {gen_overdue}+canon {small.canonical_overdue_loans}) | "
+                f"holds={hold_mix} | fines={fine_totals[0]} assessed={fine_totals[1]}c "
+                f"(recomputed={expected_assessed}c rate={rate_cents}c) "
+                f"pay={tx_kinds.get('payment', 0)}c waive={tx_kinds.get('waiver', 0)}c | "
+                f"invariants({len(invariant_results)})={invariant_results}"
+            )
+
+        def test_s8_full_timings_consolidated():
+            import time as _time
+
+            live = _s6_live_setup()
+            budgets = {
+                "catalog_search": ("/catalog?q=Computer", 2.0),
+                "catalog_deep": ("/catalog?page=667", 2.0),
+                "members_page": ("/members", 2.0),
+                "members_deep": ("/members?page=100", 2.0),
+                "circulation_overdue": ("/circulation?status=overdue", 2.0),
+                "insights": ("/insights", 3.0),
+                "member_detail": ("/members/26", 2.0),
+                "dashboard": ("/", 2.0),
+            }
+            c, saved = _s6_login_client()
+            try:
+                measured, statuses = {}, {}
+                for label, (path, _budget) in budgets.items():
+                    started = _time.perf_counter()
+                    resp = c.get(path)
+                    measured[label] = _time.perf_counter() - started
+                    statuses[label] = resp.status_code
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            ok = (
+                all(status == 200 for status in statuses.values())
+                and all(measured[label] < budget
+                        for label, (_p, budget) in budgets.items())
+                and live["secs"] <= 120
+            )
+            table = "; ".join(
+                f"{label}={measured[label]:.3f}s/<{budgets[label][1]:g}s "
+                f"(HTTP {statuses[label]})" for label in budgets)
+            return ok, (
+                f"FULL seed={live['secs']:.2f}s/<=120s | {table}"
+            )
+
+        run_test(
+            "PR-S8 FULL end-state: JSONL/distribution recomputation + invariant battery",
+            test_s8_full_end_state,
+        )
+        run_test(
+            "PR-S8 FULL timings consolidated: all hot pages within budget",
+            test_s8_full_timings_consolidated,
+        )
         if _s7b_small:
             _s7b_small["conn"].close()
         if _s6live:

@@ -520,7 +520,7 @@ numbers live here.
       Insights landed; S7b member detail/recommendations landed)
 - [x] PR-S8a (extra, authorized by the scale end state) Staff
       dashboard popular-books speed at FULL scale
-- [ ] PR-S8 Docs + full-scale gate
+- [x] PR-S8 Docs + full-scale gate
 
 ### PR-S1
 
@@ -1652,3 +1652,230 @@ numbers live here.
 - Logic lines: 17 non-blank non-comment insertions in `app.py` (25
   added incl. comments, 16 removed); check.py/screenshots/log exempt.
   No schema, migration, dependency or template change.
+
+### PR-S8 (final: docs + full-scale gate)
+
+- Branch: `scale-s8-docs-gate`, based on clean `origin/main`
+  (`20bc53e`, Merge PR #47).
+- Base verification (untouched tree at `20bc53e`): `python check.py` ->
+  270/270 passed, 0 failed (per PR-S8a's frozen-tree run, 412.8s;
+  re-derived numbers below were measured fresh on this tree).
+- PR: [#48 Document library-scale seeding and add the full-scale CI
+  gate](https://github.com/not-wowmagic/libdesk/pull/48)
+  (sol-loop: 1 round, session-default model, NO override, APPROVE;
+  six nits S1-S6 fixed doc/test-only). Title as filed. Note: the
+  original push of this branch was refused for lack of the OAuth
+  `workflow` scope (the commit touches ci.yml); the lead pushed
+  `6f69f58` with a one-time workflow-scoped token. Merge commit:
+  reported in the final answer to the lead, per the standing
+  no-direct-push-to-main rule.
+- Decision D-S8-1 (check.py FULL consolidation, Decision 11): two new
+  records only; no existing assertion weakened or removed. The
+  end-state record runs on the pristine S6 FULL build (seed day
+  2026-01-15, so ready holds cannot have expired under the real
+  clock) and recomputes every expectation HERE: books from
+  seed_books.jsonl parsed line-by-line (DB rows compared tuple-for-
+  tuple; category min/max/share, real-ISBN share via the validator's
+  checksum, anonymous count from the file), copies from the S4b
+  bucket recomputation over COPY_COUNT_WEIGHTS/COPY_LIFECYCLE_SHARES
+  plus the FULL.generated_active_loans / HOLD_STATUS_MIX flips,
+  members/users/loans/holds from the SeedScale spec fields, fines
+  from the loans table + settings rate + app grace constant. The
+  14-query invariant battery (one active loan per copy; <=5 active
+  per member; no duplicate active title per member; generated
+  on_loan iff active loan; generated held iff ready hold; generated
+  loan dates ordered; renewal arithmetic span-14*renewals in
+  {7,14,21}; every fine on a returned-overdue loan; assessed ==
+  billable x rate; payments+waivers <= assessed per fine; exactly
+  one student login per member; staff member_id NULL; usernames
+  unique COLLATE NOCASE; roles subset) sits beside the counts, never
+  instead of them. The timings record re-measures all eight hot
+  paths on the live real-today build in one place. Inventory result:
+  NO expectation had drifted -- every FULL literal in earlier records
+  (10,000 / 23,042 / 1,500 / 1,528 / 16,040 / 900 / 1,453) still
+  equals its independent recomputation, and SMALL's table is
+  untouched. Options considered: rewriting earlier records to call
+  the new battery (rejected -- churn without signal; the earlier
+  records already recompute independently per PR) and hardcoding the
+  end-state numbers (rejected -- Decision 11 forbids it).
+- Decision D-S8-2 (CI smoke): new single job `full-seed-smoke`
+  (Python 3.12 only, never the matrix -- check.py already builds
+  FULL databases on both legs, so a second smoke per leg doubles
+  cost for no new signal). Command: `python
+  scripts/full_seed_smoke.py` (builds the FULL dev seed into a temp
+  DB, asserts counts against the JSONL + spec constants, verifies
+  one cohort password per role; opens no URL -- offline by
+  construction). Timeout arithmetic: worst measured local run 7.98s
+  (3 reps: 7.98 / 7.88 / 7.91s, Python 3.12.10, machine "Gab") x2 =
+  15.96s, which normally rounds up to a 1-minute timeout; the step
+  uses `timeout-minutes: 2` as a conservative allowance for slower
+  shared runners; job timeout 15m bounds setup + smoke.
+- Decision D-S8-3 (D-S4b-6 disposition): documented, not fixed here.
+  Verified on this tree: 435 FULL books store a source identifier in
+  `isbn`; `isbn_shape_ok` (app.py) rejects that shape, so the book
+  edit form refuses to save such a book with its ISBN unchanged and
+  CSV import applies the same rule. The books display/circulate
+  normally; editing title/author requires entering a real ISBN.
+  README's provenance section states this verbatim-extension. It IS
+  a broken user flow for those 435 titles, so it is reported as a
+  finding for a follow-up fix PR (accept an unchanged source-id
+  shape on edit) rather than silently changed in a docs PR -- no app
+  behavior changed in PR-S8.
+- README: scale table (SMALL vs FULL, every number re-derived below),
+  provenance summary (OL search.json/subjects, Gutenberg
+  pg_catalog.csv.gz successor + bounded Gutendex enrichment,
+  retrieval 2026-12-11, funnel totals, zero merges, canonical
+  outcomes, committed-JSONL-is-canonical + drift, offline CI),
+  profile selection (CLI FULL default; app auto-seed/api/index.py/
+  check bulk = SMALL explicitly), account patterns + hash-once,
+  bootstrap-admin procedure, seeded-vs-lazy, roles + v4 upgrade
+  byte-identical note, Decision-10 index list + title-LIKE scan
+  truth. Stale SMALL-only counts elsewhere in README (restore
+  counts, data-model statuses, product-rule line, acceptance-count
+  lines) updated to match.
+- Measured numbers (Python 3.12.10, machine "Gab", this worktree):
+  base `check.py` 270/270 (~413s per PR-S8a); after PR-S8 `check.py`
+  272/272 in 431s on the final frozen tree (2 new PR-S8 records). Independent derivation (fresh FULL dev
+  build to a throwaway LIBDESK_DB, 5.68s standalone; JSONL parsed
+  separately): books 10,000 (40 canonical + 9,611 OL + 349 PG);
+  102 categories, min 30 General Knowledge & Miscellany, max 113
+  Computer Science = 1.13%; real ISBN-13 9,565 = 95.65%; anonymous
+  8 = 0.08%; copies 23,042 (available 17,148 / on_loan 4,028 / held
+  90 / damaged 655 / lost 461 / withdrawn 660); members 1,500
+  (member 1 Alicia Ramos); users 1,528 (1,500/25/3); loans 16,040
+  (40 canonical + 12,000 returned + 4,000 active; overdue-active
+  2,559 = 2,547 generated + 12 canonical); holds 900 (270/90/270/
+  135/135); fines 1,453 (assessed 3,903,000c, paid 1,952,450c,
+  waived 844,948c, balance 1,105,602c, rate 500c); notifications 0,
+  announcements 0 seeded; schema v6; non-real-shape isbn values
+  435. Consolidated timings (PR-S8 record, live FULL build): FULL
+  seed 5.43s in-check (/<=120s); catalog search 0.027s, catalog deep
+  page 667 0.054s, members page 0.181s, members deep page 100
+  0.237s, circulation overdue 0.268s, insights 0.315s (/3s), member
+  detail M26 0.141s, dashboard 0.065s -- all <2s except Insights
+  <3s, all HTTP 200. CI smoke: `python scripts/full_seed_smoke.py`
+  PASS 7.47s direct (worst of 4 runs 7.98s), timeout above.
+  sol-loop (1 round, session-default model, NO override): APPROVE,
+  six nits S1-S6 all fixed (SMALL-caller count, spec-derived
+  canonical-available term, timeout-derivation wording, non-dev
+  user-rows qualification, cohort-password wording, FULL-section
+  description); fixes are doc/test-only, no behavior change, so no
+  second round per the skill budget.
+  Screenshots (throwaway FULL dev server, port 5055, admin session,
+  browser console 0 errors): `scale-s8-dashboard.png`,
+  `scale-s8-catalog.png` (10,000 of 10,000 titles, Page 1 of 667),
+  `scale-s8-members.png` (1,500), `scale-s8-circulation-overdue.png`
+  (2,559 overdue), `scale-s8-staff.png`, `scale-s8-insights-scoped.png`
+  (labelled 100x100 slice). Logic lines: the smoke script is the
+  only new executable code (~95 lines incl. comments; CI gate
+  tooling, like tests); check.py/README/log/screenshots/workflow
+  exempt per the gate. No app/seed/support behavior change.
+
+### Campaign close-out: consolidated decision index
+
+Every D-* default applied across the campaign beyond the prompt's
+decision table (each revertible in a follow-up PR):
+
+- PR-S1: D-S1-0 campaign file provenance (verbatim prompt via
+  session message); D-S1-1 FULL-in-S1 warns and seeds canonical core
+  only; D-S1-2 empty LIBDESK_SEED_PROFILE counts as unset; D-S1-3
+  validator source/source_id pairing (canonical may carry any
+  non-empty id); D-S1-4 hash-once cache lives in seed_data, dev-seed
+  only; D-S1-5 FULL loan arithmetic correction -- 40 + 16,000 =
+  16,040 loans, NOT the prompt end-state line's "40,040" (the
+  prompt's own line was internally inconsistent; 16,040 is the
+  shipped, asserted total).
+- PR-S2: D-S2-1 bootstrap renamed `bootstrap_first_admin`, no alias;
+  D-S2-2 bootstrap env defaults unchanged (username `librarian`,
+  display `Librarian`); D-S2-3 `librarian_required` name kept,
+  widened to staff; D-S2-4 render flag renamed `is_librarian` ->
+  `is_staff`, templates made admin-aware; D-S2-5 route-matrix
+  construction from url_map minus static/_check_boom (49 rules ->
+  51 method jobs); D-S2-6 is_staff/is_admin sentinel defaults.
+- PR-S3: D-S3-1 staff-create display name optional, defaults to
+  username; D-S3-2 refusal UX = flash + redirect preserving
+  non-password input (nonexistent id flashes, not 404); D-S3-3
+  remove guard order nonexistent -> student/linked -> last-admin ->
+  self; D-S3-4 reset mirrors portal (must differ, hash before txn,
+  audit inside txn); D-S3-5 own row hides reset/remove forms;
+  D-S3-6 matrix parity excludes the 4 admin-only staff endpoints
+  (53 rules / 55 jobs after).
+- PR-S4a: D-S4a-1 canonical legacy categories remapped once into
+  the taxonomy; D-S4a-2 canonical provenance = verified OL work key
+  as source_id, `CANON-<nn>` only where no work matched; D-S4a-3
+  Gutenberg ranking (download count where Gutendex matched -- the
+  current CSV successor has no downloads field -- else
+  authored/subject-rich/Text# fallback; ISBN-bearing OL precedes PG
+  in selection); D-S4a-4 check validates the whole file with
+  `canonical=()` + separate first-40/tail-exclusion assertions;
+  D-S4a-5 raw fetch cache under gitignored `.fetch-cache/`;
+  D-S4a-6 sol-loop round-1 fixes (PG fallback order, author
+  cleaning, no-language-evidence exclusion, validate-before-write,
+  booster deep paging, per-category PG yields, whole-token `art`).
+- PR-S4b: D-S4b-1 copy assignment = SHA-256 spec buckets over the
+  distribution tables (order-independent, independently
+  re-derivable); D-S4b-2 canonical copies keep NULL stamps;
+  D-S4b-3 migration v5 adds the 4 books/copies Decision-10 indexes;
+  D-S4b-4 FULL warning text states exactly what is wired;
+  D-S4b-5 LIBDESK_DB record expects JSONL-derived counts (CLI
+  default FULL); D-S4b-6 source-id ISBNs vs book edit -- DECLINED
+  in S4b, documented in PR-S8 (D-S8-3), still open as a follow-up
+  fix; D-S4b-7 lifecycle rebuild preserves v5 indexes generically.
+- PR-S5: D-S5-1 canonical RNG order preserved, generated names on
+  the same stream; D-S5-2 26 staff names sampled after members,
+  flagship admin created by the FULL dev path; D-S5-3
+  members-without-active assertion becomes members - 25;
+  D-S5-4 no members index (Decision 10 lists none; SCAN honestly
+  recorded, timings far under budget); D-S5-5 warning updated,
+  non-dev FULL = zero users; D-S5-6 determinism over all tables
+  modulo password_hash salts; D-S5-7 demo-box admin row gated on
+  the flagship account existing; D-S5-8 FULL dev seed passes
+  skip_bootstrap=True; D-S5-9 drive-by ruff F841 fix in the fetcher
+  (main had been red on CI lint since PR #41).
+- PR-S6: D-S6-1 renewal extends due by the 14-day setting,
+  due = borrowed + length + 14*renewals; D-S6-2 fine window 4-13
+  days late so assessed == billable*rate exactly, rate read from
+  settings; D-S6-3 disjoint copy pools (active/ready/returned);
+  D-S6-4 copy stamps (on_loan NULL like canonical; held stamped --
+  seed-only provenance); D-S6-5 hold date/copy shapes per status;
+  D-S6-6 migration v6 adds the 6 remaining Decision-10 indexes
+  (table-guarded step + unguarded re-assert; both fines index names
+  kept); D-S6-7 TOP_FIVE_SQL rewritten pre-aggregated (181.6s ->
+  0.02s, rows byte-identical); D-S6-8 check build topology
+  (pristine seed-day build vs real-today live build); D-S6-9
+  warning precision + SCHEMA_VERSION 5->6 assertions updated.
+- PR-S7a: D-S7a-1 TEMP-table shadowing (libdesk_math untouched);
+  D-S7a-2 default slice 100x100 by id, ?member_q=/?book_q= narrow;
+  D-S7a-3 author cap 120 (inside Decision 9's 250 ceiling, timed);
+  D-S7a-4 per-view loan scope (demand/closure see all members'
+  loans of scoped titles); D-S7a-5 mapping cards + totals stay
+  whole-library, popular_books scoped by the caller; D-S7a-6
+  co-borrow scan width kept as-is and labelled, never silently
+  truncated; D-S7a-7 exact scope-label pattern on every view.
+- PR-S7b: D-S7b-1 pager params ?ready_page=/?rec_page=; D-S7b-2
+  ready ordering = catalog default (title NOCASE, id); D-S7b-3
+  recommendation ranking = existing rule in SQL form (peer score,
+  then library-wide all-time popularity fallback); D-S7b-4 SMALL
+  co-borrower fixture by test-local copy flip; D-S7b-5 labels print
+  true totals ("N of M pairs", exact pagers); D-S7b-6 seed warning
+  clause for PR-S7b; D-S7b-7 no new index (v5/v6 set does the work,
+  plans recorded).
+- PR-S8a (extra, authorized by the end state): D-S8a-0 the extra PR
+  itself (dashboard hotspot as a gate input, not docs); D-S8a-1
+  popular_books pre-aggregated shape (D-S6-7 form), no new index;
+  D-S8a-2 three records with the equality record gated on the new
+  shape (negative control 267/270 with exactly those failing).
+- PR-S8: D-S8-1 consolidated FULL gate = 2 new recomputing records,
+  no assertion weakened, zero drifted expectations found; D-S8-2
+  CI full-seed smoke in one job only, timeout = measured worst
+  7.98s x2 = 15.96s, set as a conservative 2-minute step timeout
+  (1 minute would be the plain rounding; sol-loop S3);
+  D-S8-3 D-S4b-6 documented verbatim in README and carried as an
+  open follow-up finding (no silent behavior change in a docs PR).
+
+Parked items: none. Open follow-up (non-blocking, user-visible):
+D-S4b-6/D-S8-3 -- 435 FULL books whose source-identifier ISBN the
+book-edit form rejects unchanged; fix by accepting an unchanged
+source-id shape on edit in a separate PR. Manual follow-up for the
+user on any real deployment: unset LIBDESK_BOOTSTRAP_PASSWORD after
+creating the first admin.

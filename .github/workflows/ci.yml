@@ -41,3 +41,29 @@ jobs:
       # Its exit code is the gate (no expected check count is hardcoded).
       - name: Run acceptance checks
         run: python check.py
+  # PR-S8: one full-profile seed smoke, in a single job only (the check
+  # matrix above already builds FULL databases twice via check.py; running
+  # this smoke on both legs would double that cost for no new signal).
+  # Offline by construction: scripts/full_seed_smoke.py reads only the
+  # committed seed_books.jsonl and this repo's modules -- it opens no URL.
+  # Timeout arithmetic: worst measured local run 7.98s (3 reps, 7.88-7.98s,
+  # Python 3.12.10, machine "Gab") x2 = 15.96s. Normally that rounds up to a
+  # 1-minute step timeout; the step uses 2 minutes instead as a conservative
+  # allowance for slower shared runners (still a whole-minute timeout).
+  full-seed-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Full-profile seed smoke (offline)
+        timeout-minutes: 2
+        run: python scripts/full_seed_smoke.py
