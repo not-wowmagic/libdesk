@@ -399,6 +399,7 @@ templates/
 static/style.css          full design system, responsive + print styles
 static/app.js             sidebar, dialogs, edit actions, toasts
 screenshots/              current screenshots
+internal/                 project-process docs (campaign prompts/log; not app requirements)
 demo-script.md            2-minute walkthrough
 ```
 

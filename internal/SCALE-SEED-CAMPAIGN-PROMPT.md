@@ -107,7 +107,7 @@ user anything, except at the hard stop conditions below.
 
 Unattended protocol: this table is the authority. If a question arises
 that is not covered here, write the options, your chosen default, and
-your reasoning into the campaign log (`SCALE-SEED-CAMPAIGN-PROMPT.md`,
+your reasoning into the campaign log (`internal/SCALE-SEED-CAMPAIGN-PROMPT.md`,
 created in PR-S1 and updated in every PR), apply the recommended-feeling
 default, and continue. Never block. Surface all assumptions once, in
 the final report, where the user can veto any of them with a follow-up PR.
@@ -407,7 +407,7 @@ the final report, where the user can veto any of them with a follow-up PR.
   inserts and the hash-once cache. SMALL profile reproduces today's DB
   exactly (counts + canonical rows asserted; determinism test: two
   seeds → identical dumps modulo password salts). Save this prompt
-  verbatim as `SCALE-SEED-CAMPAIGN-PROMPT.md` with the log section.
+  verbatim as `internal/SCALE-SEED-CAMPAIGN-PROMPT.md` with the log section.
 - **PR-S2 Admin role + migration v4 + permission matrix.** `users`
   CHECK rebuilt to three roles; helpers (`is_staff`, `is_admin`,
   `staff_required`, `admin_required`); every existing
@@ -467,7 +467,7 @@ the final report, where the user can veto any of them with a follow-up PR.
   full-seed smoke once (timeout = measured worst case ×2). Final
   screenshot set (`screenshots/upgrade/scale-*`: dashboard, catalog,
   members, circulation, staff, scoped insights). Campaign log
-  completed in `SCALE-SEED-CAMPAIGN-PROMPT.md`.
+  completed in `internal/SCALE-SEED-CAMPAIGN-PROMPT.md`.
 
 ## Execution order & parallelism
 
@@ -1879,3 +1879,41 @@ book-edit form rejects unchanged; fix by accepting an unchanged
 source-id shape on edit in a separate PR. Manual follow-up for the
 user on any real deployment: unset LIBDESK_BOOTSTRAP_PASSWORD after
 creating the first admin.
+
+### Post-campaign restructure: internal/ (repo-root hygiene)
+
+- Branch: `internal-docs-folder`, based on clean `origin/main`
+  (`4f409b4`, Merge PR #48).
+- Decision D-INT-1 (group process docs under `internal/`): moved
+  this file (`internal/SCALE-SEED-CAMPAIGN-PROMPT.md`) and
+  `internal/UPGRADE-CAMPAIGN-PROMPT.md` from the repository root
+  into `internal/` with `git mv` (rename, history follows); added
+  `internal/README.md` (what belongs here, what does not, and the
+  visibility warning below); updated this file's three
+  self-references to the `internal/` path and added one
+  project-structure line in README. `deploy/` was inspected and
+  kept at the root: it is already a dedicated folder holding VM
+  deployment configuration (Caddyfile, systemd units, env
+  template) needed to run and deploy the app and referenced by
+  README's deploy section -- not internal process material. No
+  other root entry qualified: everything else is app code, seed
+  code/data, tests, `check.py`, scripts, CI, config, or the
+  existing `screenshots/` evidence folder, all of which stay put
+  (code/tests/scripts are the verification contract and CI
+  entrypoints; moving them churns CI/README for zero benefit).
+- Visibility caveat (honest): moving a file into `internal/` does
+  NOT hide it -- this repository is public and the files remain
+  browsable at their new paths, with history intact. This change
+  only declutters the root and groups process material. Truly
+  removing material requires deleting it from the tree (still in
+  git history) or rewriting history / making the repo private --
+  the owner's explicit decision, deliberately not taken here.
+- Measured numbers (Python 3.12.10, machine "Gab", this worktree):
+  `python check.py` 272/272 passed, 0 failed, 410.4s (base
+  272/272); `python scripts/full_seed_smoke.py` PASS (7.52s,
+  exit 0); `git grep` finds no reference to either prompt's old
+  root path anywhere in the tree (every hit carries the
+  `internal/` prefix), and neither prompt was ever referenced by
+  app code, templates, static assets, `check.py`, CI workflows,
+  or scripts -- so no live probe applies to this docs-only move
+  and no code path changed.
