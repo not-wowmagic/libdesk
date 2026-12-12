@@ -15398,6 +15398,186 @@ def main() -> int:
             "PR-S7b SMALL candidate sets equal the old full-loop logic",
             test_s7b_small_set_equality,
         )
+
+        # ------------------------------------------------------------------
+        # PR-S8a: the staff dashboard's popular-books path at FULL scale.
+        # popular_books is shared by the dashboard and Insights, so its
+        # contract (columns, counts, order) must not move. The old direct
+        # LEFT JOIN measured 24.5s (dashboard 24.1s) because returned loans
+        # have no copy_id index; the fix is the D-S6-7 pre-aggregated shape
+        # (D-S8a-1), not a new index.
+        # ------------------------------------------------------------------
+
+        def _s8a_nocase(value):
+            # SQLite COLLATE NOCASE folds ASCII A-Z only.
+            return "".join(
+                chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch
+                for ch in value)
+
+        def _s8a_expected_rows(conn):
+            """Old semantics recomputed independently of the helper's SQL."""
+            copy_book = {
+                copy_id: book_id for copy_id, book_id in conn.execute(
+                    "SELECT id, book_id FROM copies")
+            }
+            owned, available = {}, {}
+            for book_id, status in conn.execute(
+                    "SELECT book_id, status FROM copies"):
+                owned[book_id] = owned.get(book_id, 0) + 1
+                if status == "available":
+                    available[book_id] = available.get(book_id, 0) + 1
+            loans = {}
+            for (copy_id,) in conn.execute("SELECT copy_id FROM loans"):
+                book_id = copy_book[copy_id]
+                loans[book_id] = loans.get(book_id, 0) + 1
+            rows = [
+                (
+                    book_id, title, author, category,
+                    loans.get(book_id, 0),
+                    owned.get(book_id, 0),
+                    available.get(book_id, 0),
+                )
+                for book_id, title, author, category in conn.execute(
+                    "SELECT id, title, author, category FROM books "
+                    "ORDER BY id")
+            ]
+            rows.sort(key=lambda row: (-row[4], _s8a_nocase(row[1])))
+            return rows
+
+        def test_s8a_full_dashboard_timing():
+            import time as _time
+
+            live = _s6_live_setup()
+            conn = live["conn"]
+            sql = getattr(app_module, "POPULAR_BOOKS_SQL", "")
+            started = _time.perf_counter()
+            helper_rows = app_module.popular_books(conn, limit=5)
+            helper_secs = _time.perf_counter() - started
+            c, saved = _s6_login_client()
+            try:
+                page_times = []
+                for _ in range(3):
+                    t0 = _time.perf_counter()
+                    page = c.get("/")
+                    page_times.append(_time.perf_counter() - t0)
+                page_times.sort()
+            finally:
+                app_module.app.config["DB_PATH"] = saved
+            # Positional record: fail structurally on the old per-copy join
+            # even before the timing assertion is read.
+            shape_ok = (
+                bool(sql)
+                and "LEFT JOIN loans" not in sql
+                and "GROUP BY c.book_id" in sql
+                and len(helper_rows) == 5
+            )
+            ok = (
+                page.status_code == 200
+                and shape_ok
+                and page_times[1] < 2.0
+                and helper_secs < 2.0
+                and live["secs"] < 120
+            )
+            return ok, (
+                f"dashboard median {page_times[1]:.3f}s (min "
+                f"{page_times[0]:.3f}s / 3 reps) HTTP {page.status_code}; "
+                f"popular_books(5) {helper_secs:.4f}s; pre-aggregated "
+                f"shape={shape_ok}; FULL seed re-assert {live['secs']:.2f}s "
+                "(budgets 2.0s page/helper, 120s seed; old form 24.5s, "
+                "D-S8a-1)"
+            )
+
+        def test_s8a_full_popular_rows_identical():
+            from collections import Counter as _Counter
+
+            conn = _s6_live_setup()["conn"]
+            sql = getattr(app_module, "POPULAR_BOOKS_SQL", "")
+            expected = _s8a_expected_rows(conn)
+            actual_all = [
+                tuple(row)
+                for row in app_module.popular_books(conn, limit=10000)
+            ]
+            actual_top = [
+                tuple(row) for row in app_module.popular_books(conn, limit=5)
+            ]
+            books_total = conn.execute(
+                "SELECT COUNT(*) FROM books").fetchone()[0]
+            totals = dict(conn.execute(
+                "SELECT (SELECT COUNT(*) FROM loans) AS loans, "
+                "(SELECT COUNT(*) FROM copies) AS owned, "
+                "(SELECT COUNT(*) FROM copies WHERE status = 'available') "
+                "AS available").fetchone())
+            # The displayed order is total only while the top-5 sort keys
+            # (loans, ASCII-NOCASE title) are unique; assert that.
+            keys = [(-row[4], _s8a_nocase(row[1])) for row in expected[:5]]
+            boundary_unique = len(set(keys)) == len(keys)
+            ok = (
+                # Equality is preservation, not new behaviour, so the record
+                # is gated on the new shape: without D-S8a-1 it fails
+                # structurally instead of proving the old code equals itself.
+                bool(sql)
+                and "LEFT JOIN loans" not in sql
+                and len(expected) == books_total == 10000
+                and _Counter(actual_all) == _Counter(expected)
+                and actual_top == expected[:5]
+                and boundary_unique
+                and sum(row[4] for row in actual_all) == totals["loans"]
+                and sum(row[5] for row in actual_all) == totals["owned"]
+                and sum(row[6] for row in actual_all) == totals["available"]
+            )
+            top = [(row[0], row[1], row[4]) for row in actual_top]
+            return ok, (
+                f"new shape present={bool(sql)}; all {len(actual_all)} book "
+                f"rows equal the independent Python recomputation "
+                f"(loans/owned/available); totals "
+                f"loans={totals['loans']} copies={totals['owned']} "
+                f"available={totals['available']}; top5 {top} order "
+                f"exact={actual_top == expected[:5]}, unique keys="
+                f"{boundary_unique}"
+            )
+
+        def test_s8a_full_popular_plan():
+            conn = _s6_live_setup()["conn"]
+            sql = getattr(app_module, "POPULAR_BOOKS_SQL", "")
+            if not sql:
+                return False, "POPULAR_BOOKS_SQL missing (old per-copy join)"
+            plan = [
+                row[3] for row in conn.execute(
+                    "EXPLAIN QUERY PLAN " + sql, (5,))
+            ]
+            text = " | ".join(plan)
+            # Honest plan record: this is a query-shape fix, not a new
+            # index. Loans are scanned once and joined to copies by rowid;
+            # the 24.5s plan's "SCAN l LEFT-JOIN" (loans rescanned per copy)
+            # must be gone. The pre-aggregated `pop` rows are looked up
+            # through SQLite's automatic covering index (not a rescan), and
+            # the remaining copies lookups are by name.
+            ok = (
+                plan.count("SCAN l") == 1
+                and "SCAN l LEFT-JOIN" not in text
+                and "SCAN pop" not in text
+                and "SEARCH pop USING AUTOMATIC COVERING INDEX "
+                    "(book_id=?)" in text
+                and "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)" in text
+                and "SEARCH c USING COVERING INDEX idx_copies_book_id "
+                    "(book_id=?)" in text
+                and "SEARCH c USING COVERING INDEX idx_copies_book_id_status "
+                    "(book_id=? AND status=?)" in text
+            )
+            return ok, f"plan (query shape, no new index): {text}"
+
+        run_test(
+            "PR-S8a FULL staff dashboard: popular books <2s, seed <120s",
+            test_s8a_full_dashboard_timing,
+        )
+        run_test(
+            "PR-S8a popular-books rows equal the independent recomputation",
+            test_s8a_full_popular_rows_identical,
+        )
+        run_test(
+            "PR-S8a popular-books plan: one loans pass, indexed lookup",
+            test_s8a_full_popular_plan,
+        )
         if _s7b_small:
             _s7b_small["conn"].close()
         if _s6live:

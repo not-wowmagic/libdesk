@@ -518,6 +518,8 @@ numbers live here.
 - [x] PR-S6 Circulation history at scale
 - [x] PR-S7 Scale-proof Insights & recommendations (split: S7a
       Insights landed; S7b member detail/recommendations landed)
+- [x] PR-S8a (extra, authorized by the scale end state) Staff
+      dashboard popular-books speed at FULL scale
 - [ ] PR-S8 Docs + full-scale gate
 
 ### PR-S1
@@ -1546,3 +1548,107 @@ numbers live here.
   changing a shared dashboard/Insights query here would add untested
   surface -- follow-up for PR-S8's full-scale gate. No behavior
   change from the fixes; check.py re-run: 267/267 in 463.1s.
+
+### PR-S8a (extra: full-scale staff dashboard hotspot)
+
+- Branch: `scale-s8a-dashboard-speed`, based on clean `origin/main`
+  (`3e36cf8`, Merge PR #46).
+- Base verification (untouched tree): `python check.py` ->
+  267/267 passed, 0 failed, 459.3s (Python 3.12.10, machine "Gab").
+- Why an extra PR (D-S8a-0): this closes the one full-scale slowness
+  PR-S7b's report left open -- `popular_books` at ~24s on the staff
+  dashboard. The roadmap's PR-S8 is docs + the full-scale gate, but
+  the mission's end state says "the app stays fast ... at that scale"
+  and the dashboard is the staff entry point, so this is a gate
+  input, not documentation. Authorized by that end state and logged
+  here; PR-S8 (docs + gate) follows unchanged.
+- PR: PR-LINK-PLACEHOLDER
+  (sol-loop: 1 round, session-default model, no override, APPROVE;
+  nits S1/S3 declined with reasons, S2 applied as a test-only plan
+  assertion -- see D-S8a-2). Merge commit: reported in the final
+  answer to the lead, per the standing no-direct-push-to-main rule.
+- Audit before (FULL build, 1,500 members x 10,000 books / 23,042
+  copies / 16,040 loans): `popular_books(db, limit=5)` 24.4998s
+  median (24.3457s min, 3 reps); limits 12 and 10,000 measured the
+  same ~24.4s. Staff dashboard (`/` as librarian, in-process test
+  client): 24.121s median; live curl against a FULL server: 24.168s
+  median (min 24.023s), HTTP 200. EXPLAIN QUERY PLAN verbatim:
+  `SCAN b | SEARCH c USING COVERING INDEX idx_copies_book_id
+  (book_id=?) LEFT-JOIN | SCAN l LEFT-JOIN | CORRELATED SCALAR
+  SUBQUERY 1 | SEARCH c USING COVERING INDEX idx_copies_book_id
+  (book_id=?) | CORRELATED SCALAR SUBQUERY 2 | SEARCH c USING
+  COVERING INDEX idx_copies_book_id_status (book_id=? AND status=?)
+  | USE TEMP B-TREE FOR ORDER BY`. The inner `SCAN l LEFT-JOIN`
+  rescans all 16,040 loans once per copy: returned loans have no
+  copy_id index (the partial `idx_loans_one_active_per_copy` cannot
+  serve them), the same shape and same ~24.4s as D-S6-7's rejected
+  direct join.
+- Decision D-S8a-1 (fix shape): `popular_books` now counts loans per
+  book in one pass -- `LEFT JOIN (SELECT c.book_id, COUNT(*) FROM
+  loans l JOIN copies c ON c.id = l.copy_id GROUP BY c.book_id)`,
+  COALESCEd to 0 for zero-loan books -- exactly the D-S6-7
+  TOP_FIVE_SQL shape. No new index, no migration, no signature
+  change, no caller edit; `libdesk_math.py` untouched. Options
+  considered: appending a `loans(copy_id)` index (would also help but
+  adds a migration and write amplification where one scan suffices;
+  D-S6-9 says shape first -- rejected) and caching (the helper is
+  shared with live desk writes, so invalidation is real surface --
+  rejected).
+- After: helper 0.0247s median (min 0.0216s; limit 12 0.0218s; all
+  10,000 rows 0.0707s), dashboard 0.068s median in-process and
+  0.067s live curl; Insights (the other caller) 0.392s live HTTP
+  200. Plan verbatim: `MATERIALIZE pop | SCAN l | SEARCH c USING
+  INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR GROUP BY |
+  SCAN b | BLOOM FILTER ON pop (book_id=?) | SEARCH pop USING
+  AUTOMATIC COVERING INDEX (book_id=?) LEFT-JOIN | CORRELATED SCALAR
+  SUBQUERY 1 | SEARCH c USING COVERING INDEX idx_copies_book_id
+  (book_id=?) | CORRELATED SCALAR SUBQUERY 2 | SEARCH c USING
+  COVERING INDEX idx_copies_book_id_status (book_id=? AND status=?)
+  | USE TEMP B-TREE FOR ORDER BY`. This is a query-shape gain, not an
+  index claim: loans are scanned once and joined to copies by rowid.
+- Row equality: all 10,000 book rows compared with an independent
+  Python recomputation from the raw tables (a counter over loan
+  copy_ids mapped through copies, plus per-book owned/available
+  counts, ASCII-only NOCASE sort) -- identical multiset, identical
+  top-5 order (all 9 loans, title tie-break: Lean UX, Pattern cutting
+  and making up, Richard Long, The Old Curiosity Shop, United States
+  History I : 1607-1876), totals summing back to loans 16,040 /
+  copies 23,042 / available 17,148. Top-5 sort keys are unique, so
+  the displayed order is total. The shared contract is unchanged:
+  dashboard and Insights keep the same signature/columns; the S7a
+  FULL record stays green and live Insights stays 0.392s.
+- Decision D-S8a-2 (records + negative control): three new records --
+  dashboard+helper timing with a structural shape assertion (page and
+  helper <2s; FULL seed re-assert <120s), row equality against the
+  independent recomputation, and the EXPLAIN QUERY PLAN record (one
+  loans pass, named copies indexes). Equality is preservation, not
+  new behaviour, so that record is gated on the new
+  `POPULAR_BOOKS_SQL` pre-aggregated shape; on the old code all three
+  fail instead of one silently proving the old code equals itself.
+  Negative control (`app.py` reverted, tests kept): 267/270 with
+  exactly those three records failing -- old dashboard 24.326s
+  median, helper 24.0796s, shape False, plan "POPULAR_BOOKS_SQL
+  missing"; restored -> 270/270.
+- sol-loop (1 round, session-default model, NO override): APPROVE.
+  Nits: S1 (make the reference recomputation skip a loan whose copy
+  row is missing) declined -- the FULL seed's FK guarantees the copy,
+  and a corrupt reference should fail loudly rather than be hidden;
+  S2 (pin the `SEARCH pop USING AUTOMATIC COVERING INDEX` line)
+  applied as a test-only strengthening; S3 (tighten the 2.0s budgets
+  to ~0.5s/0.25s) declined -- the campaign's dashboard discipline is
+  2.0s, matching catalog/members/circulation, and the 24s form is what
+  the record must catch. No behaviour code changed after review.
+- Measured numbers (final frozen tree): base `check.py` 267/267 in
+  459.3s; after `check.py` 270/270 in 412.8s; FULL seed 5.59-6.43s
+  in-check
+  (budget 120s). Screenshots:
+  `screenshots/upgrade/scale-s8a-before-dashboard.png` (base tree,
+  FULL: same dashboard, 24.2s) and
+  `scale-s8a-after-dashboard.png` (this tree, FULL) -- byte-identical
+  captures (275,116 bytes, 1265x1693), so the visible content did not
+  move; browser console 0 errors on both. Live probe pair on throwaway
+  LIBDESK_DBs (ports 5340 base tree / 5341 this tree, FULL dev):
+  24.168s -> 0.067s median, identical top-5 titles.
+- Logic lines: 17 non-blank non-comment insertions in `app.py` (25
+  added incl. comments, 16 removed); check.py/screenshots/log exempt.
+  No schema, migration, dependency or template change.

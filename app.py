@@ -1329,25 +1329,34 @@ def my_hold_rows(db, member_id):
     ]
 
 
+# PR-S8a (Decision D-S8a-1): pre-aggregate loan counts in one pass. The
+# direct ``LEFT JOIN loans ON l.copy_id = c.id`` measured 24.5s at FULL
+# scale (dashboard 24.1s) because returned loans have no copy_id index, so
+# SQLite rescans loans once per copy ("SCAN l LEFT-JOIN"). Counting per
+# book before the join -- the D-S6-7 TOP_FIVE_SQL shape -- returns
+# identical rows and order (zero-loan books included via COALESCE).
+POPULAR_BOOKS_SQL = """
+    SELECT b.id, b.title, b.author, b.category,
+           COALESCE(pop.loans, 0) AS loans,
+           (SELECT COUNT(*) FROM copies c WHERE c.book_id = b.id) AS owned,
+           (SELECT COUNT(*) FROM copies c
+            WHERE c.book_id = b.id AND c.status = 'available') AS available
+    FROM books b
+    LEFT JOIN (
+        SELECT c.book_id AS book_id, COUNT(*) AS loans
+        FROM loans l
+        JOIN copies c ON c.id = l.copy_id
+        GROUP BY c.book_id
+    ) pop ON pop.book_id = b.id
+    ORDER BY loans DESC, b.title COLLATE NOCASE
+    LIMIT ?
+"""
+
+
 def popular_books(
     db: sqlite3.Connection, limit: int = 5
 ) -> list[sqlite3.Row]:
-    return db.execute(
-        """
-        SELECT b.id, b.title, b.author, b.category,
-               COUNT(l.id) AS loans,
-               (SELECT COUNT(*) FROM copies c WHERE c.book_id = b.id) AS owned,
-               (SELECT COUNT(*) FROM copies c
-                WHERE c.book_id = b.id AND c.status = 'available') AS available
-        FROM books b
-        LEFT JOIN copies c ON c.book_id = b.id
-        LEFT JOIN loans l ON l.copy_id = c.id
-        GROUP BY b.id
-        ORDER BY loans DESC, b.title COLLATE NOCASE
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
+    return db.execute(POPULAR_BOOKS_SQL, (limit,)).fetchall()
 
 
 def related_books(
